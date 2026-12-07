@@ -1,0 +1,343 @@
+//! OpenAI Chat Completions (streaming) for OpenAI and compatible servers
+//! (Ollama, vLLM, OpenRouter, Groq, LM Studio, ...).
+
+mod stream;
+
+use crate::common::{build_client, join_url, redact, resolve_api_key, sensitive_header};
+use crate::retry::{RetryPolicy, send_with_retry};
+use crate::sse::decode_response;
+use async_trait::async_trait;
+use codeforme_core::{
+    ChatRequest, ContentBlock, EventStream, Message, Provider, ProviderError, Role,
+};
+use serde_json::{Value, json};
+use std::fmt;
+use std::time::Duration;
+
+pub use stream::OpenAiDecoder;
+
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+pub const DEFAULT_MAX_TOKENS_PARAM: &str = "max_tokens";
+const READ_TIMEOUT: Duration = Duration::from_secs(300);
+const TOOL_ERROR_PREFIX: &str = "ERROR: ";
+
+#[derive(Clone)]
+pub struct OpenAiCompatConfig {
+    /// Name used in logs and the ledger.
+    pub name: String,
+    /// Base URL including any version path, e.g. `http://localhost:11434/v1`.
+    pub base_url: String,
+    /// Env var holding the API key. `None` for servers that need no key.
+    pub api_key_env: Option<String>,
+    /// Explicit key; takes precedence over the environment.
+    pub api_key: Option<String>,
+    /// Request field for the output limit (`max_completion_tokens` for newer OpenAI models).
+    pub max_tokens_param: String,
+    pub retry: RetryPolicy,
+}
+
+impl fmt::Debug for OpenAiCompatConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatConfig")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &redact(&self.api_key))
+            .field("max_tokens_param", &self.max_tokens_param)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
+impl OpenAiCompatConfig {
+    pub fn openai() -> Self {
+        OpenAiCompatConfig {
+            name: "openai".into(),
+            base_url: OPENAI_BASE_URL.into(),
+            api_key_env: Some(OPENAI_API_KEY_ENV.into()),
+            api_key: None,
+            max_tokens_param: "max_completion_tokens".into(),
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    pub fn custom(name: impl Into<String>, base_url: impl Into<String>) -> Self {
+        OpenAiCompatConfig {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key_env: None,
+            api_key: None,
+            max_tokens_param: DEFAULT_MAX_TOKENS_PARAM.into(),
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
+pub struct OpenAiCompatProvider {
+    client: reqwest::Client,
+    config: OpenAiCompatConfig,
+    authorization: Option<reqwest::header::HeaderValue>,
+}
+
+impl fmt::Debug for OpenAiCompatProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatProvider")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiCompatProvider {
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, ProviderError> {
+        let authorization = resolve_api_key(&config.api_key, config.api_key_env.as_deref())?
+            .map(|k| sensitive_header(&format!("Bearer {k}")))
+            .transpose()?;
+        Ok(OpenAiCompatProvider {
+            client: build_client(READ_TIMEOUT)?,
+            config,
+            authorization,
+        })
+    }
+
+    fn url(&self) -> String {
+        join_url(&self.config.base_url, CHAT_COMPLETIONS_PATH)
+    }
+}
+
+fn messages_json(system: &str, messages: &[Message]) -> Vec<Value> {
+    let mut out = vec![json!({"role": "system", "content": system})];
+    for m in messages {
+        match m.role {
+            Role::User => {
+                // Tool results become separate `tool` messages; plain text stays a user message.
+                let text = m.text();
+                for b in &m.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = b
+                    {
+                        let content = if *is_error {
+                            format!("{TOOL_ERROR_PREFIX}{content}")
+                        } else {
+                            content.clone()
+                        };
+                        out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
+                    }
+                }
+                if !text.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            }
+            Role::Assistant => {
+                let calls: Vec<Value> = m
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, name, input } => Some(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": input.to_string()},
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                // Thinking blocks are Anthropic-specific and are not sent.
+                let text = m.text();
+                if text.is_empty() && calls.is_empty() {
+                    // e.g. a turn that held only thinking: `content: null` alone is invalid.
+                    continue;
+                }
+                let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { text.into() }});
+                if !calls.is_empty() {
+                    msg["tool_calls"] = calls.into();
+                }
+                out.push(msg);
+            }
+        }
+    }
+    out
+}
+
+pub fn build_request_body(req: &ChatRequest, config: &OpenAiCompatConfig) -> Value {
+    let mut body = json!({
+        "model": req.model,
+        "messages": messages_json(&req.system, &req.messages),
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    // Left unset unless configured: local models have their own limits and some servers
+    // reject values above the model's context.
+    if let Some(n) = req.max_tokens {
+        body[config.max_tokens_param.as_str()] = json!(n);
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({"type": "function", "function": {
+                    "name": t.name, "description": t.description, "parameters": t.input_schema,
+                }})
+            })
+            .collect::<Vec<_>>()
+            .into();
+    }
+    body
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatProvider {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    async fn stream(&self, request: ChatRequest) -> Result<EventStream, ProviderError> {
+        let body = build_request_body(&request, &self.config);
+        let url = self.url();
+        let resp = send_with_retry(&self.config.retry, || {
+            let mut rb = self.client.post(&url).json(&body);
+            if let Some(auth) = &self.authorization {
+                rb = rb.header(reqwest::header::AUTHORIZATION, auth.clone());
+            }
+            rb
+        })
+        .await?;
+        Ok(decode_response(resp, OpenAiDecoder::default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codeforme_core::ToolSpec;
+
+    #[test]
+    fn request_maps_history_and_tools() {
+        let req = ChatRequest {
+            model: "m".into(),
+            system: "sys".into(),
+            messages: vec![
+                Message::user_text("go"),
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        thinking: "x".into(),
+                        signature: "s".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "c1".into(),
+                        name: "n".into(),
+                        input: json!({"a": 1}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "c2".into(),
+                        name: "n".into(),
+                        input: json!({}),
+                    },
+                ]),
+                Message::user(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "c1".into(),
+                        content: "ok".into(),
+                        is_error: false,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: "c2".into(),
+                        content: "bad".into(),
+                        is_error: true,
+                    },
+                ]),
+            ],
+            tools: vec![ToolSpec {
+                name: "n".into(),
+                description: "d".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            max_tokens: Some(100),
+        };
+        let body = build_request_body(&req, &OpenAiCompatConfig::custom("x", "http://h/v1"));
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(body["max_tokens"], 100);
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"],
+            json!({"type": "object"})
+        );
+        let m = body["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 5); // system, user, assistant, tool, tool
+        assert_eq!(m[2]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
+        assert_eq!(
+            m[3],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"})
+        );
+        assert_eq!(m[4]["content"], "ERROR: bad");
+        let body = build_request_body(&req, &OpenAiCompatConfig::openai());
+        assert_eq!(body["max_completion_tokens"], 100);
+        let unset = ChatRequest {
+            max_tokens: None,
+            ..req
+        };
+        let body = build_request_body(&unset, &OpenAiCompatConfig::openai());
+        assert!(body.get("max_completion_tokens").is_none() && body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn assistant_messages_without_text_or_calls_are_skipped() {
+        let req = ChatRequest {
+            model: "m".into(),
+            system: "s".into(),
+            messages: vec![
+                Message::user_text("a"),
+                Message::assistant(vec![ContentBlock::Thinking {
+                    thinking: "x".into(),
+                    signature: "s".into(),
+                }]),
+                Message::user_text("b"),
+            ],
+            tools: vec![],
+            max_tokens: None,
+        };
+        let body = build_request_body(&req, &OpenAiCompatConfig::custom("x", "http://h"));
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "user"]);
+    }
+
+    #[test]
+    fn debug_never_shows_the_key() {
+        let mut cfg = OpenAiCompatConfig::custom("x", "http://h");
+        cfg.api_key = Some("sk-SECRET".into());
+        let p = OpenAiCompatProvider::new(cfg.clone()).unwrap();
+        for dbg in [format!("{cfg:?}"), format!("{p:?}")] {
+            assert!(!dbg.contains("SECRET"), "{dbg}");
+        }
+        assert!(p.authorization.as_ref().unwrap().is_sensitive());
+    }
+
+    #[test]
+    fn keyless_server_needs_no_env() {
+        assert!(
+            OpenAiCompatProvider::new(OpenAiCompatConfig::custom(
+                "ollama",
+                "http://localhost:11434/v1"
+            ))
+            .is_ok()
+        );
+        let mut cfg = OpenAiCompatConfig::custom("g", "http://x");
+        cfg.api_key_env = Some("CODEFORME_TEST_SURELY_UNSET_KEY".into());
+        assert!(
+            OpenAiCompatProvider::new(cfg)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("CODEFORME_TEST_SURELY_UNSET_KEY")
+        );
+    }
+}
