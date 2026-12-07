@@ -1,0 +1,16 @@
+[package]
+name = "codeforme-tools"
+description = "Built-in agent tools for codeforme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codeforme-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
