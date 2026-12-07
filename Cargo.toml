@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-usage", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools"]
+members = ["crates/codeforme-usage", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli"]
 
 [workspace.package]
 version = "0.1.0"

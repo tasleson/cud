@@ -1,0 +1,273 @@
+//! `$XDG_CONFIG_HOME/codeforme/config.toml`.
+
+use anyhow::{Context, Result, bail};
+use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
+use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
+use codeforme_usage::ModelPrice;
+use directories::ProjectDirs;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const CONFIG_FILE: &str = "config.toml";
+pub const PROVIDER_ANTHROPIC: &str = "anthropic";
+pub const PROVIDER_OPENAI: &str = "openai";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Anthropic,
+    OpenaiCompat,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEntry {
+    /// Defaults to `anthropic` / `openai_compat` for entries named like the built-ins,
+    /// and to `openai_compat` otherwise.
+    pub kind: Option<ProviderKind>,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub default_model: Option<String>,
+    /// Anthropic only.
+    pub server_side_fallback: Option<bool>,
+    /// OpenAI-compatible only; e.g. `max_completion_tokens`.
+    pub max_tokens_param: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub effort: Option<String>,
+    /// Session budget cap in USD.
+    pub budget_usd: Option<f64>,
+    pub max_iterations: Option<usize>,
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderEntry>,
+    /// Price overrides, USD per MTok, keyed by model id.
+    #[serde(default)]
+    pub pricing: BTreeMap<String, ModelPrice>,
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    ProjectDirs::from("", "", "codeforme").map(|d| d.config_dir().join(CONFIG_FILE))
+}
+
+impl Config {
+    /// Load from `path` (or the default location); a missing default file is fine,
+    /// a missing explicit one is an error.
+    pub fn load(explicit: Option<&Path>) -> Result<Config> {
+        let (path, required) = match explicit {
+            Some(p) => (p.to_path_buf(), true),
+            None => match default_config_path() {
+                Some(p) => (p, false),
+                None => return Ok(Config::default()),
+            },
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text)
+                .with_context(|| format!("invalid config file {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+                Ok(Config::default())
+            }
+            Err(e) => Err(e).with_context(|| format!("cannot read config file {}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Config> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn effort(&self) -> Result<Option<Effort>> {
+        self.effort
+            .as_deref()
+            .map(|e| e.parse::<Effort>().map_err(anyhow::Error::msg))
+            .transpose()
+    }
+}
+
+/// A constructed provider plus the model to use if none was requested.
+pub struct ResolvedProvider {
+    pub provider: Arc<dyn Provider>,
+    pub name: String,
+    pub default_model: Option<String>,
+}
+
+pub fn resolve_provider(
+    config: &Config,
+    requested: Option<&str>,
+    effort: Effort,
+) -> Result<ResolvedProvider> {
+    let name = requested
+        .or(config.default_provider.as_deref())
+        .unwrap_or(PROVIDER_ANTHROPIC)
+        .to_string();
+    let entry = config.providers.get(&name).cloned();
+    let builtin = matches!(name.as_str(), PROVIDER_ANTHROPIC | PROVIDER_OPENAI);
+    if entry.is_none() && !builtin {
+        let known: Vec<&str> = [PROVIDER_ANTHROPIC, PROVIDER_OPENAI]
+            .into_iter()
+            .chain(config.providers.keys().map(String::as_str))
+            .collect();
+        bail!(
+            "unknown provider `{name}`; known providers: {} (define more under [providers.<name>] in the config file)",
+            known.join(", ")
+        );
+    }
+    let entry = entry.unwrap_or_default();
+    let kind = entry.kind.unwrap_or(if name == PROVIDER_ANTHROPIC {
+        ProviderKind::Anthropic
+    } else {
+        ProviderKind::OpenaiCompat
+    });
+
+    let mut default_model = entry.default_model.clone();
+    let provider: Arc<dyn Provider> = match kind {
+        ProviderKind::Anthropic => {
+            let mut cfg = AnthropicConfig {
+                effort,
+                ..Default::default()
+            };
+            if let Some(u) = &entry.base_url {
+                cfg.base_url = u.clone();
+            }
+            if let Some(e) = &entry.api_key_env {
+                cfg.api_key_env = e.clone();
+            }
+            if let Some(f) = entry.server_side_fallback {
+                cfg.server_side_fallback = f;
+            }
+            Arc::new(AnthropicProvider::new(cfg)?)
+        }
+        ProviderKind::OpenaiCompat => {
+            let mut cfg = if name == PROVIDER_OPENAI {
+                OpenAiCompatConfig::openai()
+            } else {
+                let Some(url) = &entry.base_url else {
+                    bail!("provider `{name}` needs `base_url` in [providers.{name}]");
+                };
+                OpenAiCompatConfig::custom(&name, url)
+            };
+            if let Some(u) = &entry.base_url {
+                cfg.base_url = u.clone();
+            }
+            if entry.api_key_env.is_some() {
+                cfg.api_key_env = entry.api_key_env.clone();
+            }
+            if let Some(p) = &entry.max_tokens_param {
+                cfg.max_tokens_param = p.clone();
+            }
+            Arc::new(OpenAiCompatProvider::new(cfg)?)
+        }
+    };
+    // The config-wide default model only applies to the config-wide default provider.
+    if default_model.is_none()
+        && name
+            == config
+                .default_provider
+                .as_deref()
+                .unwrap_or(PROVIDER_ANTHROPIC)
+    {
+        default_model = config.default_model.clone();
+    }
+    if default_model.is_none() && kind == ProviderKind::Anthropic {
+        default_model = Some(anthropic::DEFAULT_MODEL.to_string());
+    }
+    Ok(ResolvedProvider {
+        provider,
+        name,
+        default_model,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+default_provider = "groq"
+default_model = "llama-3.3-70b"
+effort = "xhigh"
+budget_usd = 2.5
+
+[providers.groq]
+kind = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "CODEFORME_TEST_GROQ_KEY_UNSET"
+
+[providers.ollama]
+base_url = "http://localhost:11434/v1"
+default_model = "qwen3-coder"
+
+[pricing."llama-3.3-70b"]
+input = 0.59
+output = 0.79
+cache_read = 0.0
+"#;
+
+    #[test]
+    fn parses_sample() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.budget_usd, Some(2.5));
+        assert_eq!(c.effort().unwrap(), Some(Effort::Xhigh));
+        assert_eq!(c.providers.len(), 2);
+        assert_eq!(c.pricing["llama-3.3-70b"].output, 0.79);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_effort() {
+        assert!(Config::parse("bogus = 1").is_err());
+        assert!(
+            Config {
+                effort: Some("nope".into()),
+                ..Default::default()
+            }
+            .effort()
+            .is_err()
+        );
+    }
+
+    fn resolve(c: &Config, name: Option<&str>) -> Result<ResolvedProvider> {
+        resolve_provider(c, name, Effort::High)
+    }
+
+    #[test]
+    fn resolves_providers() {
+        let c = Config::parse(SAMPLE).unwrap();
+        // Keyless local server from config; model comes from the provider entry.
+        let r = resolve(&c, Some("ollama")).unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.default_model.as_deref()),
+            ("ollama", Some("qwen3-coder"))
+        );
+        // Config default provider needs its (unset) key, and the error says which.
+        let err = format!("{:#}", resolve(&c, None).err().unwrap());
+        assert!(err.contains("CODEFORME_TEST_GROQ_KEY_UNSET"), "{err}");
+        let err = resolve(&c, Some("nope")).err().unwrap().to_string();
+        assert!(
+            err.contains("unknown provider") && err.contains("ollama"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn custom_provider_needs_base_url() {
+        let c = Config::parse("[providers.x]\nkind = \"openai_compat\"").unwrap();
+        assert!(
+            resolve(&c, Some("x"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("base_url")
+        );
+    }
+
+    #[test]
+    fn missing_explicit_config_is_an_error_but_default_is_not() {
+        assert!(Config::load(Some(Path::new("/nonexistent/codeforme.toml"))).is_err());
+    }
+}
