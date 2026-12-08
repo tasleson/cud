@@ -234,6 +234,7 @@ mod tests {
             model: None,
             provider: None,
             effort: None,
+            ..SessionMeta::default()
         };
         let cp = Checkpoints::create(&sessions, &meta).unwrap();
         cp.begin_turn();
@@ -303,6 +304,7 @@ mod tests {
             model: None,
             provider: None,
             effort: None,
+            ..SessionMeta::default()
         };
         let cp = Checkpoints::create(&dir.path().join("sessions"), &meta).unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
@@ -374,6 +376,7 @@ mod tests {
                     model: None,
                     provider: None,
                     effort: None,
+                    ..SessionMeta::default()
                 },
                 files_changed: files,
                 turns,

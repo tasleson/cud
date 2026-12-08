@@ -27,7 +27,8 @@ mod write;
 pub use apply_patch::ApplyPatch;
 pub use bash::Bash;
 pub use conversation::{
-    CONVERSATION_FILE, ConversationStats, ConversationWriter, UndoNote, user_turn,
+    CONVERSATION_FILE, ConversationStats, ConversationWriter, LoadedConversation, UndoNote,
+    user_turn,
 };
 pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};

@@ -7,12 +7,15 @@
 //! here edits an earlier line: even an undo only adds a note to the *next* user message
 //! (see [`UndoNote`]).
 
-use crate::session::{LOG_FILE, SessionError, SessionMeta, SessionStore, now_secs};
+use crate::session::{
+    LOG_FILE, META_FILE, SessionError, SessionMeta, SessionStore, now_secs, update_meta_in,
+};
 use codeforme_core::{ContentBlock, INTERRUPTED_RESULT, Message, Role, plural};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const CONVERSATION_FILE: &str = "conversation.jsonl";
 /// How every user message that starts with a text block begins on disk (serde writes
@@ -34,15 +37,41 @@ pub struct ConversationStats {
 }
 
 /// Appends messages to a session's conversation file.
+///
+/// The file only ever grows by whole lines. After the first failed write nothing more is
+/// appended (a later line would sit behind a broken one) and the error is kept for
+/// [`Self::take_error`].
 pub struct ConversationWriter {
-    file: Mutex<File>,
+    dir: PathBuf,
+    state: Mutex<WriterState>,
     error: Mutex<Option<String>>,
+    failed: AtomicBool,
+}
+
+struct WriterState {
+    file: File,
+    messages: usize,
+    turns: usize,
+}
+
+/// True for a message the user typed (as opposed to tool results).
+fn is_prompt(m: &Message) -> bool {
+    m.role == Role::User && matches!(m.content.first(), Some(ContentBlock::Text { .. }))
 }
 
 impl ConversationWriter {
     /// Open (creating it if needed) the conversation file in `session_dir`.
+    ///
+    /// If the file does not end in a newline (a write was cut short), that last line is
+    /// cut off first, as loading does (a copy is saved next to the file). Otherwise the
+    /// next message would join the broken line, or the broken line would end up in the
+    /// middle of the file, where loading refuses it.
     pub fn open(session_dir: &Path) -> Result<ConversationWriter, SessionError> {
         let path = session_dir.join(CONVERSATION_FILE);
+        let io_err = |what: &str, source| SessionError::Io {
+            context: format!("cannot {what} {}", path.display()),
+            source,
+        };
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -50,37 +79,124 @@ impl ConversationWriter {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(PRIVATE_FILE_MODE);
         }
-        let file = opts.open(&path).map_err(|source| SessionError::Io {
-            context: format!("cannot open {}", path.display()),
-            source,
-        })?;
+        let file = opts.open(&path).map_err(|e| io_err("open", e))?;
+        let (keep, tail) = unterminated_tail(&path).map_err(|e| io_err("read", e))?;
+        if !tail.is_empty() {
+            save_torn_tail(&path, &tail, keep)?;
+        }
+        let counts = read_meta_counts(session_dir)
+            .or_else(|| count_lines(&path).map(|c| (c.messages, c.turns)))
+            .unwrap_or((0, 0));
         Ok(ConversationWriter {
-            file: Mutex::new(file),
+            dir: session_dir.to_path_buf(),
+            state: Mutex::new(WriterState {
+                file,
+                messages: counts.0,
+                turns: counts.1,
+            }),
             error: Mutex::new(None),
+            failed: AtomicBool::new(false),
         })
     }
 
     /// Append one message. A failure is remembered (see [`Self::take_error`]) rather than
     /// returned, because it is called from inside the agent loop.
     pub fn append(&self, message: &Message) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
         let result = serde_json::to_string(message)
             .map_err(io::Error::other)
             .and_then(|mut line| {
                 line.push('\n');
-                self.file.lock().unwrap().write_all(line.as_bytes())
+                state.file.write_all(line.as_bytes())
             });
-        if let Err(e) = result {
-            self.error
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| format!("cannot save the conversation: {e}"));
+        match result {
+            Ok(()) => {
+                state.messages += 1;
+                state.turns += usize::from(is_prompt(message));
+                let (m, t) = (state.messages, state.turns);
+                // The counts only speed up `sessions`; a failure here is not fatal.
+                let _ = update_meta_in(&self.dir, |meta| {
+                    meta.conversation_messages = Some(m);
+                    meta.conversation_turns = Some(t);
+                });
+            }
+            Err(e) => {
+                self.failed.store(true, Ordering::Relaxed);
+                self.error.lock().unwrap().get_or_insert_with(|| {
+                    format!("cannot save the conversation, so it will not be resumable: {e}")
+                });
+            }
         }
     }
 
-    /// The first write error since the last call, if any.
+    /// The first write error since the last call, if any. After one, nothing is appended.
     pub fn take_error(&self) -> Option<String> {
         self.error.lock().unwrap().take()
     }
+}
+
+fn read_meta_counts(session_dir: &Path) -> Option<(usize, usize)> {
+    let text = fs::read_to_string(session_dir.join(META_FILE)).ok()?;
+    let meta: SessionMeta = serde_json::from_str(&text).ok()?;
+    Some((meta.conversation_messages?, meta.conversation_turns?))
+}
+
+/// The bytes after the last newline of the file, and the offset they start at.
+fn unterminated_tail(path: &Path) -> io::Result<(usize, Vec<u8>)> {
+    const CHUNK: u64 = 8192;
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let mut buf = vec![0u8; (end - start) as usize];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf)?;
+        if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+            let keep = start + i as u64 + 1;
+            return Ok((keep as usize, read_range(&mut f, keep, len)?));
+        }
+        end = start;
+    }
+    Ok((0, read_range(&mut f, 0, len)?))
+}
+
+/// The bytes of `f` from `from` up to `len` (the length measured earlier, so a special
+/// file that never ends cannot make this grow without bound).
+fn read_range(f: &mut File, from: u64, len: u64) -> io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    f.take(len - from).read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
+/// Count messages and prompts by scanning the file line by line (no JSON parsing, and the
+/// file is never held in memory as a whole). `None` when there is no file.
+fn count_lines(path: &Path) -> Option<ConversationStats> {
+    let file = File::open(path).ok()?;
+    // Only as much as the file held when it was opened: a special file (`/dev/zero`)
+    // would otherwise never end.
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::new(file.take(len));
+    let (mut messages, mut turns) = (0, 0);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                messages += 1;
+                turns += usize::from(line.starts_with(USER_PROMPT_PREFIX.as_bytes()));
+            }
+        }
+    }
+    Some(ConversationStats { messages, turns })
 }
 
 /// A user message made of the user's prompt, preceded by `note` if there is one. The note
@@ -152,16 +268,17 @@ impl SessionStore {
         self.dir.join(id).join(CONVERSATION_FILE)
     }
 
-    /// Cheap size of the saved conversation (no JSON parsing); `None` when there is none.
-    pub(crate) fn conversation_stats(&self, id: &str) -> Option<ConversationStats> {
-        let text = fs::read_to_string(self.conversation_path(id)).ok()?;
-        let lines = text.lines().filter(|l| !l.trim().is_empty());
-        let (mut messages, mut turns) = (0, 0);
-        for l in lines {
-            messages += 1;
-            turns += usize::from(l.starts_with(USER_PROMPT_PREFIX));
+    /// Size of the saved conversation: from the counts kept in the metadata, or, for a
+    /// session that predates them, by scanning the file. `None` when there is none.
+    pub(crate) fn conversation_stats(
+        &self,
+        id: &str,
+        meta: &SessionMeta,
+    ) -> Option<ConversationStats> {
+        match (meta.conversation_messages, meta.conversation_turns) {
+            (Some(messages), Some(turns)) => Some(ConversationStats { messages, turns }),
+            _ => count_lines(&self.conversation_path(id)),
         }
-        Some(ConversationStats { messages, turns })
     }
 
     /// The saved conversation of `id`.
@@ -170,9 +287,19 @@ impl SessionStore {
     /// ran) is completed with error results, and those are saved too, so that it is valid
     /// to continue and the file stays append-only.
     pub fn load_conversation(&self, id: &str) -> Result<Vec<Message>, SessionError> {
+        self.load_conversation_checked(id).map(|l| l.messages)
+    }
+
+    /// Like [`Self::load_conversation`], and also reports what was repaired.
+    ///
+    /// A last line that is cut short or does not parse (the process died while writing
+    /// it) is removed from the file after a copy of it was saved next to it, and a warning
+    /// says so. A damaged line anywhere else is an error: the history after it cannot be
+    /// trusted, and guessing would change what the model is sent.
+    pub fn load_conversation_checked(&self, id: &str) -> Result<LoadedConversation, SessionError> {
         self.load_meta(id)?;
         let path = self.conversation_path(id);
-        let text = fs::read_to_string(&path).map_err(|e| match e.kind() {
+        let bytes = fs::read(&path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => SessionError::Msg(format!(
                 "session `{id}` has no saved conversation (it was recorded before conversations \
                  were saved), so it cannot be resumed; its file changes can still be undone"
@@ -182,20 +309,16 @@ impl SessionStore {
                 source: e,
             },
         })?;
-        let mut messages = Vec::new();
-        for (n, line) in text
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty())
-        {
-            let m = serde_json::from_str::<Message>(line).map_err(|e| {
-                SessionError::Msg(format!(
-                    "corrupt conversation {} line {}: {e}",
-                    path.display(),
-                    n + 1
-                ))
-            })?;
-            messages.push(m);
+        let mut warnings = Vec::new();
+        let (mut messages, good_len) = parse_lines(&bytes, &path)?;
+        if good_len < bytes.len() {
+            let backup = save_torn_tail(&path, &bytes[good_len..], good_len)?;
+            warnings.push(format!(
+                "the last line of {} was incomplete (the process probably stopped while \
+                 writing it) and was dropped; a copy is in {}",
+                path.display(),
+                backup.display()
+            ));
         }
         if let Some(fix) = dangling_tool_results(&messages) {
             if let Ok(w) = ConversationWriter::open(&self.dir.join(id)) {
@@ -203,7 +326,14 @@ impl SessionStore {
             }
             messages.push(fix);
         }
-        Ok(messages)
+        // Bring the counts kept for `sessions` in line with what was actually loaded.
+        let turns = messages.iter().filter(|m| is_prompt(m)).count();
+        let total = messages.len();
+        let _ = update_meta_in(&self.dir.join(id), |m| {
+            m.conversation_messages = Some(total);
+            m.conversation_turns = Some(turns);
+        });
+        Ok(LoadedConversation { messages, warnings })
     }
 
     /// The most recently used session of `workspace` that has a saved conversation.
@@ -274,6 +404,80 @@ impl SessionStore {
             &serde_json::json!({"ts": now_secs(), "event": "undo_noted", "upto": note.events}),
         );
     }
+}
+
+/// A conversation read back, and what had to be repaired to read it.
+#[derive(Debug)]
+pub struct LoadedConversation {
+    pub messages: Vec<Message>,
+    pub warnings: Vec<String>,
+}
+
+/// Parse the lines of a conversation file. Returns the messages and the length of the part
+/// of `bytes` they came from: it is shorter than `bytes` when the last line is torn.
+fn parse_lines(bytes: &[u8], path: &Path) -> Result<(Vec<Message>, usize), SessionError> {
+    let mut messages = Vec::new();
+    let mut offset = 0;
+    let mut number = 0;
+    while offset < bytes.len() {
+        number += 1;
+        let (line, next, complete) = match bytes[offset..].iter().position(|b| *b == b'\n') {
+            Some(i) => (&bytes[offset..offset + i], offset + i + 1, true),
+            None => (&bytes[offset..], bytes.len(), false),
+        };
+        let is_last = next >= bytes.len();
+        if !complete {
+            // no newline: the write was cut short, whatever the text looks like
+            return Ok((messages, offset));
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            offset = next;
+            continue;
+        }
+        match serde_json::from_slice::<Message>(line) {
+            Ok(m) => messages.push(m),
+            Err(_) if is_last => return Ok((messages, offset)),
+            Err(e) => {
+                return Err(SessionError::Msg(format!(
+                    "corrupt conversation {} line {number}: {e}; only a damaged last line is \
+                     repaired automatically, so remove or fix this one to resume",
+                    path.display()
+                )));
+            }
+        }
+        offset = next;
+    }
+    Ok((messages, offset))
+}
+
+/// Keep a copy of the torn tail in a file of its own, then cut it off the conversation.
+fn save_torn_tail(path: &Path, tail: &[u8], keep: usize) -> Result<PathBuf, SessionError> {
+    let fail = |what: &str, source| SessionError::Io {
+        context: format!("cannot {what} {}", path.display()),
+        source,
+    };
+    let mut backup = path.with_file_name(format!("{CONVERSATION_FILE}.torn-{}", now_secs()));
+    let mut n = 1;
+    while backup.exists() {
+        backup = path.with_file_name(format!("{CONVERSATION_FILE}.torn-{}-{n}", now_secs()));
+        n += 1;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(PRIVATE_FILE_MODE);
+    }
+    opts.open(&backup)
+        .and_then(|mut f| f.write_all(tail))
+        .map_err(|e| fail("save the damaged end of", e))?;
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_len(keep as u64))
+        .map_err(|e| fail("repair", e))?;
+    Ok(backup)
 }
 
 /// The results missing after a final assistant message that has tool calls.
@@ -404,16 +608,162 @@ mod tests {
         assert_eq!(r.store.list()[0].conversation.unwrap().messages, 3);
     }
 
+    const GOOD: &str = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n";
+
     #[test]
-    fn corrupt_line_is_reported_with_its_number() {
+    fn corrupt_line_in_the_middle_is_an_error_with_its_number() {
         let r = rig();
         fs::write(
             r.cp.session_dir().join(CONVERSATION_FILE),
-            "{\"role\":\"user\",\"content\":[]}\nnot json\n",
+            format!("{GOOD}not json\n{GOOD}"),
         )
         .unwrap();
         let err = r.store.load_conversation("s1").unwrap_err().to_string();
-        assert!(err.contains("line 2"), "{err}");
+        assert!(
+            err.contains("line 2") && err.contains("only a damaged last line"),
+            "{err}"
+        );
+    }
+
+    /// A process that died while writing leaves a last line without its newline, or a
+    /// complete-looking line that is not JSON. Either is dropped, saved aside and reported,
+    /// and the session can be resumed and continued.
+    #[test]
+    fn a_torn_last_line_is_backed_up_dropped_and_reported() {
+        for (name, tail) in [
+            (
+                "cut short",
+                "{\"role\":\"assistant\",\"content\":[{\"type\":\"te",
+            ),
+            (
+                "valid but unterminated",
+                "{\"role\":\"assistant\",\"content\":[]}",
+            ),
+            ("garbage with newline", "{\"role\":\"assi}\n"),
+        ] {
+            let r = rig();
+            let path = r.cp.session_dir().join(CONVERSATION_FILE);
+            fs::write(&path, format!("{GOOD}{GOOD}{tail}")).unwrap();
+            let loaded = r.store.load_conversation_checked("s1").unwrap();
+            assert_eq!(loaded.messages.len(), 2, "{name}");
+            assert_eq!(loaded.warnings.len(), 1, "{name}");
+            assert!(loaded.warnings[0].contains("incomplete"), "{name}");
+            // the file now ends after the last good line, and the tail was kept
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("{GOOD}{GOOD}"),
+                "{name}"
+            );
+            let backups: Vec<_> = fs::read_dir(r.cp.session_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".torn-"))
+                .collect();
+            assert_eq!(backups.len(), 1, "{name}");
+            assert_eq!(
+                fs::read_to_string(backups[0].path()).unwrap(),
+                tail,
+                "{name}"
+            );
+            // loading again finds nothing more to repair, and appending works
+            assert!(
+                r.store
+                    .load_conversation_checked("s1")
+                    .unwrap()
+                    .warnings
+                    .is_empty()
+            );
+            let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+            w.append(&Message::user_text("next"));
+            assert_eq!(r.store.load_conversation("s1").unwrap().len(), 3, "{name}");
+            assert_eq!(
+                r.store.list()[0].conversation.unwrap().messages,
+                3,
+                "{name}"
+            );
+        }
+    }
+
+    /// Opening to append must repair a torn tail the way loading does, so that the broken
+    /// line never ends up in the middle of the file.
+    #[test]
+    fn writing_after_a_torn_tail_leaves_a_file_that_loads() {
+        for (name, tail) in [
+            ("cut short", "{\"role\":\"us"),
+            (
+                "valid but unterminated",
+                "{\"role\":\"user\",\"content\":[]}",
+            ),
+            ("no good line before it", ""),
+        ] {
+            let r = rig();
+            let path = r.cp.session_dir().join(CONVERSATION_FILE);
+            let head = if name == "no good line before it" {
+                ""
+            } else {
+                GOOD
+            };
+            let tail = if tail.is_empty() { "{\"ro" } else { tail };
+            fs::write(&path, format!("{head}{tail}")).unwrap();
+            let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+            w.append(&Message::user_text("next"));
+            let loaded = r.store.load_conversation_checked("s1").unwrap();
+            assert!(loaded.warnings.is_empty(), "{name}: {:?}", loaded.warnings);
+            let expect = usize::from(!head.is_empty()) + 1;
+            assert_eq!(loaded.messages.len(), expect, "{name}");
+            assert!(
+                loaded.messages[expect - 1].text().contains("next"),
+                "{name}"
+            );
+            let saved: Vec<_> = fs::read_dir(r.cp.session_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".torn-"))
+                .map(|e| fs::read_to_string(e.path()).unwrap())
+                .collect();
+            assert_eq!(saved, [tail], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_writer_stops_after_its_first_error_and_reports_it_once() {
+        if !Path::new("/dev/full").exists() {
+            return;
+        }
+        let r = rig();
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        w.append(&Message::user_text("one"));
+        let err = w.take_error().expect("the failure is reported");
+        assert!(err.contains("cannot save the conversation"), "{err}");
+        // nothing else is attempted, and nothing more is reported
+        w.append(&Message::user_text("two"));
+        assert!(w.take_error().is_none());
+        assert!(w.failed.load(Ordering::Relaxed));
+        assert_eq!(r.store.meta("s1").unwrap().conversation_messages, None);
+    }
+
+    /// Sessions recorded before the counts were kept in the metadata are counted by
+    /// scanning the file, and the counts then follow appends.
+    #[test]
+    fn sessions_without_counts_in_meta_are_scanned_and_then_tracked() {
+        let r = rig();
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        let result = "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"x\",\"is_error\":false}]}\n";
+        fs::write(&path, format!("{GOOD}{result}{GOOD}")).unwrap();
+        assert_eq!(r.store.meta("s1").unwrap().conversation_messages, None);
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (3, 2));
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        w.append(&Message::user_text("more"));
+        let meta = r.store.meta("s1").unwrap();
+        assert_eq!(
+            (meta.conversation_messages, meta.conversation_turns),
+            (Some(4), Some(3))
+        );
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (4, 3));
     }
 
     #[test]

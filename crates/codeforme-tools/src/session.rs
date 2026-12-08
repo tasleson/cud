@@ -80,6 +80,36 @@ pub struct SessionMeta {
     /// Reasoning effort the session last ran with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Messages in `conversation.jsonl`, kept here so listing sessions does not read the
+    /// conversations. Sessions from before this field are counted by scanning the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_messages: Option<usize>,
+    /// Prompts typed by the user (see `conversation_messages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_turns: Option<usize>,
+}
+
+/// Held around every read-modify-write of a `meta.json`, so that two threads (the
+/// conversation writer after each message, a model switch from the UI) cannot overwrite
+/// each other's change. Other processes are kept out by the session lock.
+static META_LOCK: Mutex<()> = Mutex::new(());
+
+/// Rewrite the metadata file of the session in `session_dir`.
+pub(crate) fn update_meta_in(
+    session_dir: &Path,
+    change: impl FnOnce(&mut SessionMeta),
+) -> Result<SessionMeta, SessionError> {
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = session_dir.join(META_FILE);
+    let text =
+        fs::read_to_string(&path).map_err(io_err(format!("cannot read {}", path.display())))?;
+    let mut meta: SessionMeta = serde_json::from_str(&text).map_err(|e| {
+        SessionError::Msg(format!("corrupt session metadata {}: {e}", path.display()))
+    })?;
+    change(&mut meta);
+    let json = serde_json::to_vec_pretty(&meta).expect("serializable");
+    atomic_write(&path, &json).map_err(io_err("cannot write session metadata"))?;
+    Ok(meta)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,8 +185,11 @@ impl Checkpoints {
             dir.display()
         )))?;
         let json = serde_json::to_vec_pretty(meta).expect("serializable");
-        atomic_write(&dir.join(META_FILE), &json)
-            .map_err(io_err("cannot write session metadata"))?;
+        {
+            let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            atomic_write(&dir.join(META_FILE), &json)
+                .map_err(io_err("cannot write session metadata"))?;
+        }
         Ok(Checkpoints {
             dir,
             state: Mutex::default(),
@@ -177,9 +210,22 @@ impl Checkpoints {
         }
         let store = SessionStore::new(sessions_dir);
         let turn = store.highest_turn(&meta.id);
-        let json = serde_json::to_vec_pretty(meta).expect("serializable");
-        atomic_write(&dir.join(META_FILE), &json)
-            .map_err(io_err("cannot write session metadata"))?;
+        {
+            // The conversation counts belong to the saved conversation, not to the caller's
+            // copy of the metadata, which may be older.
+            let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut meta = meta.clone();
+            if let Ok(old) = fs::read_to_string(dir.join(META_FILE))
+                .map_err(|_| ())
+                .and_then(|t| serde_json::from_str::<SessionMeta>(&t).map_err(|_| ()))
+            {
+                meta.conversation_messages = old.conversation_messages;
+                meta.conversation_turns = old.conversation_turns;
+            }
+            let json = serde_json::to_vec_pretty(&meta).expect("serializable");
+            atomic_write(&dir.join(META_FILE), &json)
+                .map_err(io_err("cannot write session metadata"))?;
+        }
         create_private_dir_all(&dir.join(CHECKPOINTS_DIR)).map_err(io_err(format!(
             "cannot create session directory {}",
             dir.display()
@@ -530,12 +576,8 @@ impl SessionStore {
         id: &str,
         change: impl FnOnce(&mut SessionMeta),
     ) -> Result<SessionMeta, SessionError> {
-        let mut meta = self.load_meta(id)?;
-        change(&mut meta);
-        let json = serde_json::to_vec_pretty(&meta).expect("serializable");
-        atomic_write(&self.dir.join(id).join(META_FILE), &json)
-            .map_err(io_err("cannot write session metadata"))?;
-        Ok(meta)
+        self.load_meta(id)?;
+        update_meta_in(&self.dir.join(id), change)
     }
 
     /// The highest turn number ever used in a session: checkpoints that still exist,
@@ -648,7 +690,7 @@ impl SessionStore {
                 }
                 let undone = UndoHistory::read(&self.dir.join(&id).join(LOG_FILE));
                 files.extend(undone.files);
-                let conversation = self.conversation_stats(&id);
+                let conversation = self.conversation_stats(&id, &meta);
                 Some(SessionSummary {
                     meta,
                     conversation,
@@ -1065,6 +1107,7 @@ mod tests {
                 model: None,
                 provider: None,
                 effort: None,
+                ..SessionMeta::default()
             };
             let cp = Arc::new(Checkpoints::create(&sessions, &meta).unwrap());
             let env = ToolEnv::new(cp.clone());
@@ -1461,6 +1504,7 @@ mod tests {
                 model: None,
                 provider: None,
                 effort: None,
+                ..SessionMeta::default()
             };
             Checkpoints::create(dir.path(), &meta).unwrap();
         }
@@ -1670,6 +1714,7 @@ mod tests {
             model: None,
             provider: None,
             effort: None,
+            ..SessionMeta::default()
         };
         fs::write(
             r.cp.session_dir().join(META_FILE),
@@ -1749,5 +1794,41 @@ mod tests {
                 "{sub}: {e:?}"
             );
         }
+    }
+
+    /// Updates of different fields from several threads must all survive.
+    #[test]
+    fn concurrent_metadata_updates_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = SessionMeta {
+            id: "s1".into(),
+            ..SessionMeta::default()
+        };
+        Checkpoints::create(dir.path(), &meta).unwrap();
+        let store = SessionStore::new(dir.path());
+        const ROUNDS: usize = 100;
+        type Setter = fn(&mut SessionMeta, usize);
+        let setters: [Setter; 4] = [
+            |m, i| m.model = Some(i.to_string()),
+            |m, i| m.effort = Some(i.to_string()),
+            |m, i| m.conversation_messages = Some(i),
+            |m, i| m.conversation_turns = Some(i),
+        ];
+        std::thread::scope(|scope| {
+            for set in setters {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 1..=ROUNDS {
+                        store.update_meta("s1", |m| set(m, i)).unwrap();
+                    }
+                });
+            }
+        });
+        let m = store.meta("s1").unwrap();
+        let last = ROUNDS.to_string();
+        assert_eq!(m.model.as_deref(), Some(last.as_str()));
+        assert_eq!(m.effort.as_deref(), Some(last.as_str()));
+        assert_eq!(m.conversation_messages, Some(ROUNDS));
+        assert_eq!(m.conversation_turns, Some(ROUNDS));
     }
 }
