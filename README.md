@@ -33,7 +33,8 @@ Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agen
 loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
 checkpoints, conversation storage, sandbox), `codeforme-lint` (linter detection,
-command lines and output parsers for `lint`), `codeforme-perm` (permission engine),
+command lines and output parsers for `lint`), `codeforme-lsp` (the language server client),
+`codeforme-perm` (permission engine),
 `codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
 `codeforme-cli` (the `codeforme` binary).
 
@@ -91,7 +92,9 @@ plugins) inside the shell sandbox, and a review is what you point at code you do
 trust yet, so `--yes` does not approve it there. Without `--lint` it is refused with a
 tool result that says it is unavailable, the prompt tells the model to report that lint
 was not run, and a line on stderr says it was skipped. With `--lint` it is decided like
-any tool call: `--yes`, an allow rule, or a prompt.
+any tool call: `--yes`, an allow rule, or a prompt. The language server tools (`lsp_*`,
+see "Language servers") run project code the same way and follow the same rule: refused
+without `--lint`, decided like any tool with it.
 
 The review ends with a fenced block the CLI reads:
 
@@ -136,6 +139,7 @@ interrupted request, prints the summary and exits 130.
 | `spell_check` | Misspellings in identifiers, comments and strings with the `typos` library (its list of known misspellings, so unusual words are not flagged), in-process. Identifiers are split into words; output is `path:line:col typo -> suggestion` with the suggestion in the case of the typo. Respects `.gitignore`; skips binary and oversized files, lock files, minified and generated files. A `typos.toml`, `_typos.toml` or `.typos.toml` in the workspace root is honored for `extend-words`, `extend-identifiers`, `extend-ignore-words-re`, `extend-ignore-identifiers-re` and `files.extend-exclude`; per-file-type tables, locale and `check-*` switches are not. Project names and jargon the list knows as misspellings (`ratatui`) belong in `extend-words`. `include`/`exclude`, `max_results` (default 100). |
 | `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent codeforme processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
 | `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the Landlock sandbox, no terminal, a timeout and a process-group kill. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CODEFORME_*` variable. `bash` keeps the whole environment: its commands are chosen by the model and asked about, and `gh` or `aws` working there is intended. A run without write restrictions (Landlock unavailable), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
+| `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_diagnostics` | Ask a real language server (see "Language servers"): where the symbol at a position is defined, every use of it, its type and documentation, and the errors and warnings of a file. A position is a 1-based `line` plus a `symbol` name on that line (or a 1-based `column` in characters); `occurrence` picks the n-th repeat of a name. Results are `path:line:col: source line`, workspace-relative, bounded (`max_results`, default 100, for references and diagnostics). Locations outside the workspace (dependencies, the standard library) are shown without source. Class `shell`, like `lint`: they ask by default. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
@@ -165,14 +169,17 @@ beats every allow, including an "always" you answered earlier. Read-only tools
 (`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
 `outline`, `find_symbol`, `find_risky_code`, `find_todos`, `spell_check`,
 `diff`, `git_*`) are allowed by default;
-`edit`, `multi_edit`, `write`, `apply_patch`, `bash` and `lint` follow
+`edit`, `multi_edit`, `write`, `apply_patch`, `bash`, `lint` and the `lsp_*` tools follow
 `permissions.default` (`ask` unless configured). `lint` is classed with the shell
 because it executes project-controlled code. Its prompt lists the exact commands it
 will run (built by the same code that runs them, for example
 `lint .: runs project code ... in the workspace root: cargo clippy --message-format=json --workspace --all-targets`),
 `--read-only` denies it, and an "always" answer is not offered; use `--yes` or a rule
 (`tool = "lint"`, `action = "allow"`; a rule pattern has no command to match) to skip
-the question. Network tools (`audit_dependencies`) are a class of their
+the question. The `lsp_*` tools are classed with the shell for the same reason (a language
+server runs build scripts, proc macros and plugins), obey `--read-only` and `deny` rules for
+their `path`, and ask on each call; an "always" answer covers every later call of that tool
+(the server stays running for the session anyway). Network tools (`audit_dependencies`) are a class of their
 own: they always ask, even with `default = "allow"` (a `deny` default still denies),
 until a rule (`tool = "audit_dependencies"`, `action = "allow"`) or an "always" answer
 says otherwise. An "always" answer for `audit_dependencies` covers every later call, including `refresh = true`, which forces a download. The prompt names what is fetched and from where and that an unpacked copy is written to the user cache directory, and `--read-only`
@@ -269,9 +276,9 @@ A review turn (`/review`, `codeforme review`) is stricter than `--read-only` whe
 matters: while it runs, write tools, unknown tools and `bash` are denied before any rule,
 `--yes` or earlier "always" answer is looked at, so even a model that ignores the prompt
 cannot change files. The inspection tools and `audit_dependencies` keep their normal rules
-and prompts. `lint` is the exception that can run project code, which the sandbox confines
-(writes only, not reads or the network) but does not prevent: a headless review refuses it
-unless `--lint` is given (even with `--yes`), and in the TUI it asks on every call, with no
+and prompts. `lint` and the `lsp_*` tools are the exception that can run project code, which
+the sandbox confines (writes only, not reads or the network) but does not prevent: a headless
+review refuses them unless `--lint` is given (even with `--yes`), and in the TUI it asks on every call, with no
 "always" and no effect from `--yes` or an earlier "always". The restriction belongs to the turn: in the TUI the next
 ordinary prompt edits again.
 
@@ -331,8 +338,8 @@ Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions
 `/compact [FOCUS]` (see "Context compaction"), `/clear` (new session) and `/quit`. `/review` runs the review described under Run as
 an ordinary turn (the transcript shows `/review ...`; the model's review streams in),
 on the uncommitted changes or on a range such as `main..HEAD`. Edits and the shell are
-refused during it, `audit_dependencies` asks as usual, `lint` asks on every call (no
-"always"), and with nothing to review it says so without a model call. The repository is
+refused during it, `audit_dependencies` asks as usual, `lint` and the `lsp_*` tools ask on
+every call (no "always"), and with nothing to review it says so without a model call. The repository is
 examined in the background, so the screen stays responsive, and Ctrl-C drops a review
 that has not started. It waits for a running turn, like `/model`. Model, effort and provider can be changed between turns; the
 conversation is kept. Switching in the middle of a conversation makes the provider
@@ -517,6 +524,94 @@ process that starts its own session (`setsid`) escapes the group and keeps
 running; if it holds the output pipes open the tool waits at most 2 s, returns
 what was captured, and says so.
 
+## Language servers
+
+`lsp_definition`, `lsp_references`, `lsp_hover` and `lsp_diagnostics` put a real language
+server behind the model's questions: what a name resolves to through imports, traits and
+macros, who calls a function, what type an expression has, and what the compiler says about
+a file, including edits made a moment ago. There are four tools rather than one with an
+`operation` field because each has a small flat schema and a rule can name the one it means.
+
+The model reasons in lines and names, not UTF-16 offsets, so a position is a 1-based
+`line` plus either `symbol` (a name on that line; `occurrence` picks the n-th repeat) or
+`column` (1-based, in characters). The client converts to what the server counts in,
+asking for UTF-8 offsets and falling back to UTF-16, so non-ASCII text lands on the
+right character. Results are `path:line:col: source line`; `lsp_diagnostics` prints
+`path:line:col severity [source/code] message`, errors first, and without a `path` it
+covers the files the edit tools changed this session and those already open in a server
+(at most 20). Output is bounded like the other tools, with a note saying what was cut.
+
+Servers are started on first use, one per language and project root, and kept for the
+session. Built in: `rust-analyzer` (`.rs`), `pyright-langserver` with `pylsp` as a
+fallback (`.py`), `typescript-language-server` (`.ts`, `.tsx`, `.js`, `.jsx` and the
+module variants), `gopls` (`.go`) and `clangd` (C and C++). The root is the nearest
+directory with one of the server's root markers (for rust-analyzer the `Cargo.toml` of
+the enclosing `[workspace]`, else of the package), never above the workspace. A server
+that is not installed is not an error to puzzle over: the result names it, says how to
+install it and which `[lsp.<name>]` setting points to another program or turns it off.
+A server that dies is restarted once; after a second crash the tools say so and leave it
+alone for the rest of the session.
+
+Before each query the file's text is read from disk and sent to the server if it
+differs from what it has (`didOpen` or `didChange`, then `didSave`), and the other open
+files are checked the same way, so edits made by any tool, or outside codeforme, are seen
+without bookkeeping. A server that is still indexing is waited for (`lsp_index_wait_secs`);
+a request the server could not answer yet is asked again a few times. Diagnostics are
+pulled when the server supports it and otherwise waited for until publication settles;
+when none arrive in time the result says so instead of claiming the file is clean.
+Every request has a timeout (`lsp_timeout_secs`, default 30) and is cancelled at the
+server (`$/cancelRequest`) when it expires or you interrupt the run. The server's own
+requests (`workspace/configuration`, progress, capability registration) get plain
+answers, and its standard error goes to the log (`tui.log` in the TUI, stderr otherwise,
+at `-vv`), never to the screen.
+
+```toml
+lsp_timeout_secs = 30        # each request
+lsp_index_wait_secs = 15     # how long a query waits for indexing
+
+[lsp.rust-analyzer]          # change a built-in server field by field
+command = "/opt/ra/rust-analyzer"
+settings = { rust-analyzer = { cargo = { features = "all" } } }  # answers workspace/configuration
+
+[lsp.gopls]
+enabled = false              # never start it
+
+[lsp.zls]                    # a new server needs command and extensions
+command = "zls"
+extensions = ["zig"]
+language_id = "zig"          # default: the extension
+root_markers = ["build.zig"]
+args = []
+env = { }                    # extra environment variables
+initialization_options = { } # sent with initialize
+```
+
+A language server runs the project's own code, exactly like `lint`: cargo build scripts
+and proc macros, eslint and type checker plugins. So the tools are class `shell` (see
+Permissions): they ask by default, `--read-only` and a headless `review` without `--lint`
+refuse them, and the process is started through the same runner as `lint` and `bash`:
+under the Landlock sandbox (writes only in the workspace, `/tmp` and `sandbox_write_paths`;
+a toolchain that caches elsewhere, such as `~/.cargo` for rust-analyzer or `~/.cache` for
+some servers, needs that setting), without a terminal, with provider keys, cloud and CI
+tokens and `CODEFORME_*` variables removed from its environment (a variable in the
+server's own `env` table is kept), in a process group of its own. When Landlock is not
+available the first result says the server ran without write restrictions. The sandbox is
+not a security boundary (see Shell sandbox), and servers write build output and caches
+inside the workspace (`target/`, `.cache/`), which undo does not track.
+
+Servers are shut down (`shutdown`, `exit`, then a kill after two seconds) when a `run` or
+review ends and when the TUI quits. If the session is dropped any other way the process
+group is killed; a second Ctrl-C-style signal that forces the TUI out kills them before
+exiting; and after a SIGKILL of codeforme itself a well-behaved server exits when its input
+closes.
+
+Limits: there is no `documentSymbol`, rename or code action tool (use `outline`,
+`find_symbol` and `edit`); a file must be UTF-8 text; a definition outside the workspace
+is located but not shown, since `read_file` would refuse it; a server that needs project
+setup (a Python virtual environment, `compile_commands.json` for clangd) reports what it
+can without it; and results are only as complete as the server's indexing, so an empty
+answer right after start deserves a second try.
+
 ## Budget
 
 The budget (`--budget` / `budget_usd`) caps what this codeforme process has spent plus
@@ -546,6 +641,8 @@ compact_threshold_pct = 80  # percent of the window at which that starts (above 
 compact_keep_turns = 2   # latest prompts, with their replies and tool calls, kept verbatim (at least 1)
 sandbox = "landlock"     # landlock | off (shell write restrictions, Linux)
 sandbox_write_paths = [] # extra directories the sandboxed shell may write to
+lsp_timeout_secs = 30    # each language server request (see "Language servers")
+lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
 
 # Any OpenAI-compatible server (OpenAI itself is built in as "openai").
 [providers.ollama]
@@ -558,6 +655,9 @@ api_key_env = "GROQ_API_KEY"
 
 [providers.anthropic]    # optional overrides
 server_side_fallback = false
+
+[lsp.pylsp]              # language servers: see "Language servers" for the fields
+enabled = false
 
 # USD per million tokens. Built-in prices exist only for the Claude models in
 # crates/codeforme-usage/src/pricing.toml; other models report tokens with
