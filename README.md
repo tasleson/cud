@@ -76,6 +76,8 @@ interrupted request, prints the summary and exits 130.
 | `apply_patch` | Unified diff, multi-file, with create/delete/rename. Offset search, whitespace tolerance and GNU-style fuzz; validates every hunk before writing anything. |
 | `diff` | Unified diff of two files, or a file against given text (`similar`). |
 | `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). Without a path they cover the workspace directory, which matters when it is a subdirectory of the repository. `git_diff` shows mode changes and exact renames; an edited rename appears as a delete and an add. |
+| `find_duplicates` | Copy-paste detection in-process via the `duplihere` library over the same gitignore-aware walk (binary and very large files skipped). Inputs `path`, `include`/`exclude` globs, `min_lines` (default 6), `max_results` (default 20), `snippets`. Lists each group with its line count and `path:start-end` locations, most removable lines first, with scanned-file and duplicate-line totals. |
+| `scan_secrets` | Hard-coded credential scan, in-process. Rules for AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI and Anthropic keys, private key headers, JWTs and `password = "..."` style assignments; entropy and placeholder checks cut false positives. Inputs `path`, `include`/`exclude`, `max_results` (default 100) and `diff` (only lines added by the uncommitted changes, including untracked files). Output is rule, `path:line` and a redacted preview (first characters and length), never the value. Hidden files such as `.env` are scanned; add `codeforme:allow-secret` to a line to accept it. Heuristic, so expect some misses and the odd false positive. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
@@ -102,7 +104,8 @@ Each tool call is checked before it runs. Order: hard denies, `--read-only`,
 configured `deny` rules, session grants ("always"), the other configured rules
 (first match wins), the tool default, and finally `--yes`. A `deny` rule therefore
 beats every allow, including an "always" you answered earlier. Read-only tools
-(`read_file`, `list_dir`, `grep`, `glob`, `diff`, `git_*`) are allowed by default;
+(`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `diff`,
+`git_*`) are allowed by default;
 `edit`, `multi_edit`, `write`, `apply_patch` and `bash` follow `permissions.default`
 (`ask` unless configured).
 
@@ -154,7 +157,7 @@ How rules match:
   with symlinks resolved (and, on macOS, ignoring case, like its default file system), so a link into a denied directory does not get around a
   deny rule, and an allow rule does not cover a link that leaves its directory.
 - A `deny` rule with a pattern also applies inside the tools that walk directories or
-  read history. `grep`, `glob` and `list_dir` leave matching entries out (a link is
+  read history. `grep`, `glob`, `list_dir`, `find_duplicates` and `scan_secrets` leave matching entries out (a link is
   judged by where it leads too) and refuse a `path` that is itself denied or lies inside
   a denied directory. `git_status` and `git_diff` leave matching files out, `git_log`
   and `git_blame` refuse a denied `path`. Output that hid something ends with
@@ -474,9 +477,18 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    Sessions keep their whole conversation and resume with `--continue` and
    `--resume`. Resuming with another provider or model is allowed; the new model
    rebuilds its own prompt cache (see Conversation storage).
-4. **Code quality.** Duplicate detection through the `duplihere` library, and a
-   built-in guidelines pass (DRY, KISS, YAGNI, Rust API guidelines, OWASP) used
-   both in the system prompt and as a review step.
+4. **Code quality** (in progress). Done so far: duplicate detection through the
+   `duplihere` library (`find_duplicates`), in-process secret scanning
+   (`scan_secrets`), and a short guidelines section (DRY, KISS, YAGNI, Rust API
+   guidelines, OWASP secure coding) in the system prompt, with a longer review
+   checklist in `codeforme-core` for the review step. Still to come: a
+   dependency audit against the RustSec advisory database through the `rustsec`
+   crate; lint diagnostics from the project's native linters (such as
+   `cargo clippy`, run on demand); and complexity metrics through tree-sitter,
+   pulled forward from milestone 5, whose outlines can reuse the same parsers.
+   Last, an on-demand review step, `/review` in the TUI and a `codeforme review`
+   subcommand, that reviews the working-tree diff against the guidelines and
+   runs the quality tools on the changed files.
 5. **Code intelligence and scale.** Tree-sitter outlines and symbol search, an
    LSP client for definitions, references and diagnostics, an MCP client,
    context compaction, and subagents with separately attributed cost.
