@@ -33,6 +33,14 @@ impl Fixture {
         std::fs::write(p, bytes).unwrap();
     }
 
+    pub fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.root().join(rel)).unwrap()
+    }
+
+    pub fn exists(&self, rel: &str) -> bool {
+        self.root().join(rel).exists()
+    }
+
     pub async fn run(&self, tool: &dyn Tool, input: Value) -> Result<String, ToolError> {
         tool.call(input, &self.ctx()).await.map(|o| o.content)
     }

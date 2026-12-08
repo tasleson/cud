@@ -1,6 +1,8 @@
 //! Built-in tools. To add a tool: implement [`codeforme_core::Tool`] in a new module,
 //! then add one line to [`register_builtin`].
 
+mod apply_patch;
+mod edit;
 mod env;
 mod fsutil;
 mod glob;
@@ -10,8 +12,12 @@ mod path;
 mod read_file;
 #[cfg(test)]
 mod testutil;
+mod textfile;
 mod walk;
+mod write;
 
+pub use apply_patch::ApplyPatch;
+pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
 pub use fsutil::{atomic_write, resolve_for_write};
 pub use glob::Glob;
@@ -19,6 +25,7 @@ pub use grep::Grep;
 pub use list_dir::ListDir;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
+pub use write::Write;
 
 use codeforme_core::ToolRegistry;
 use std::sync::Arc;
@@ -40,7 +47,11 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
         .register(ReadFile::new(env.clone()))
         .register(ListDir)
         .register(Grep)
-        .register(Glob);
+        .register(Glob)
+        .register(Edit::new(env.clone()))
+        .register(MultiEdit::new(env.clone()))
+        .register(Write::new(env.clone()))
+        .register(ApplyPatch::new(env.clone()));
 }
 
 #[cfg(test)]
@@ -54,6 +65,18 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, ["glob", "grep", "list_dir", "read_file"]);
+        assert_eq!(
+            names,
+            [
+                "apply_patch",
+                "edit",
+                "glob",
+                "grep",
+                "list_dir",
+                "multi_edit",
+                "read_file",
+                "write"
+            ]
+        );
     }
 }
