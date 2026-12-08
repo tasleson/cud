@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use codeforme_core::{
     Agent, AgentConfig, AgentEvent, CancellationToken, ContentBlock, FinishReason, Message, Role,
-    StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry,
+    StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry,
 };
 use codeforme_providers::MockProvider;
 use codeforme_usage::{Cost, PricingTable, TokenUsage, UsageTracker};
@@ -78,15 +78,7 @@ fn agent(provider: Arc<MockProvider>, budget: Option<f64>, max_iterations: usize
     config.max_iterations = max_iterations;
     let tracker =
         UsageTracker::new("test", PricingTable::builtin()).with_budget(budget.map(Cost::from_usd));
-    Agent::new(
-        provider,
-        tools,
-        ToolContext {
-            workspace_root: ".".into(),
-        },
-        config,
-        tracker,
-    )
+    Agent::new(provider, tools, ToolContext::new("."), config, tracker)
 }
 
 async fn run(
@@ -346,9 +338,7 @@ async fn cancelled_run_still_records_partial_usage_in_the_ledger() {
     let mut agent = Agent::new(
         provider,
         ToolRegistry::new(),
-        ToolContext {
-            workspace_root: ".".into(),
-        },
+        ToolContext::new("."),
         AgentConfig::new(MODEL, "sys"),
         tracker,
     )
@@ -507,4 +497,53 @@ async fn cancel_while_connecting_records_an_input_only_estimate() {
     assert_eq!(outcome.finish, FinishReason::Cancelled);
     let u = a.usage().total().usage;
     assert!(u.estimated && u.output == 0 && u.input >= 100, "{u:?}");
+}
+
+/// Refuses `echo` calls whose text is "no" and counts turn starts.
+struct TestGate(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl ToolGate for TestGate {
+    async fn authorize(
+        &self,
+        _tool: &str,
+        input: &Value,
+        _ctx: &ToolContext,
+    ) -> Result<(), String> {
+        if input["text"] == "no" {
+            Err("permission denied: nope".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn begin_turn(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn gate_refusals_become_error_results_and_turns_are_signalled() {
+    let provider = Arc::new(MockProvider::new(vec![
+        MockProvider::tool_turn(
+            &[
+                ("a", "echo", r#"{"text":"yes"}"#),
+                ("b", "echo", r#"{"text":"no"}"#),
+            ],
+            usage(1),
+        ),
+        MockProvider::tool_turn(&[("c", "echo", r#"{"text":"again"}"#)], usage(1)),
+        MockProvider::text_turn("ok", usage(1)),
+    ]));
+    let gate = Arc::new(TestGate(Default::default()));
+    let mut a = agent(provider, None, 10).with_gate(gate.clone());
+    let (messages, outcome, _) = run(&mut a, "go").await;
+    assert_eq!(outcome.finish, FinishReason::EndTurn);
+    assert_eq!(
+        results(&messages[2]),
+        vec![
+            ("a", "echo:yes", false),
+            ("b", "permission denied: nope", true)
+        ]
+    );
+    assert_eq!(gate.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

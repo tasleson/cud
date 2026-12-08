@@ -1,25 +1,37 @@
 //! Built-in tools. To add a tool: implement [`codeforme_core::Tool`] in a new module,
 //! then add one line to [`register_builtin`].
 
+mod env;
+mod fsutil;
 mod list_dir;
 mod path;
 mod read_file;
 
+pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
+pub use fsutil::{atomic_write, resolve_for_write};
 pub use list_dir::ListDir;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
 
 use codeforme_core::ToolRegistry;
+use std::sync::Arc;
 
-/// Registry with every built-in tool.
+/// Registry with every built-in tool and no checkpointing.
 pub fn builtin_registry() -> ToolRegistry {
+    registry_with_env(ToolEnv::detached())
+}
+
+/// Registry whose tools share `env` (read tracking, locks, checkpoint recorder).
+pub fn registry_with_env(env: Arc<ToolEnv>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    register_builtin(&mut registry);
+    register_builtin(&mut registry, &env);
     registry
 }
 
-pub fn register_builtin(registry: &mut ToolRegistry) {
-    registry.register(ReadFile).register(ListDir);
+pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
+    registry
+        .register(ReadFile::new(env.clone()))
+        .register(ListDir);
 }
 
 #[cfg(test)]

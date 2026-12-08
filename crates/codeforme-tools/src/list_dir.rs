@@ -125,7 +125,7 @@ mod tests {
         fs::create_dir_all(ws.join("b_dir")).unwrap();
         fs::write(ws.join("a.txt"), "").unwrap();
         fs::create_dir(ws.join("empty")).unwrap();
-        let ctx = ToolContext { workspace_root: ws };
+        let ctx = ToolContext::new(ws);
 
         let out = ListDir.call(json!({}), &ctx).await.unwrap().content;
         assert_eq!(out, "a.txt\nb_dir/\nempty/\n");

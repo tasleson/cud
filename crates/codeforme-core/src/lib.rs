@@ -14,4 +14,4 @@ pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use message::{ContentBlock, Message, Role, StopReason};
 pub use provider::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolSpec};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
+pub use tool::{Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry};

@@ -100,9 +100,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     // Unset unless asked for: only Anthropic has a built-in default; other servers
     // apply their own limits.
     agent_config.max_tokens = args.max_tokens.or(config.max_tokens);
-    let ctx = ToolContext {
-        workspace_root: std::env::current_dir()?,
-    };
+    let ctx = ToolContext::new(std::env::current_dir()?);
     let cancel = CancellationToken::new();
     spawn_interrupt_handler(cancel.clone());
     let mut agent = Agent::new(

@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -29,6 +30,29 @@ impl ToolError {
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub workspace_root: PathBuf,
+    /// Cancelled when the user interrupts the run; long-running tools should stop.
+    pub cancel: CancellationToken,
+}
+
+impl ToolContext {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> ToolContext {
+        ToolContext {
+            workspace_root: workspace_root.into(),
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
+/// Policy hook the agent loop consults around tool calls: permission checks, and a
+/// signal at the start of each batch of tool calls (one model message).
+#[async_trait]
+pub trait ToolGate: Send + Sync {
+    /// `Err(message)` refuses the call; the message goes back to the model as an error
+    /// result. Called concurrently for the calls of one turn.
+    async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String>;
+
+    /// A model message with tool calls is about to run; its calls form one turn.
+    fn begin_turn(&self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,12 +1,15 @@
 //! `read_file`: numbered lines from a file inside the workspace.
 
+use crate::env::{FileStamp, ToolEnv};
 use crate::path::resolve_in_workspace;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::sync::Arc;
 
 pub const DEFAULT_LINE_LIMIT: usize = 2000;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -22,9 +25,19 @@ struct Input {
     /// 1-based first line.
     offset: Option<usize>,
     limit: Option<usize>,
+    /// Show the last `limit` lines instead (like `tail`).
+    from_end: Option<bool>,
 }
 
-pub struct ReadFile;
+pub struct ReadFile {
+    env: Arc<ToolEnv>,
+}
+
+impl ReadFile {
+    pub fn new(env: Arc<ToolEnv>) -> ReadFile {
+        ReadFile { env }
+    }
+}
 
 #[async_trait]
 impl Tool for ReadFile {
@@ -34,7 +47,8 @@ impl Tool for ReadFile {
 
     fn description(&self) -> &str {
         "Read a text file inside the workspace. Returns lines prefixed with their 1-based line number. \
-         Use offset and limit to page through large files. Output is capped in size."
+         Use offset and limit to page through large files, or from_end to see the last lines. \
+         Output is capped in size. Read a file before editing it."
     }
 
     fn input_schema(&self) -> Value {
@@ -43,7 +57,8 @@ impl Tool for ReadFile {
             "properties": {
                 "path": {"type": "string", "description": "File path, relative to the workspace root."},
                 "offset": {"type": "integer", "minimum": 1, "description": "1-based line to start at (default 1)."},
-                "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines (default 2000)."}
+                "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines (default 2000)."},
+                "from_end": {"type": "boolean", "description": "Return the last `limit` lines instead of starting at offset (like tail). Cannot be combined with offset."}
             },
             "required": ["path"],
             "additionalProperties": false
@@ -55,10 +70,21 @@ impl Tool for ReadFile {
         let path = resolve_in_workspace(&ctx.workspace_root, &input.path)?;
         let offset = input.offset.unwrap_or(1).max(1);
         let limit = input.limit.unwrap_or(DEFAULT_LINE_LIMIT).max(1);
+        let from_end = input.from_end.unwrap_or(false);
+        if from_end && input.offset.is_some() {
+            return Err(ToolError::InvalidInput(
+                "offset cannot be combined with from_end".into(),
+            ));
+        }
         let shown = input.path.clone();
-        tokio::task::spawn_blocking(move || read_lines(&path, &shown, offset, limit))
-            .await
-            .map_err(|e| ToolError::Failed(format!("read task failed: {e}")))?
+        let env = self.env.clone();
+        tokio::task::spawn_blocking(move || {
+            let (out, stamp) = read_lines(&path, &shown, offset, limit, from_end)?;
+            env.record_read(&path, stamp);
+            Ok(out)
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("read task failed: {e}")))?
     }
 }
 
@@ -103,7 +129,8 @@ fn read_lines(
     shown: &str,
     offset: usize,
     limit: usize,
-) -> Result<ToolOutput, ToolError> {
+    from_end: bool,
+) -> Result<(ToolOutput, FileStamp), ToolError> {
     let io = |e: std::io::Error| ToolError::Failed(format!("cannot read {shown}: {e}"));
     // `path` is canonical, so this follows no symlinks. Reject FIFOs, sockets and devices
     // before opening: opening a FIFO would block this thread indefinitely.
@@ -116,6 +143,8 @@ fn read_lines(
     if !meta.is_file() {
         return Err(ToolError::Failed(format!("{shown} is not a regular file")));
     }
+    // Taken before reading: a concurrent change makes the file look stale, never fresh.
+    let stamp = FileStamp::from_metadata(&meta);
     let mut sniff = Vec::new();
     File::open(path)
         .map_err(io)?
@@ -129,9 +158,51 @@ fn read_lines(
     }
 
     let mut reader = BufReader::new(File::open(path).map_err(io)?);
-    let mut out = String::new();
     let mut buf = Vec::new();
     let mut lineno = 0usize;
+    let render = |lineno: usize, buf: &[u8], cut: bool| {
+        let text = String::from_utf8_lossy(buf);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let mut rendered = format!("{lineno:>6}\t");
+        if cut || text.chars().count() > MAX_LINE_CHARS {
+            rendered.extend(text.chars().take(MAX_LINE_CHARS));
+            rendered.push_str(" [line truncated]");
+        } else {
+            rendered.push_str(text);
+        }
+        rendered.push('\n');
+        rendered
+    };
+
+    if from_end {
+        // Keep only the newest lines that fit both caps.
+        let mut tail: VecDeque<(usize, String)> = VecDeque::new();
+        let mut bytes = 0usize;
+        while let Some(cut) = read_line_bounded(&mut reader, &mut buf).map_err(io)? {
+            lineno += 1;
+            let rendered = render(lineno, &buf, cut);
+            bytes += rendered.len();
+            tail.push_back((lineno, rendered));
+            while tail.len() > limit || (bytes > MAX_OUTPUT_BYTES && tail.len() > 1) {
+                let (_, old) = tail.pop_front().expect("non-empty");
+                bytes -= old.len();
+            }
+        }
+        if lineno == 0 {
+            return Ok((ToolOutput::text("[empty file]\n"), stamp));
+        }
+        let first = tail.front().map_or(1, |(n, _)| *n);
+        let mut out: String = tail.into_iter().map(|(_, r)| r).collect();
+        if first > 1 {
+            out.push_str(&format!(
+                "[showing the last lines of {lineno}; lines 1-{} omitted, read them with offset=1]\n",
+                first - 1
+            ));
+        }
+        return Ok((ToolOutput::text(out), stamp));
+    }
+
+    let mut out = String::new();
     let mut last_shown = 0usize;
     let mut stop_note = None;
     while let Some(cut) = read_line_bounded(&mut reader, &mut buf).map_err(io)? {
@@ -143,16 +214,7 @@ fn read_lines(
             stop_note = Some(format!("line limit of {limit} reached"));
             break;
         }
-        let text = String::from_utf8_lossy(&buf);
-        let text = text.trim_end_matches(['\n', '\r']);
-        let mut rendered = format!("{lineno:>6}\t");
-        if cut || text.chars().count() > MAX_LINE_CHARS {
-            rendered.extend(text.chars().take(MAX_LINE_CHARS));
-            rendered.push_str(" [line truncated]");
-        } else {
-            rendered.push_str(text);
-        }
-        rendered.push('\n');
+        let rendered = render(lineno, &buf, cut);
         if out.len() + rendered.len() > MAX_OUTPUT_BYTES {
             stop_note = Some(format!(
                 "output size limit of {MAX_OUTPUT_BYTES} bytes reached"
@@ -178,7 +240,7 @@ fn read_lines(
             format!("[offset {offset} is past the end of the file ({lineno} lines)]\n")
         };
     }
-    Ok(ToolOutput::text(out))
+    Ok((ToolOutput::text(out), stamp))
 }
 
 #[cfg(test)]
@@ -187,9 +249,7 @@ mod tests {
     use std::fs;
 
     fn ctx(dir: &tempfile::TempDir) -> ToolContext {
-        ToolContext {
-            workspace_root: dir.path().join("ws"),
-        }
+        ToolContext::new(dir.path().join("ws"))
     }
 
     fn setup() -> tempfile::TempDir {
@@ -206,7 +266,10 @@ mod tests {
     }
 
     async fn read(dir: &tempfile::TempDir, input: Value) -> Result<String, ToolError> {
-        ReadFile.call(input, &ctx(dir)).await.map(|o| o.content)
+        ReadFile::new(ToolEnv::detached())
+            .call(input, &ctx(dir))
+            .await
+            .map(|o| o.content)
     }
 
     #[tokio::test]
@@ -251,6 +314,64 @@ mod tests {
             }
             assert!(out.len() <= MAX_OUTPUT_BYTES + 200);
         }
+    }
+
+    #[tokio::test]
+    async fn from_end_shows_the_tail() {
+        let dir = setup();
+        // (input, must contain, must not contain)
+        let cases = [
+            (
+                json!({"path": "f.txt", "from_end": true, "limit": 2}),
+                vec!["     3\tthree", "     4\tfour", "lines 1-2 omitted"],
+                vec!["one", "two"],
+            ),
+            (
+                json!({"path": "f.txt", "from_end": true}),
+                vec!["     1\tone", "     4\tfour"],
+                vec!["omitted"],
+            ),
+            (
+                json!({"path": "empty.txt", "from_end": true}),
+                vec!["empty file"],
+                vec![],
+            ),
+            (
+                json!({"path": "huge.txt", "from_end": true, "limit": 100_000}),
+                vec!["20000\tx", "omitted"],
+                vec![],
+            ),
+        ];
+        for (input, must, must_not) in cases {
+            let out = read(&dir, input.clone()).await.unwrap();
+            for m in must {
+                assert!(out.contains(m), "{input}: missing {m:?}");
+            }
+            for m in must_not {
+                assert!(!out.contains(m), "{input}: unexpected {m:?}");
+            }
+            assert!(out.len() <= MAX_OUTPUT_BYTES + 200);
+        }
+        let err = read(
+            &dir,
+            json!({"path": "f.txt", "from_end": true, "offset": 2}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn reading_records_the_file_for_stale_checks() {
+        let dir = setup();
+        let env = ToolEnv::detached();
+        let p = dir.path().join("ws/f.txt").canonicalize().unwrap();
+        assert!(env.check_fresh(&p, "f.txt").is_err());
+        ReadFile::new(env.clone())
+            .call(json!({"path": "f.txt", "limit": 1}), &ctx(&dir))
+            .await
+            .unwrap();
+        env.check_fresh(&p, "f.txt").unwrap();
     }
 
     #[tokio::test]
@@ -341,13 +462,8 @@ mod tests {
         .to_string();
         assert!(err.contains("not a regular file"), "{err}");
         // Device files are rejected the same way.
-        let err = ReadFile
-            .call(
-                json!({"path": "/dev/null"}),
-                &ToolContext {
-                    workspace_root: "/dev".into(),
-                },
-            )
+        let err = ReadFile::new(ToolEnv::detached())
+            .call(json!({"path": "/dev/null"}), &ToolContext::new("/dev"))
             .await
             .unwrap_err()
             .to_string();

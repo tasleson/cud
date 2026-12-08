@@ -3,7 +3,7 @@
 use crate::assembler::{Assembler, ToolCall};
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, StreamEvent};
-use crate::tool::{ToolContext, ToolRegistry};
+use crate::tool::{ToolContext, ToolGate, ToolRegistry};
 use codeforme_usage::{RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
 use serde::Serialize;
@@ -108,6 +108,7 @@ pub struct Agent {
     config: AgentConfig,
     usage: UsageTracker,
     cancel: CancellationToken,
+    gate: Option<Arc<dyn ToolGate>>,
     /// Server-reported prompt tokens of the latest request and how many messages it
     /// carried; the baseline for estimating the next request's input.
     last_reported: Option<(u64, usize)>,
@@ -128,13 +129,21 @@ impl Agent {
             config,
             usage,
             cancel: CancellationToken::new(),
+            gate: None,
             last_reported: None,
         }
     }
 
     /// Cancelling this token stops the run at the next await point.
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Agent {
+        self.ctx.cancel = cancel.clone();
         self.cancel = cancel;
+        self
+    }
+
+    /// Consult `gate` before every tool call (permissions) and at each turn start.
+    pub fn with_gate(mut self, gate: Arc<dyn ToolGate>) -> Agent {
+        self.gate = Some(gate);
         self
     }
 
@@ -405,6 +414,9 @@ impl Agent {
                 input: c.input.clone().unwrap_or(Value::Null),
             });
         }
+        if let Some(gate) = &self.gate {
+            gate.begin_turn();
+        }
         let futs = calls.iter().map(|c| self.run_one(c));
         let results = futures::future::join_all(futs).await;
         calls
@@ -434,6 +446,11 @@ impl Agent {
         let Some(tool) = self.tools.get(&call.name) else {
             return (format!("unknown tool `{}`", call.name), true);
         };
+        if let Some(gate) = &self.gate
+            && let Err(msg) = gate.authorize(&call.name, &input, &self.ctx).await
+        {
+            return (msg, true);
+        }
         match tool.call(input, &self.ctx).await {
             Ok(out) => (out.content, false),
             Err(e) => (e.to_string(), true),

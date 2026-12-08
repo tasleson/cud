@@ -53,9 +53,7 @@ async fn one_tool_using_turn() {
     let mut agent = Agent::new(
         provider,
         builtin_registry(),
-        ToolContext {
-            workspace_root: dir.path().to_path_buf(),
-        },
+        ToolContext::new(dir.path().to_path_buf()),
         agent_cfg,
         UsageTracker::new("live-test", PricingTable::builtin()),
     );
