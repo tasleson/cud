@@ -123,6 +123,26 @@ impl Visibility {
     }
 }
 
+/// The regular files below `base` (or `base` itself when it is a file), sorted by path,
+/// as chosen by [`builder`]. `include` and `exclude` are rg-style globs.
+pub(crate) fn collect_files(
+    base: &Path,
+    include: &[String],
+    exclude: &[String],
+    vis: &Visibility,
+) -> Result<Vec<PathBuf>, String> {
+    let mut globs = include.to_vec();
+    globs.extend(exclude.iter().map(|g| format!("!{g}")));
+    let mut files: Vec<PathBuf> = builder(base, WalkOpts::default(), &globs, vis)?
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| e.into_path())
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 /// A walker over `base` that honours ignore files (also outside a git repository), never
 /// follows symlinks and never enters `.git`. `overrides` are rg-style globs: plain
 /// patterns include, `!pattern` excludes.

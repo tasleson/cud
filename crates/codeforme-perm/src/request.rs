@@ -22,6 +22,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "list_dir",
     "grep",
     "glob",
+    "find_duplicates",
     "diff",
     "git_status",
     "git_diff",
@@ -456,6 +457,7 @@ mod tests {
     fn classes() {
         for (t, c) in [
             ("grep", ToolClass::ReadOnly),
+            ("find_duplicates", ToolClass::ReadOnly),
             ("git_blame", ToolClass::ReadOnly),
             ("edit", ToolClass::Write),
             ("apply_patch", ToolClass::Write),
