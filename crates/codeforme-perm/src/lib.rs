@@ -27,5 +27,5 @@ mod shell;
 
 pub use gate::{Answer, PermissionGate, Prompter, UnavailablePrompter};
 pub use hard_deny::{bash_hard_deny, write_hard_deny};
-pub use request::{Request, ToolClass, classify, describe};
+pub use request::{Request, ToolClass, classify, describe, escape_control};
 pub use rules::{Action, Decision, Mode, PermissionsConfig, Policy, PolicyError, ReviewLock, Rule};

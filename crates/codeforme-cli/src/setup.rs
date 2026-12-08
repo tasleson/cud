@@ -9,7 +9,7 @@ use codeforme_core::{
     Agent, AgentConfig, AgentEvent, CancellationToken, Message, Provider, RunOutcome,
     SYSTEM_GUIDELINES, ToolContext,
 };
-use codeforme_perm::{Mode, Prompter};
+use codeforme_perm::{Mode, Prompter, ReviewLock};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tools::{
     ConversationWriter, NoticeSink, SessionLock, SessionMeta, SessionStore, user_turn,
@@ -168,6 +168,8 @@ pub struct Session {
     pub agent: Agent,
     pub messages: Vec<Message>,
     pub id: String,
+    /// Set for the turns that must only inspect (a review); see [`ReviewLock`].
+    pub review_lock: ReviewLock,
     pub workspace: PathBuf,
     pub ledger: Option<Ledger>,
     pub store: SessionStore,
@@ -430,6 +432,7 @@ impl Prepared {
             earlier_spend,
             messages,
             id: session_id,
+            review_lock: wiring.review_lock,
             workspace,
             ledger,
             store: SessionStore::new(sessions),

@@ -5,6 +5,7 @@ mod config;
 #[cfg(feature = "test-support")]
 mod mock_script;
 mod report;
+mod review;
 mod run;
 mod sessions_cmd;
 mod setup;
@@ -41,6 +42,8 @@ struct Cli {
 enum Command {
     /// Run the agent on a prompt and print the result (no terminal UI).
     Run(RunArgs),
+    /// Review the uncommitted changes, or a revision range, without editing anything.
+    Review(ReviewArgs),
     /// Interactive terminal UI (also what plain `codeforme` starts).
     Chat(ChatArgs),
     /// Show recorded token usage and cost.
@@ -76,11 +79,9 @@ pub struct UndoArgs {
     pub force: bool,
 }
 
+/// What `run` and `review` share: which model to use, how much to spend, and how to report.
 #[derive(clap::Args)]
-pub struct RunArgs {
-    /// The prompt.
-    #[arg(short, long)]
-    pub prompt: String,
+pub struct AgentArgs {
     /// Provider: anthropic, openai, or a name from [providers.<name>] in the config.
     #[arg(long)]
     pub provider: Option<String>,
@@ -103,10 +104,23 @@ pub struct RunArgs {
     #[arg(long)]
     pub verbose: bool,
     /// Approve every tool call that would ask (hard denies still apply).
-    #[arg(short = 'y', long, conflicts_with = "read_only")]
+    #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Answer from a scripted provider instead of a model (tests only).
+    #[cfg(feature = "test-support")]
+    #[arg(long, hide = true, value_name = "FILE")]
+    pub mock_script: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub struct RunArgs {
+    /// The prompt.
+    #[arg(short, long)]
+    pub prompt: String,
+    #[command(flatten)]
+    pub agent: AgentArgs,
     /// Refuse all write tools and the shell.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "yes")]
     pub read_only: bool,
     /// Continue the most recent session of this workspace with a new prompt.
     #[arg(long = "continue", conflicts_with = "resume")]
@@ -115,6 +129,20 @@ pub struct RunArgs {
     /// The provider and model may differ from the ones it used before.
     #[arg(long, value_name = "ID")]
     pub resume: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct ReviewArgs {
+    /// What to review: a revision range such as `main..HEAD`, or one commit. Without it,
+    /// the uncommitted changes (staged, unstaged and untracked) against HEAD.
+    #[arg(value_name = "RANGE")]
+    pub range: Option<String>,
+    #[command(flatten)]
+    pub agent: AgentArgs,
+    /// Exit with status 3 if the review reports findings at or above this severity, and
+    /// with status 4 if it ends without a usable `review-summary` block.
+    #[arg(long, value_name = "SEVERITY", value_enum)]
+    pub fail_on: Option<review::Severity>,
 }
 
 #[derive(clap::Args, Default)]
@@ -226,6 +254,7 @@ async fn main() -> ExitCode {
         let config = config::Config::load(cli.config.as_deref())?;
         match command {
             Command::Run(args) => run::run(config, args).await,
+            Command::Review(args) => review::review(config, args).await,
             Command::Chat(args) => chat::chat(config, args).await,
             Command::Usage(args) => usage_cmd::usage(&args).map(|()| ExitCode::SUCCESS),
             Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),

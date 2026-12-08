@@ -1,11 +1,11 @@
 //! `codeforme run`.
 
-use crate::RunArgs;
 use crate::config::Config;
 use crate::report::run_summary;
 use crate::sessions_cmd::open_store;
 use crate::setup::{Requested, Resume, SessionOptions, prepare};
 use crate::wiring::TtyPrompter;
+use crate::{AgentArgs, RunArgs};
 use anyhow::Result;
 use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
 use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
@@ -15,7 +15,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const EXIT_NOT_FINISHED: u8 = 2;
+pub const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
 const EXIT_INTERRUPTED: u8 = 130;
 
@@ -33,23 +33,63 @@ fn spawn_interrupt_handler(cancel: CancellationToken) {
     });
 }
 
+/// One agent turn from the command line, whichever subcommand asked for it.
+pub struct Job<'a> {
+    pub prompt: &'a str,
+    pub agent: &'a AgentArgs,
+    pub mode: Mode,
+    pub resume: Resume,
+    /// The turn may only inspect: no edits, no shell (see `ReviewLock`).
+    pub review: bool,
+}
+
+/// How a [`Job`] ended.
+pub struct Executed {
+    /// The process exit status: 0, [`EXIT_NOT_FINISHED`] or [`EXIT_INTERRUPTED`].
+    pub code: u8,
+    /// Everything the model wrote, in order.
+    pub text: String,
+}
+
 pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
-    let requested = Requested {
-        provider: args.provider.clone(),
-        model: args.model.clone(),
-        effort: args.effort,
-        provider_override: None,
-    };
-    let resume = Resume::from_flags(args.continue_latest, args.resume.as_deref());
-    let prepared = prepare(&config, &requested, &resume)?;
-    let model = prepared.choice.model.clone();
-    let mode = if args.yes {
+    let mode = if args.agent.yes {
         Mode::AutoYes
     } else if args.read_only {
         Mode::ReadOnly
     } else {
         Mode::Normal
     };
+    let job = Job {
+        prompt: &args.prompt,
+        agent: &args.agent,
+        mode,
+        resume: Resume::from_flags(args.continue_latest, args.resume.as_deref()),
+        review: false,
+    };
+    Ok(ExitCode::from(execute(config, job).await?.code))
+}
+
+pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
+    let Job {
+        prompt,
+        agent: args,
+        mode,
+        resume,
+        review,
+    } = job;
+    #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
+    let mut requested = Requested {
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        effort: args.effort,
+        provider_override: None,
+    };
+    #[cfg(feature = "test-support")]
+    if let Some(script) = &args.mock_script {
+        requested.provider_override = Some(crate::mock_script::load(script)?);
+    }
+    let prepared = prepare(&config, &requested, &resume)?;
+    let model = prepared.choice.model.clone();
     let prompter: Arc<dyn Prompter> = if TtyPrompter::available() {
         Arc::new(TtyPrompter)
     } else {
@@ -63,7 +103,8 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         prompter,
         notices: None,
     };
-    let mut session = prepared.open(&config, &options, &args.prompt)?;
+    let mut session = prepared.open(&config, &options, prompt)?;
+    session.review_lock.set(review);
     for w in &session.warnings {
         eprintln!("warning: {w}");
     }
@@ -83,7 +124,11 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     let (json_mode, verbose) = (args.json, args.verbose);
     let mut wrote_text = false;
     let mut in_thinking = false;
+    let mut written = String::new();
     let mut on_event = |event: AgentEvent| {
+        if let AgentEvent::Text { text } = &event {
+            written.push_str(text);
+        }
         if json_mode {
             if let Ok(line) = serde_json::to_string(&event) {
                 println!("{line}");
@@ -134,7 +179,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
             _ => {}
         }
     };
-    let outcome = session.run_turn(&args.prompt, &mut on_event).await;
+    let outcome = session.run_turn(prompt, &mut on_event).await;
     if let Some(e) = session.take_save_error() {
         eprintln!("warning: {e}");
     }
@@ -188,15 +233,19 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         );
     }
     let outcome = outcome?;
-    match outcome.finish.notice() {
-        None => Ok(ExitCode::SUCCESS),
+    let code = match outcome.finish.notice() {
+        None => 0,
         Some(msg) if outcome.finish == FinishReason::Cancelled => {
             eprintln!("{msg}");
-            Ok(ExitCode::from(EXIT_INTERRUPTED))
+            EXIT_INTERRUPTED
         }
         Some(msg) => {
             eprintln!("{msg}");
-            Ok(ExitCode::from(EXIT_NOT_FINISHED))
+            EXIT_NOT_FINISHED
         }
-    }
+    };
+    Ok(Executed {
+        code,
+        text: written,
+    })
 }

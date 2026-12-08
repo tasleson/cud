@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
-use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
+use codeforme_perm::{
+    Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request, ReviewLock,
+};
 use codeforme_tools::{
     Checkpoints, ConversationWriter, NoticeSink, SandboxConfig, SandboxMode, SessionLock,
     SessionMeta, ToolEnv, registry_with_env,
@@ -17,6 +19,8 @@ use std::sync::Arc;
 pub struct Wiring {
     pub registry: ToolRegistry,
     pub gate: Arc<dyn ToolGate>,
+    /// Turns the review restrictions (no edits, no shell) on for a turn.
+    pub review_lock: ReviewLock,
     pub conversation: Arc<ConversationWriter>,
     /// Keeps other processes off the session for as long as it is held.
     pub lock: SessionLock,
@@ -103,13 +107,16 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         },
     );
     let policy = Policy::new(opts.permissions, opts.mode)?;
+    let permissions = PermissionGate::new(policy, opts.prompter);
+    let review_lock = permissions.review_lock();
     let gate = Arc::new(CliGate {
-        permissions: PermissionGate::new(policy, opts.prompter),
+        permissions,
         checkpoints,
     });
     Ok(Wiring {
         registry,
         gate,
+        review_lock,
         conversation,
         lock,
     })

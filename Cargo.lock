@@ -341,6 +341,7 @@ dependencies = [
  "codeforme-tui",
  "codeforme-usage",
  "directories",
+ "gix",
  "jiff 1.1.0",
  "libc",
  "portable-pty",
