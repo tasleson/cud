@@ -1,5 +1,6 @@
 //! One server per language and project root, started on first use and kept for the
-//! session; a server that dies is started again once.
+//! session; a server that dies is started again once, and one that fails to start is not
+//! tried again for a while.
 
 use crate::LspError;
 use crate::launcher::{LaunchRequest, Launcher};
@@ -9,26 +10,44 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Starts of a server that are allowed: the first, and one more after it crashed.
 const MAX_STARTS: u32 = 2;
+/// After a start fails (a program that cannot run, a handshake that never completes) the
+/// same error is returned for this long instead of launching and waiting again.
+const START_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Slot {
     server: Option<Arc<Server>>,
     /// Successful starts so far.
     starts: u32,
+    /// When the latest start failed, and how.
+    failed: Option<(Instant, LspError)>,
 }
 
 type Key = (String, PathBuf);
+
+/// A failed start's error as it is told again while the server is left alone.
+fn remembered(error: &LspError, left: Duration) -> LspError {
+    let note = format!("not trying again for {}s", left.as_secs().max(1));
+    match error {
+        LspError::Start { server, reason } => LspError::Start {
+            server: server.clone(),
+            reason: format!("{reason} ({note})"),
+        },
+        other => LspError::Protocol(format!("{other} ({note})")),
+    }
+}
 
 pub struct Manager {
     specs: Vec<Arc<ServerSpec>>,
     workspace: PathBuf,
     timeouts: Timeouts,
     launcher: Arc<dyn Launcher>,
+    start_cooldown: Duration,
     slots: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Slot>>>>,
 }
 
@@ -45,8 +64,15 @@ impl Manager {
             workspace,
             timeouts,
             launcher,
+            start_cooldown: START_RETRY_COOLDOWN,
             slots: Mutex::default(),
         }
+    }
+
+    /// How long a failed start is remembered instead of tried again.
+    pub fn with_start_cooldown(mut self, cooldown: Duration) -> Manager {
+        self.start_cooldown = cooldown;
+        self
     }
 
     pub fn timeouts(&self) -> &Timeouts {
@@ -135,10 +161,25 @@ impl Manager {
             }
             tracing::warn!(target: "codeforme_lsp", server = %spec.name, "exited unexpectedly, starting it again");
         }
-        let server = self.start(&spec, &root, cancel).await?;
-        slot.starts += 1;
-        slot.server = Some(server.clone());
-        Ok(server)
+        if let Some((at, error)) = &slot.failed {
+            let left = self.start_cooldown.saturating_sub(at.elapsed());
+            if !left.is_zero() {
+                return Err(remembered(error, left));
+            }
+        }
+        match self.start(&spec, &root, cancel).await {
+            Ok(server) => {
+                slot.starts += 1;
+                slot.failed = None;
+                slot.server = Some(server.clone());
+                Ok(server)
+            }
+            Err(LspError::Cancelled) => Err(LspError::Cancelled),
+            Err(e) => {
+                slot.failed = Some((Instant::now(), e.clone()));
+                Err(e)
+            }
+        }
     }
 
     async fn start(

@@ -344,6 +344,58 @@ async fn a_crashed_server_is_restarted_once() {
 }
 
 #[tokio::test]
+async fn a_failed_start_is_remembered_instead_of_launched_and_waited_for_again() {
+    let timeouts = Timeouts {
+        init: Duration::from_millis(200),
+        ..quick()
+    };
+    let hang = Options {
+        hang_on: vec!["initialize".into()],
+        ..Options::default()
+    };
+    let mut f = fixture_with(vec![hang], timeouts.clone(), None);
+    let a = f.write("a.rs", "fn a() {}\n");
+    let first = f.manager.server_for(&a, &f.cancel).await.err().unwrap();
+    assert!(
+        first.to_string().contains("no answer to `initialize`"),
+        "{first}"
+    );
+    assert_eq!(f.launcher.launches(), 1);
+
+    let started = std::time::Instant::now();
+    let again = f.manager.server_for(&a, &f.cancel).await.err().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "no second wait"
+    );
+    assert!(
+        again.to_string().contains("no answer to `initialize`")
+            && again.to_string().contains("not trying again"),
+        "{again}"
+    );
+    assert_eq!(f.launcher.launches(), 1, "not launched again");
+
+    // once the cooldown is over the start is tried again, and can succeed
+    let launcher = MemLauncher::new(vec![
+        Options {
+            hang_on: vec!["initialize".into()],
+            ..Options::default()
+        },
+        Options::default(),
+    ]);
+    f.manager = Manager::new(
+        fake_specs(None),
+        f.ws.clone(),
+        timeouts,
+        Arc::new(launcher.clone()),
+    )
+    .with_start_cooldown(Duration::ZERO);
+    assert!(f.manager.server_for(&a, &f.cancel).await.is_err());
+    assert!(f.manager.server_for(&a, &f.cancel).await.is_ok());
+    assert_eq!(launcher.launches(), 2);
+}
+
+#[tokio::test]
 async fn a_timeout_cancels_the_request_at_the_server() {
     let timeouts = Timeouts {
         request: Duration::from_millis(300),
