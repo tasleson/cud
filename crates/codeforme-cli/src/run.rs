@@ -18,21 +18,6 @@ const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
 const EXIT_INTERRUPTED: u8 = 130;
 
-fn finish_notice(finish: &FinishReason) -> Option<String> {
-    Some(match finish {
-        FinishReason::EndTurn => return None,
-        FinishReason::MaxTokens => "stopped: the model hit its output token limit".into(),
-        FinishReason::Refusal { category } => format!(
-            "the model refused this request (category: {})",
-            category.as_deref().unwrap_or("unspecified")
-        ),
-        FinishReason::BudgetExceeded => "stopped: session budget reached".into(),
-        FinishReason::Cancelled => "interrupted".into(),
-        FinishReason::MaxIterations => "stopped: maximum number of agent iterations reached".into(),
-        FinishReason::Other { reason } => format!("stopped: {reason}"),
-    })
-}
-
 /// First Ctrl-C cancels the run gracefully (so partial usage is still recorded and
 /// reported); a second one exits immediately.
 fn spawn_interrupt_handler(cancel: CancellationToken) {
@@ -196,7 +181,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         );
     }
     let outcome = outcome?;
-    match finish_notice(&outcome.finish) {
+    match outcome.finish.notice() {
         None => Ok(ExitCode::SUCCESS),
         Some(msg) if outcome.finish == FinishReason::Cancelled => {
             eprintln!("{msg}");
@@ -205,38 +190,6 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         Some(msg) => {
             eprintln!("{msg}");
             Ok(ExitCode::from(EXIT_NOT_FINISHED))
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finish_notice_table() {
-        for (finish, want) in [
-            (FinishReason::EndTurn, None),
-            (
-                FinishReason::Refusal {
-                    category: Some("cyber".into()),
-                },
-                Some("category: cyber"),
-            ),
-            (
-                FinishReason::Refusal { category: None },
-                Some("unspecified"),
-            ),
-            (FinishReason::BudgetExceeded, Some("budget")),
-            (FinishReason::MaxIterations, Some("iterations")),
-            (FinishReason::MaxTokens, Some("token limit")),
-            (FinishReason::Cancelled, Some("interrupted")),
-        ] {
-            let got = finish_notice(&finish);
-            match want {
-                None => assert!(got.is_none()),
-                Some(w) => assert!(got.unwrap().contains(w), "{finish:?}"),
-            }
         }
     }
 }

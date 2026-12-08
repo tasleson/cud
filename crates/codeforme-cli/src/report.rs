@@ -1,6 +1,6 @@
 //! Human-readable usage reporting.
 
-use codeforme_usage::{ModelTotals, Totals, cost_label, count, count_est};
+use codeforme_usage::{ModelTotals, Totals, cost_label, count, count_est, today_label};
 use std::fmt::Write;
 
 pub const UNKNOWN_COST_HINT: &str = "cost: unknown (add pricing to config)";
@@ -10,9 +10,6 @@ pub const ESTIMATE_NOTE: &str = "~ = estimated (about 4 characters per token): a
 
 /// Explains the `~` marker when only today's total carries it.
 pub const TODAY_ESTIMATE_NOTE: &str = "~ = today's total includes estimated records from earlier requests (about 4 characters per token)";
-
-/// Shown in place of a today figure that cannot be priced but contains estimates.
-const TODAY_UNKNOWN_ESTIMATED: &str = "unknown (includes estimates)";
 
 /// Two-line summary of one run, plus today's total when known.
 pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
@@ -43,13 +40,8 @@ pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
     // estimated; today's figure only when it is a price (an unpriced one says so in words).
     let mut today_marked = false;
     if let Some(t) = today {
-        let label = cost_label(t.cost, t.unpriced_requests, t.requests, t.usage.estimated);
+        let label = today_label(t);
         today_marked = label.starts_with('~');
-        let label = if t.usage.estimated && label == "unknown" {
-            TODAY_UNKNOWN_ESTIMATED.to_string()
-        } else {
-            label
-        };
         let _ = write!(s, " | today: {label}");
     }
     if run.usage.estimated {

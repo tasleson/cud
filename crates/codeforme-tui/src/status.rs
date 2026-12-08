@@ -1,0 +1,298 @@
+//! The numbers and labels of the status bar. Pure: no terminal involved.
+//!
+//! The `~` marker follows the same rules as the report printed after `codeforme run`:
+//! token counts and cost carry it when any request of the session was estimated, today's
+//! total when it contains estimates, and the context figure when the last request was one.
+
+use codeforme_usage::{
+    ContextUsage, Cost, ModelTotals, PricingTable, RequestRecord, TokenUsage, Totals, cost_label,
+    count, count_est, today_label,
+};
+
+/// Everything the status bar shows.
+#[derive(Debug, Clone)]
+pub struct Status {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    /// This session's requests since the program started.
+    pub run: ModelTotals,
+    /// Today's total over all sessions; `None` without a ledger.
+    pub today: Option<Totals>,
+    pub budget: Option<Cost>,
+    /// Usage of the latest request, for the context meter.
+    last_request: Option<TokenUsage>,
+    pricing: PricingTable,
+}
+
+/// How a figure should be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Normal,
+    Warning,
+}
+
+impl Status {
+    pub fn new(
+        provider: &str,
+        model: &str,
+        effort: &str,
+        pricing: PricingTable,
+        budget: Option<Cost>,
+        today: Option<Totals>,
+    ) -> Status {
+        Status {
+            provider: provider.into(),
+            model: model.into(),
+            effort: effort.into(),
+            run: ModelTotals::default(),
+            today,
+            budget,
+            last_request: None,
+            pricing,
+        }
+    }
+
+    pub fn pricing(&self) -> &PricingTable {
+        &self.pricing
+    }
+
+    /// Account for a finished model request.
+    pub fn record(&mut self, r: &RequestRecord) {
+        self.run.add(&r.usage, r.cost);
+        if let Some(t) = &mut self.today {
+            t.requests += 1;
+            t.usage += r.usage;
+            match r.cost {
+                Some(c) => t.cost += c,
+                None => t.unpriced_requests += 1,
+            }
+        }
+        self.last_request = Some(r.usage);
+    }
+
+    /// Start counting a fresh session (`/clear`); today's total keeps running.
+    pub fn reset_session(&mut self) {
+        self.run = ModelTotals::default();
+        self.last_request = None;
+    }
+
+    /// The last request's prompt size against the current model's window.
+    pub fn context(&self) -> Option<ContextUsage> {
+        let usage = self.last_request?;
+        Some(ContextUsage::from_request(
+            &usage,
+            self.pricing.context_window(&self.model),
+        ))
+    }
+
+    /// `anthropic/claude-opus-5-5 | high`
+    pub fn model_text(&self) -> String {
+        format!("{}/{} | {}", self.provider, self.model, self.effort)
+    }
+
+    /// `in 100 | cw 0 | cr 900 | out 5 | hit 90.0%`
+    pub fn tokens_text(&self) -> String {
+        let u = &self.run.usage;
+        format!(
+            "in {} | cw {} | cr {} | out {} | hit {:.1}%",
+            count_est(u.input, u.estimated),
+            count(u.cache_write()),
+            count(u.cache_read),
+            count_est(u.output, u.estimated),
+            u.cache_hit_pct()
+        )
+    }
+
+    /// `$0.0015`, `~$0.0015`, or `unknown` when nothing could be priced.
+    pub fn cost_text(&self) -> String {
+        cost_label(
+            self.run.cost,
+            self.run.unpriced_requests,
+            self.run.requests,
+            self.run.usage.estimated,
+        )
+    }
+
+    pub fn today_text(&self) -> Option<String> {
+        self.today.as_ref().map(today_label)
+    }
+
+    /// `ctx 1,000/1,000,000 0%` (or just the tokens when the window is unknown), and
+    /// whether to warn. `None` before the first request.
+    pub fn context_text(&self) -> Option<(String, Level)> {
+        let c = self.context()?;
+        let tilde = if c.estimated { "~" } else { "" };
+        let text = match (c.window, c.pct()) {
+            (Some(w), Some(p)) => format!("ctx {tilde}{}/{} {p:.0}%", count(c.used), count(w)),
+            _ => format!("ctx {tilde}{}", count(c.used)),
+        };
+        let level = if c.is_warning() {
+            Level::Warning
+        } else {
+            Level::Normal
+        };
+        Some((text, level))
+    }
+
+    /// The budget still available; `None` when no budget is set.
+    pub fn budget_text(&self) -> Option<String> {
+        let b = self.budget?;
+        if self.run.requests > 0 && self.run.unpriced_requests >= self.run.requests {
+            return Some("budget unenforced: no price for this model".into());
+        }
+        let left = Cost(b.0.saturating_sub(self.run.cost.0));
+        let tilde = if self.run.usage.estimated { "~" } else { "" };
+        Some(format!("budget {tilde}{left} left"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPUS: &str = "claude-opus-5-5";
+
+    fn status(model: &str, budget: Option<f64>) -> Status {
+        Status::new(
+            "anthropic",
+            model,
+            "high",
+            PricingTable::builtin(),
+            budget.map(Cost::from_usd),
+            Some(Totals::default()),
+        )
+    }
+
+    fn record(model: &str, usage: TokenUsage, status: &Status) -> RequestRecord {
+        RequestRecord {
+            provider: "anthropic".into(),
+            model: model.into(),
+            usage,
+            cost: status.pricing().cost(model, &usage),
+        }
+    }
+
+    fn usage(input: u64, write: u64, read: u64, output: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            cache_write_5m: write,
+            cache_read: read,
+            output,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn labels_before_any_request() {
+        let s = status(OPUS, None);
+        assert_eq!(s.model_text(), "anthropic/claude-opus-5-5 | high");
+        assert_eq!(s.tokens_text(), "in 0 | cw 0 | cr 0 | out 0 | hit 0.0%");
+        assert_eq!(s.cost_text(), "$0.0000");
+        assert_eq!(s.today_text().as_deref(), Some("$0.0000"));
+        assert_eq!(s.context_text(), None);
+        assert_eq!(s.budget_text(), None);
+    }
+
+    #[test]
+    fn tokens_cost_context_and_budget_after_requests() {
+        let mut s = status(OPUS, Some(1.0));
+        let r = record(OPUS, usage(100, 0, 900, 5), &s);
+        s.record(&r);
+        // 100 * $4/MTok + 900 * $0.20/MTok + 5 * $20/MTok = $0.00068
+        assert_eq!(
+            s.tokens_text(),
+            "in 100 | cw 0 | cr 900 | out 5 | hit 90.0%"
+        );
+        assert_eq!(s.cost_text(), "$0.00068");
+        assert_eq!(s.budget_text().as_deref(), Some("budget $0.99932 left"));
+        assert_eq!(
+            s.context_text(),
+            Some(("ctx 1,000/1,000,000 0%".into(), Level::Normal))
+        );
+        // today keeps accumulating on top of what was already there
+        assert_eq!(s.today_text().as_deref(), Some("$0.00068"));
+        // a second request: the context shows the latest request only
+        let r = record(OPUS, usage(10, 20, 30, 1), &s);
+        s.record(&r);
+        assert_eq!(s.context_text().unwrap().0, "ctx 60/1,000,000 0%");
+        assert_eq!(s.run.requests, 2);
+    }
+
+    #[test]
+    fn context_warns_above_eighty_percent_and_follows_the_model() {
+        let mut s = status(OPUS, None);
+        for (used, level) in [(800_000, Level::Normal), (800_001, Level::Warning)] {
+            let r = record(OPUS, usage(0, 0, used, 0), &s);
+            s.record(&r);
+            let (text, got) = s.context_text().unwrap();
+            assert_eq!(got, level, "{text}");
+        }
+        assert_eq!(s.context_text().unwrap().0, "ctx 800,001/1,000,000 80%");
+        // a model without a known window shows tokens only, and never warns
+        s.model = "qwen3-coder".into();
+        assert_eq!(
+            s.context_text(),
+            Some(("ctx 800,001".into(), Level::Normal))
+        );
+        // and a configured window turns the meter on again
+        let mut table = PricingTable::builtin();
+        table.extend_context_windows([("qwen3-coder".to_string(), 1_000_000)]);
+        s.pricing = table;
+        assert_eq!(s.context_text().unwrap().1, Level::Warning);
+    }
+
+    #[test]
+    fn tilde_marks_estimates_the_way_the_run_report_does() {
+        let mut s = status(OPUS, Some(1.0));
+        let est = TokenUsage {
+            estimated: true,
+            ..usage(7, 0, 0, 3)
+        };
+        let r = record(OPUS, est, &s);
+        s.record(&r);
+        assert!(s.tokens_text().starts_with("in ~7 "), "{}", s.tokens_text());
+        assert!(s.tokens_text().contains("out ~3"));
+        assert!(s.cost_text().starts_with("~$"), "{}", s.cost_text());
+        assert!(s.today_text().unwrap().starts_with("~$"));
+        assert_eq!(s.context_text().unwrap().0, "ctx ~7/1,000,000 0%");
+        assert!(s.budget_text().unwrap().starts_with("budget ~$"));
+        // an exact session next to an estimated day: only today carries the `~`
+        let mut s = status(OPUS, None);
+        s.today = Some(Totals {
+            requests: 1,
+            usage: est,
+            cost: Cost(5),
+            unpriced_requests: 0,
+        });
+        let r = record(OPUS, usage(1, 0, 0, 1), &s);
+        s.record(&r);
+        assert!(!s.cost_text().contains('~'));
+        assert!(s.today_text().unwrap().starts_with('~'));
+    }
+
+    #[test]
+    fn unpriced_models_are_unknown_and_cannot_be_budgeted() {
+        let mut s = status("mystery", Some(2.0));
+        let r = record("mystery", usage(5, 0, 0, 5), &s);
+        s.record(&r);
+        assert_eq!(s.cost_text(), "unknown");
+        assert_eq!(s.today_text().as_deref(), Some("unknown"));
+        assert!(s.budget_text().unwrap().contains("unenforced"));
+        // without a ledger there is no today figure
+        s.today = None;
+        assert_eq!(s.today_text(), None);
+        // `/clear` starts over for the session only
+        s.reset_session();
+        assert_eq!(s.run.requests, 0);
+        assert_eq!(s.context_text(), None);
+    }
+
+    #[test]
+    fn budget_never_goes_negative() {
+        let mut s = status(OPUS, Some(0.0001));
+        let r = record(OPUS, usage(0, 0, 0, 1_000_000), &s);
+        s.record(&r);
+        assert_eq!(s.budget_text().as_deref(), Some("budget $0.0000 left"));
+    }
+}

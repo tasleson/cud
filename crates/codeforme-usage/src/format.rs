@@ -1,6 +1,10 @@
 //! Number and money formatting shared by the CLI report and the TUI status bar.
 
 use crate::cost::Cost;
+use crate::ledger::Totals;
+
+/// Shown in place of a today figure that cannot be priced but contains estimates.
+const TODAY_UNKNOWN_ESTIMATED: &str = "unknown (includes estimates)";
 
 /// `1234567` as `1,234,567`.
 pub fn count(n: u64) -> String {
@@ -27,6 +31,16 @@ pub fn cost_label(cost: Cost, unpriced: u64, requests: u64, estimated: bool) -> 
         (0, _) => format!("{tilde}{cost}"),
         (u, r) if u >= r => "unknown".into(),
         (u, _) => format!("{tilde}{cost} + {u} unpriced"),
+    }
+}
+
+/// Today's total as a cost label (`~` when estimated, in words when it cannot be priced).
+pub fn today_label(t: &Totals) -> String {
+    let label = cost_label(t.cost, t.unpriced_requests, t.requests, t.usage.estimated);
+    if t.usage.estimated && label == "unknown" {
+        TODAY_UNKNOWN_ESTIMATED.to_string()
+    } else {
+        label
     }
 }
 

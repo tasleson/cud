@@ -88,6 +88,26 @@ pub enum FinishReason {
     },
 }
 
+impl FinishReason {
+    /// What to tell the user when the run did not end normally; `None` for a normal end.
+    pub fn notice(&self) -> Option<String> {
+        Some(match self {
+            FinishReason::EndTurn => return None,
+            FinishReason::MaxTokens => "stopped: the model hit its output token limit".into(),
+            FinishReason::Refusal { category } => format!(
+                "the model refused this request (category: {})",
+                category.as_deref().unwrap_or("unspecified")
+            ),
+            FinishReason::BudgetExceeded => "stopped: session budget reached".into(),
+            FinishReason::Cancelled => "interrupted".into(),
+            FinishReason::MaxIterations => {
+                "stopped: maximum number of agent iterations reached".into()
+            }
+            FinishReason::Other { reason } => format!("stopped: {reason}"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutcome {
     pub finish: FinishReason,
@@ -512,6 +532,38 @@ impl Agent {
         match tool.call(input, &ctx).await {
             Ok(out) => (out.content, false),
             Err(e) => (e.to_string(), true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_notice_table() {
+        for (finish, want) in [
+            (FinishReason::EndTurn, None),
+            (
+                FinishReason::Refusal {
+                    category: Some("cyber".into()),
+                },
+                Some("category: cyber"),
+            ),
+            (
+                FinishReason::Refusal { category: None },
+                Some("unspecified"),
+            ),
+            (FinishReason::BudgetExceeded, Some("budget")),
+            (FinishReason::MaxIterations, Some("iterations")),
+            (FinishReason::MaxTokens, Some("token limit")),
+            (FinishReason::Cancelled, Some("interrupted")),
+        ] {
+            let got = finish.notice();
+            match want {
+                None => assert!(got.is_none()),
+                Some(w) => assert!(got.unwrap().contains(w), "{finish:?}"),
+            }
         }
     }
 }
