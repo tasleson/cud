@@ -476,7 +476,10 @@ impl Policy {
         {
             return Decision::Deny(format!("this shell command is blocked ({why})"));
         }
-        if self.mode == Mode::ReadOnly && req.class != ToolClass::ReadOnly {
+        // Network tools only read and still prompt, so --read-only leaves them be.
+        if self.mode == Mode::ReadOnly
+            && !matches!(req.class, ToolClass::ReadOnly | ToolClass::Network)
+        {
             return Decision::Deny(
                 "read-only mode is on: write tools and the shell are disabled".into(),
             );
@@ -510,6 +513,8 @@ impl Policy {
             })
             .unwrap_or(match req.class {
                 ToolClass::ReadOnly => Action::Allow,
+                // never allowed without being told so by a rule or an "always"
+                ToolClass::Network if self.config.default != Action::Deny => Action::Ask,
                 _ => self.config.default,
             });
         match action {
@@ -604,6 +609,7 @@ mod tests {
                 Decision::Ask,
             ),
             ("bash", json!({"command": "ls"}), Decision::Ask),
+            ("audit_dependencies", json!({}), Decision::Ask),
             ("mystery", json!({}), Decision::Ask),
         ] {
             assert_eq!(p.decide(&req(tool, input.clone())), want, "{tool} {input}");
@@ -922,6 +928,32 @@ mod tests {
             p.decide(&req("grep", json!({"pattern": "x"}))),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn network_tools_ask_unless_a_rule_allows_them() {
+        let audit = || req("audit_dependencies", json!({}));
+        // `default = "allow"` does not open the network
+        let p = Policy::new(cfg(&[], Action::Allow), Mode::Normal).unwrap();
+        assert_eq!(p.decide(&audit()), Decision::Ask);
+        let p = Policy::new(cfg(&[], Action::Deny), Mode::Normal).unwrap();
+        assert!(matches!(p.decide(&audit()), Decision::Deny(_)));
+        // an explicit rule can allow or deny it, and `--yes` answers the prompt
+        let allow = [("audit_dependencies", None, Action::Allow)];
+        let p = Policy::new(cfg(&allow, Action::Ask), Mode::Normal).unwrap();
+        assert_eq!(p.decide(&audit()), Decision::Allow);
+        let deny = [("audit_dependencies", None, Action::Deny)];
+        let p = Policy::new(cfg(&deny, Action::Allow), Mode::Normal).unwrap();
+        assert!(matches!(p.decide(&audit()), Decision::Deny(_)));
+        let p = Policy::new(PermissionsConfig::default(), Mode::AutoYes).unwrap();
+        assert_eq!(p.decide(&audit()), Decision::Allow);
+        // read-only mode forbids writes, not a prompted fetch
+        let p = Policy::new(PermissionsConfig::default(), Mode::ReadOnly).unwrap();
+        assert_eq!(p.decide(&audit()), Decision::Ask);
+        assert!(matches!(
+            p.decide(&req("bash", json!({"command": "ls"}))),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

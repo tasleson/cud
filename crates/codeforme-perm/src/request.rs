@@ -13,6 +13,10 @@ pub enum ToolClass {
     ReadOnly,
     Write,
     Shell,
+    /// Reaches out to the network. Never allowed by default: it asks even where
+    /// `permissions.default` is `allow`, because the user should know when data leaves
+    /// the machine.
+    Network,
     /// Unknown tool: treated like a write.
     Other,
 }
@@ -32,6 +36,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "git_blame",
 ];
 const WRITE_TOOLS: &[&str] = &["edit", "multi_edit", "write", "apply_patch"];
+const NETWORK_TOOLS: &[&str] = &["audit_dependencies"];
 const SHELL_TOOL: &str = "bash";
 
 pub fn classify(tool: &str) -> ToolClass {
@@ -39,6 +44,8 @@ pub fn classify(tool: &str) -> ToolClass {
         ToolClass::ReadOnly
     } else if WRITE_TOOLS.contains(&tool) {
         ToolClass::Write
+    } else if NETWORK_TOOLS.contains(&tool) {
+        ToolClass::Network
     } else if tool == SHELL_TOOL {
         ToolClass::Shell
     } else {
@@ -287,6 +294,17 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
                 }
             }
         }
+        "audit_dependencies" => {
+            let target = str_field("path").map_or("Cargo.lock".into(), |_| shown("path"));
+            let when = if input.get("refresh").and_then(Value::as_bool) == Some(true) {
+                "refresh forced"
+            } else {
+                "only if the cached copy is stale"
+            };
+            format!(
+                "audit_dependencies {target}: fetches the RustSec advisory database from GitHub ({when})"
+            )
+        }
         _ => match str_field("path") {
             Some(_) => format!("{} {}", escape_control(tool, false), shown("path")),
             None => escape_control(tool, false),
@@ -456,6 +474,28 @@ mod tests {
     }
 
     #[test]
+    fn network_summary_says_what_is_fetched() {
+        let root = Path::new("/ws");
+        let r = describe("audit_dependencies", &json!({}), root);
+        assert_eq!(r.class, ToolClass::Network);
+        assert!(r.paths.is_empty());
+        assert!(
+            r.summary.starts_with("audit_dependencies Cargo.lock:"),
+            "{}",
+            r.summary
+        );
+        assert!(r.summary.contains("RustSec advisory database from GitHub"));
+        assert!(r.summary.contains("only if the cached copy is stale"));
+        let r = describe(
+            "audit_dependencies",
+            &json!({"path": "sub/Cargo.lock", "refresh": true}),
+            root,
+        );
+        assert_eq!(r.paths, ["sub/Cargo.lock"]);
+        assert!(r.summary.contains("sub/Cargo.lock") && r.summary.contains("refresh forced"));
+    }
+
+    #[test]
     fn classes() {
         for (t, c) in [
             ("grep", ToolClass::ReadOnly),
@@ -466,6 +506,7 @@ mod tests {
             ("edit", ToolClass::Write),
             ("apply_patch", ToolClass::Write),
             ("bash", ToolClass::Shell),
+            ("audit_dependencies", ToolClass::Network),
             ("web_fetch", ToolClass::Other),
         ] {
             assert_eq!(classify(t), c, "{t}");
