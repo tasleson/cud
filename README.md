@@ -18,6 +18,14 @@ cargo build --release      # binary: target/release/codeforme
 cargo test --workspace     # offline; no API keys needed
 ```
 
+The end-to-end TUI tests run the real binary on a pseudo terminal and are ignored by
+default: `cargo test -p codeforme-cli --test tui_pty -- --ignored --test-threads=1`.
+They use a scripted provider (`chat --mock-script FILE`) that exists only with the
+`test-support` cargo feature of `codeforme-cli`. The feature is off by default, so
+release builds do not have the flag; `cargo test` enables it through the package's own
+dev-dependency, so no extra flags are needed. If you build the binary yourself for those
+tests, pass `--features test-support`.
+
 Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agent
 loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,

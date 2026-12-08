@@ -3,7 +3,6 @@
 
 use crate::ChatArgs;
 use crate::config::Config;
-use crate::mock_script;
 use crate::report::run_summary;
 use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
 use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
@@ -83,14 +82,16 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
             "codeforme chat needs an interactive terminal; for scripts use `codeforme run -p \"<prompt>\"`"
         );
     }
+    #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
     let mut requested = Requested {
         provider: args.provider.clone(),
         model: args.model.clone(),
         effort: args.effort,
         provider_override: None,
     };
+    #[cfg(feature = "test-support")]
     if let Some(script) = &args.mock_script {
-        requested.provider_override = Some(mock_script::load(script)?);
+        requested.provider_override = Some(crate::mock_script::load(script)?);
     }
     let resume = Resume::from_flags(args.continue_latest, args.resume.as_deref());
     let mut prepared = prepare(&config, &requested, &resume)?;

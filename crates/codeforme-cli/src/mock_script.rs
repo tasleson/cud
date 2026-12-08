@@ -1,5 +1,7 @@
 //! A scripted provider for end-to-end tests of the TUI (`chat --mock-script FILE`).
 //!
+//! Only built with the `test-support` feature.
+//!
 //! The file is a JSON array with one object per model turn:
 //! `{"text": "reply"}` or `{"tools": [["id", "tool", "{\"json\":\"input\"}"]]}`, optionally
 //! with `"text"` before the tool calls. Not meant for users.

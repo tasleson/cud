@@ -6,9 +6,12 @@
 //! cargo test -p codeforme-cli --test tui_pty -- --ignored --nocapture
 //! ```
 //!
-//! The scripted provider (`--mock-script`) stands in for a model. A second test drives a
-//! real server and only runs when `CODEFORME_PTY_LIVE_CONFIG` names a config file (and
-//! `CODEFORME_PTY_LIVE_ARGS` the `chat` arguments, e.g. `--provider lm --model m`).
+//! The scripted provider (`--mock-script`) stands in for a model. That flag exists only
+//! with the `test-support` feature of `codeforme-cli`, which the package's own
+//! dev-dependency turns on for its tests; a release build does not have it. A second test
+//! drives a real server and only runs when `CODEFORME_PTY_LIVE_CONFIG` names a config file
+//! (and `CODEFORME_PTY_LIVE_ARGS` the `chat` arguments, e.g. `--provider lm --model m`);
+//! otherwise it prints a `SKIP` line and passes without testing anything.
 
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -381,18 +384,19 @@ fn live_one_prompt() {
         std::env::var_os("CODEFORME_PTY_LIVE_CONFIG"),
         std::env::var("CODEFORME_PTY_LIVE_ARGS").ok(),
     ) else {
-        eprintln!("skipping: CODEFORME_PTY_LIVE_CONFIG / CODEFORME_PTY_LIVE_ARGS not set");
+        // An ignored test that returns early still counts as passed: say it did not run.
+        eprintln!(
+            "SKIP live_one_prompt: set CODEFORME_PTY_LIVE_CONFIG and CODEFORME_PTY_LIVE_ARGS to run"
+        );
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
-    let mut tui = Tui::start(
-        &["chat", "-y", &args],
-        Some(Path::new(&config)),
-        &workspace,
-        dir.path(),
-    );
+    // ARGS is a whitespace separated list of flags, e.g. `--provider lm --model m`
+    let mut chat_args = vec!["chat", "-y"];
+    chat_args.extend(args.split_whitespace());
+    let mut tui = Tui::start(&chat_args, Some(Path::new(&config)), &workspace, dir.path());
     tui.wait_for("ready", Duration::from_secs(20));
     tui.send(b"Reply with exactly the word: pong");
     tui.send(b"\r");

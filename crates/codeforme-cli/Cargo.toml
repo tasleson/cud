@@ -10,6 +10,11 @@ license.workspace = true
 name = "codeforme"
 path = "src/main.rs"
 
+[features]
+# The hidden `chat --mock-script FILE` flag (a scripted provider for end-to-end tests).
+# Off in release builds; the integration tests turn it on through the dev-dependency below.
+test-support = []
+
 [dependencies]
 codeforme-core.workspace = true
 codeforme-perm.workspace = true
@@ -34,3 +39,5 @@ tracing-subscriber.workspace = true
 portable-pty.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
+# Enables `test-support` for the binary the integration tests run.
+codeforme-cli = { path = ".", features = ["test-support"] }

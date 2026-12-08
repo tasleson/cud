@@ -2,6 +2,7 @@
 
 mod chat;
 mod config;
+#[cfg(feature = "test-support")]
 mod mock_script;
 mod report;
 mod run;
@@ -145,6 +146,7 @@ pub struct ChatArgs {
     #[arg(long, value_name = "ID")]
     pub resume: Option<String>,
     /// Answer from a scripted provider instead of a model (tests only).
+    #[cfg(feature = "test-support")]
     #[arg(long, hide = true, value_name = "FILE")]
     pub mock_script: Option<PathBuf>,
 }

@@ -321,6 +321,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "codeforme-cli",
  "codeforme-core",
  "codeforme-perm",
  "codeforme-providers",
