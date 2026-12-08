@@ -20,8 +20,10 @@ pub struct Status {
     /// Today's total over all sessions; `None` without a ledger.
     pub today: Option<Totals>,
     pub budget: Option<Cost>,
-    /// Usage of the latest request, for the context meter.
-    last_request: Option<TokenUsage>,
+    /// Usage of the latest request and the context window of the model it went to, for the
+    /// context meter. The window is kept with the request: after `/model` the figure
+    /// still describes what was sent, to the model that got it.
+    last_request: Option<(TokenUsage, Option<u64>)>,
     pricing: PricingTable,
 }
 
@@ -68,7 +70,7 @@ impl Status {
                 None => t.unpriced_requests += 1,
             }
         }
-        self.last_request = Some(r.usage);
+        self.last_request = Some((r.usage, self.pricing.context_window(&r.model)));
     }
 
     /// Start counting a fresh session (`/clear`); today's total keeps running.
@@ -77,13 +79,10 @@ impl Status {
         self.last_request = None;
     }
 
-    /// The last request's prompt size against the current model's window.
+    /// The last request's prompt size against the window of the model that served it.
     pub fn context(&self) -> Option<ContextUsage> {
-        let usage = self.last_request?;
-        Some(ContextUsage::from_request(
-            &usage,
-            self.pricing.context_window(&self.model),
-        ))
+        let (usage, window) = self.last_request?;
+        Some(ContextUsage::from_request(&usage, window))
     }
 
     /// `anthropic/claude-opus-5-5 | high`
@@ -229,17 +228,31 @@ mod tests {
             assert_eq!(got, level, "{text}");
         }
         assert_eq!(s.context_text().unwrap().0, "ctx 800,001/1,000,000 80%");
-        // a model without a known window shows tokens only, and never warns
+        // after /model the figure still describes the request that was made, against the
+        // window of the model that served it, until the next request
         s.model = "qwen3-coder".into();
+        assert_eq!(s.context_text().unwrap().0, "ctx 800,001/1,000,000 80%");
+        // a model without a known window shows tokens only, and never warns
+        let r = record("qwen3-coder", usage(0, 0, 900_000, 0), &s);
+        s.record(&r);
         assert_eq!(
             s.context_text(),
-            Some(("ctx 800,001".into(), Level::Normal))
+            Some(("ctx 900,000".into(), Level::Normal))
         );
         // and a configured window turns the meter on again
         let mut table = PricingTable::builtin();
         table.extend_context_windows([("qwen3-coder".to_string(), 1_000_000)]);
         s.pricing = table;
+        s.record(&r);
         assert_eq!(s.context_text().unwrap().1, Level::Warning);
+        // a small-window model followed by a big one: each figure uses its own window
+        table = PricingTable::builtin();
+        table.extend_context_windows([("tiny".to_string(), 1_000)]);
+        s.pricing = table;
+        let r = record("tiny", usage(0, 0, 900, 0), &s);
+        s.record(&r);
+        s.model = OPUS.into();
+        assert_eq!(s.context_text().unwrap().0, "ctx 900/1,000 90%");
     }
 
     #[test]
