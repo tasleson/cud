@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-lint", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
+members = ["crates/codeforme-lint", "crates/codeforme-lsp", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ rust-version = "1.96"
 
 [workspace.dependencies]
 codeforme-lint = { path = "crates/codeforme-lint" }
+codeforme-lsp = { path = "crates/codeforme-lsp" }
 codeforme-usage = { path = "crates/codeforme-usage" }
 codeforme-perm = { path = "crates/codeforme-perm" }
 codeforme-core = { path = "crates/codeforme-core" }
@@ -43,6 +44,8 @@ jiff = "1"
 landlock = "0.4"
 portable-pty = "0.9"
 libc = "0.2"
+# Protocol types only (MIT); the framing and the client are our own.
+lsp-types = "0.97"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 ratatui-textarea = "0.9"

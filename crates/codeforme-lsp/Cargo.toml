@@ -1,0 +1,32 @@
+[package]
+name = "codeforme-lsp"
+description = "Minimal async Language Server Protocol client for codeforme"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The scripted server used by the tests (`fake` module and the `fake-lsp-server` binary).
+# Off in release builds; the tests of this and other crates turn it on.
+testing = []
+
+[[bin]]
+name = "fake-lsp-server"
+path = "src/bin/fake_lsp_server.rs"
+required-features = ["testing"]
+
+[dependencies]
+libc.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# Enables `testing` for this crate's own tests.
+codeforme-lsp = { path = ".", features = ["testing"] }
