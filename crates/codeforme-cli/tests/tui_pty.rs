@@ -425,11 +425,11 @@ fn live_one_prompt() {
         std::env::var_os("CODEFORME_PTY_LIVE_CONFIG"),
         std::env::var("CODEFORME_PTY_LIVE_ARGS").ok(),
     ) else {
-        // An ignored test that returns early still counts as passed: say it did not run.
-        eprintln!(
-            "SKIP live_one_prompt: set CODEFORME_PTY_LIVE_CONFIG and CODEFORME_PTY_LIVE_ARGS to run"
+        // An ignored test that returns early counts as passed, so fail loudly instead.
+        panic!(
+            "live_one_prompt needs a live server: set CODEFORME_PTY_LIVE_CONFIG and \
+             CODEFORME_PTY_LIVE_ARGS (the offline suite runs with `--skip live_one_prompt`)"
         );
-        return;
     };
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("ws");

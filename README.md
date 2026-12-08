@@ -19,7 +19,10 @@ cargo test --workspace     # offline; no API keys needed
 ```
 
 The end-to-end TUI tests run the real binary on a pseudo terminal and are ignored by
-default: `cargo test -p codeforme-cli --test tui_pty -- --ignored --test-threads=1`.
+default: `cargo test -p codeforme-cli --test tui_pty -- --ignored --skip live_one_prompt --test-threads=1`.
+The one test that needs a real server, `live_one_prompt`, fails unless
+`CODEFORME_PTY_LIVE_CONFIG` (a config file) and `CODEFORME_PTY_LIVE_ARGS` (chat flags such
+as `--provider lm --model m`) are set; run it with `--ignored live_one_prompt`.
 They use a scripted provider (`chat --mock-script FILE`) that exists only with the
 `test-support` cargo feature of `codeforme-cli`. The feature is off by default, so
 release builds do not have the flag; `cargo test` enables it through the package's own
