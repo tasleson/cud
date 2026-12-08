@@ -3,6 +3,7 @@
 
 mod apply_patch;
 mod bash;
+mod conversation;
 mod diff;
 mod edit;
 mod env;
@@ -25,6 +26,9 @@ mod write;
 
 pub use apply_patch::ApplyPatch;
 pub use bash::Bash;
+pub use conversation::{
+    CONVERSATION_FILE, ConversationStats, ConversationWriter, UndoNote, user_turn,
+};
 pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, SavedFile, ToolEnv};

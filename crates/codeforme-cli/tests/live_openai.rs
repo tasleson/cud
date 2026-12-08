@@ -121,6 +121,8 @@ async fn grep_then_edit_then_undo() {
         started_at: 0,
         prompt: "live edit".into(),
         model: None,
+        provider: None,
+        effort: None,
     };
     let cp = Arc::new(Checkpoints::create(&sessions, &meta).unwrap());
     let registry = registry_with_env(

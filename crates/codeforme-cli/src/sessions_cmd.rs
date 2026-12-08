@@ -58,6 +58,21 @@ fn files_label(s: &SessionSummary) -> String {
     }
 }
 
+/// `3 turns, 7 msgs`, or a note that nothing was saved (sessions from before
+/// conversations were recorded cannot be resumed).
+fn conversation_label(s: &SessionSummary) -> String {
+    match s.conversation {
+        Some(c) => format!(
+            "{} turn{}, {} msg{}",
+            c.turns,
+            plural(c.turns),
+            c.messages,
+            plural(c.messages)
+        ),
+        None => "no conversation".into(),
+    }
+}
+
 pub fn format_sessions(list: &[SessionSummary]) -> String {
     if list.is_empty() {
         return "no sessions recorded yet\n".into();
@@ -65,10 +80,11 @@ pub fn format_sessions(list: &[SessionSummary]) -> String {
     let mut out = String::new();
     for s in list {
         out.push_str(&format!(
-            "{}  {}  {}  {}  {}\n",
+            "{}  {}  {}  {}  {}  {}\n",
             s.meta.id,
             local_time(s.meta.started_at),
             s.meta.workspace_root.display(),
+            conversation_label(s),
             files_label(s),
             preview(&s.meta.prompt),
         ));
@@ -216,6 +232,8 @@ mod tests {
             started_at: 1_700_000_000,
             prompt: "fix   the\nbug".into(),
             model: None,
+            provider: None,
+            effort: None,
         };
         let cp = Checkpoints::create(&sessions, &meta).unwrap();
         cp.begin_turn();
@@ -283,6 +301,8 @@ mod tests {
             started_at: 1_700_000_000,
             prompt: "p".into(),
             model: None,
+            provider: None,
+            effort: None,
         };
         let cp = Checkpoints::create(&dir.path().join("sessions"), &meta).unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
@@ -352,10 +372,13 @@ mod tests {
                     started_at: 0,
                     prompt: String::new(),
                     model: None,
+                    provider: None,
+                    effort: None,
                 },
                 files_changed: files,
                 turns,
                 turns_undone,
+                conversation: None,
             };
             assert_eq!(files_label(&s), want);
         }

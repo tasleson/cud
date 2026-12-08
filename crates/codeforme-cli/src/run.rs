@@ -1,59 +1,22 @@
 //! `codeforme run`.
 
 use crate::RunArgs;
-use crate::config::{Config, resolve_provider};
+use crate::config::Config;
 use crate::report::run_summary;
-use crate::sessions_cmd::{open_store, sessions_dir};
-use crate::wiring::{TtyPrompter, WiringOptions, wire};
-use anyhow::{Context, Result, anyhow, bail};
-use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, CancellationToken, FinishReason, Message, ToolContext, clip,
-    plural,
-};
+use crate::sessions_cmd::open_store;
+use crate::setup::{Requested, Resume, SessionOptions, prepare};
+use crate::wiring::TtyPrompter;
+use anyhow::Result;
+use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
 use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
-use codeforme_providers::anthropic::Effort;
-use codeforme_usage::{Cost, Ledger, PricingTable, UsageTracker};
 use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Byte-stable on purpose (no dates, paths or other per-run data) so provider-side prompt
-/// caching keeps hitting.
-const SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal, working in the user's workspace. \
-Inspect the workspace with tools before answering questions about it. File paths are relative to the workspace root. \
-Be concise and accurate.
-
-Tools, and when to prefer each:
-- grep: search file contents with a regex. Use it instead of grep in bash.
-- glob: find files by name pattern. Use it instead of find or ls in bash.
-- list_dir and read_file: look at directories and files. read_file takes offset and limit, and from_end to read the tail.
-- edit: change an existing file by exact string replacement. Read the file first, and include enough surrounding text \
-that old_string is unique. Prefer edit over write for existing files.
-- multi_edit: several edits to one file, applied atomically.
-- apply_patch: apply a unified diff, best for coordinated changes across files.
-- write: create a new file or replace a whole file.
-- diff: compare two files, or a file against proposed text.
-- git_status, git_diff, git_log, git_blame: read-only repository inspection; use them instead of git in bash.
-- bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
-so never use it for searching or editing.
-
-Working rules:
-- Issue independent tool calls together in one message; they run concurrently.
-- Never edit a file you have not read. If a tool says the file changed since you read it, read it again.
-- If a call is refused with \"permission denied\", do not repeat it; explain what you wanted to do or take another approach.
-- Verify your changes (build or run tests) when that is practical, and report what you did briefly.";
 const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
 const EXIT_INTERRUPTED: u8 = 130;
-
-fn session_id() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format!("{secs:x}-{}", std::process::id())
-}
 
 fn finish_notice(finish: &FinishReason) -> Option<String> {
     Some(match finish {
@@ -85,41 +48,14 @@ fn spawn_interrupt_handler(cancel: CancellationToken) {
 }
 
 pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
-    let effort = match args.effort {
-        Some(e) => e,
-        None => config.effort()?.unwrap_or(Effort::High),
+    let requested = Requested {
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        effort: args.effort,
     };
-    let resolved = resolve_provider(&config, args.provider.as_deref(), effort)?;
-    let model = args.model.clone().or(resolved.default_model.clone()).ok_or_else(|| {
-        anyhow!("no model for provider `{}`: pass --model or set `default_model` in the config file", resolved.name)
-    })?;
-
-    let mut pricing = PricingTable::builtin();
-    pricing.extend(config.pricing.clone());
-    let budget = args.budget.or(config.budget_usd);
-    if let Some(b) = budget.filter(|b| !b.is_finite() || *b < 0.0) {
-        bail!("budget must be a non-negative number of USD, got {b}");
-    }
-    let ledger = Ledger::default_location();
-    let mut tracker =
-        UsageTracker::new(session_id(), pricing).with_budget(budget.map(Cost::from_usd));
-    if let Some(l) = ledger.clone() {
-        tracker = tracker.with_ledger(l);
-    }
-    if budget.is_some() && !tracker.has_price(&model) {
-        eprintln!(
-            "warning: no pricing for `{model}`, so the budget cannot be enforced (add pricing to config)"
-        );
-    }
-
-    let mut agent_config = AgentConfig::new(&model, SYSTEM_PROMPT);
-    if let Some(n) = config.max_iterations {
-        agent_config.max_iterations = n;
-    }
-    // Unset unless asked for: only Anthropic has a built-in default; other servers
-    // apply their own limits.
-    agent_config.max_tokens = args.max_tokens.or(config.max_tokens);
-    let workspace = std::env::current_dir()?;
+    let resume = Resume::from_flags(args.continue_latest, args.resume.as_deref());
+    let prepared = prepare(&config, &requested, &resume)?;
+    let model = prepared.choice.model.clone();
     let mode = if args.yes {
         Mode::AutoYes
     } else if args.read_only {
@@ -132,34 +68,27 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     } else {
         Arc::new(UnavailablePrompter)
     };
-    let sessions = sessions_dir().context("cannot determine the data directory for sessions")?;
-    let wiring = wire(WiringOptions {
-        workspace_root: &workspace,
-        sessions_dir: sessions,
-        session_id: tracker.session_id().to_string(),
-        prompt: args.prompt.clone(),
-        model: model.clone(),
+    let options = SessionOptions {
+        budget: args.budget,
+        max_tokens: args.max_tokens,
         mode,
-        permissions: config.permissions.clone(),
-        sandbox: config.sandbox,
-        sandbox_write_paths: config.sandbox_write_paths.clone(),
         prompter,
-    })?;
-    let session_id = tracker.session_id().to_string();
+    };
+    let mut session = prepared.open(&config, &options, &args.prompt)?;
+    let session_id = session.id.clone();
+    if session.resumed_messages > 0 && !args.json {
+        eprintln!(
+            "resuming session {session_id} ({} message{})",
+            session.resumed_messages,
+            plural(session.resumed_messages)
+        );
+    }
     let cancel = CancellationToken::new();
     spawn_interrupt_handler(cancel.clone());
-    let mut agent = Agent::new(
-        resolved.provider,
-        wiring.registry,
-        ToolContext::new(workspace),
-        agent_config,
-        tracker,
-        wiring.gate,
-    )
-    .with_cancel(cancel);
+    session.set_cancel(cancel);
+    let ledger = session.ledger.clone();
 
     let (json_mode, verbose) = (args.json, args.verbose);
-    let mut messages = vec![Message::user_text(&args.prompt)];
     let mut wrote_text = false;
     let mut in_thinking = false;
     let mut on_event = |event: AgentEvent| {
@@ -213,7 +142,10 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
             _ => {}
         }
     };
-    let outcome = agent.run(&mut messages, &mut on_event).await;
+    let outcome = session.run_turn(&args.prompt, &mut on_event).await;
+    if let Some(e) = session.take_save_error() {
+        eprintln!("warning: {e}");
+    }
     if in_thinking && !json_mode {
         // The stream ended mid-reasoning (no text or tool call followed).
         eprintln!();
@@ -222,7 +154,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         println!();
     }
     // Usage is recorded even if the run failed mid-stream, so report it either way.
-    let tracker = agent.usage();
+    let tracker = session.agent.usage();
     let today = ledger.as_ref().and_then(|l| l.today_total().ok());
     let summary = run_summary(tracker.total(), today.as_ref());
     // Print the summary before surfacing a provider error: the failed request may

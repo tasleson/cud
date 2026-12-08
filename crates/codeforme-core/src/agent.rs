@@ -112,7 +112,17 @@ pub struct Agent {
     /// Server-reported prompt tokens of the latest request and how many messages it
     /// carried; the baseline for estimating the next request's input.
     last_reported: Option<(u64, usize)>,
+    /// Told about every message the loop appends, so a UI can persist the conversation
+    /// as it grows.
+    on_message: Option<MessageSink>,
 }
+
+/// Callback for messages appended to the conversation by [`Agent::run`].
+pub type MessageSink = Box<dyn FnMut(&Message) + Send>;
+
+/// Content of the synthetic result for a tool call that was cut short by cancellation.
+pub const INTERRUPTED_RESULT: &str =
+    "interrupted: the user cancelled before this tool call finished";
 
 impl Agent {
     /// `gate` is consulted before every tool call (permissions) and at the start of each
@@ -134,6 +144,7 @@ impl Agent {
             cancel: CancellationToken::new(),
             gate,
             last_reported: None,
+            on_message: None,
         }
     }
 
@@ -144,8 +155,47 @@ impl Agent {
         self
     }
 
+    /// Replace the cancellation token, e.g. with a fresh one for the next turn of an
+    /// interactive session (a cancelled token stays cancelled).
+    pub fn set_cancel(&mut self, cancel: CancellationToken) {
+        self.ctx.cancel = cancel.clone();
+        self.cancel = cancel;
+    }
+
+    /// Be told about every message [`Agent::run`] appends (assistant messages and tool
+    /// results), in order. The caller's own messages are not reported.
+    pub fn with_message_sink(mut self, sink: MessageSink) -> Agent {
+        self.on_message = Some(sink);
+        self
+    }
+
+    /// Switch provider for later requests (the history is kept as is).
+    pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.provider = provider;
+    }
+
+    /// Switch model for later requests.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.config.model = model.into();
+    }
+
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    pub fn provider_name(&self) -> &str {
+        self.provider.name()
+    }
+
     pub fn usage(&self) -> &UsageTracker {
         &self.usage
+    }
+
+    fn push(&mut self, messages: &mut Vec<Message>, message: Message) {
+        if let Some(sink) = &mut self.on_message {
+            sink(&message);
+        }
+        messages.push(message);
     }
 
     /// Run until the model finishes or a guard trips. `messages` is extended in place
@@ -265,17 +315,28 @@ impl Agent {
                 |b| !matches!(b, ContentBlock::Thinking { signature, .. } if signature.is_empty()),
             );
             if sendable {
-                messages.push(message);
+                self.push(messages, message);
             }
 
             match assembled.stop {
                 StopReason::ToolUse if !assembled.calls.is_empty() => {
+                    let ids: Vec<String> = assembled.calls.iter().map(|c| c.id.clone()).collect();
                     let results = tokio::select! {
                         biased;
-                        _ = self.cancel.cancelled() => return Ok(cancelled),
+                        _ = self.cancel.cancelled() => {
+                            // Every tool_use needs a result, or the conversation could
+                            // not be continued.
+                            let interrupted = ids.into_iter().map(|id| ContentBlock::ToolResult {
+                                tool_use_id: id,
+                                content: INTERRUPTED_RESULT.into(),
+                                is_error: true,
+                            }).collect();
+                            self.push(messages, Message::user(interrupted));
+                            return Ok(cancelled);
+                        }
                         r = self.run_tools(assembled.calls, on_event) => r,
                     };
-                    messages.push(Message::user(results));
+                    self.push(messages, Message::user(results));
                 }
                 StopReason::ToolUse => {
                     return Ok(RunOutcome {

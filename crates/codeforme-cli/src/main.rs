@@ -4,6 +4,7 @@ mod config;
 mod report;
 mod run;
 mod sessions_cmd;
+mod setup;
 mod usage_cmd;
 mod wiring;
 
@@ -100,6 +101,13 @@ pub struct RunArgs {
     /// Refuse all write tools and the shell.
     #[arg(long)]
     pub read_only: bool,
+    /// Continue the most recent session of this workspace with a new prompt.
+    #[arg(long = "continue", conflicts_with = "resume")]
+    pub continue_latest: bool,
+    /// Continue the session with this id (see `codeforme sessions`) with a new prompt.
+    /// The provider and model may differ from the ones it used before.
+    #[arg(long, value_name = "ID")]
+    pub resume: Option<String>,
 }
 
 #[derive(clap::Args)]

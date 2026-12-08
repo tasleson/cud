@@ -644,3 +644,34 @@ async fn the_gates_path_filter_reaches_the_tool() {
         assert_eq!(results(&messages[2]), vec![("a", want, false)]);
     }
 }
+
+/// A run cancelled while a tool is running must leave a conversation that can be
+/// continued: every tool call gets a result, and the sink hears about both messages.
+#[tokio::test]
+async fn cancel_during_tools_answers_every_tool_call_and_reports_it() {
+    let provider = Arc::new(MockProvider::new(vec![MockProvider::tool_turn(
+        // `rendezvous` waits for a peer that never comes
+        &[
+            ("r1", "rendezvous", "{}"),
+            ("e1", "echo", r#"{"text":"x"}"#),
+        ],
+        usage(5),
+    )]));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Message>::new()));
+    let sink = seen.clone();
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10)
+        .with_cancel(token.clone())
+        .with_message_sink(Box::new(move |m| sink.lock().unwrap().push(m.clone())));
+    let mut messages = vec![Message::user_text("go")];
+    let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    assert_eq!(messages.len(), 3);
+    let r = results(&messages[2]);
+    assert_eq!(r.len(), 2);
+    assert!(
+        r.iter()
+            .all(|(_, c, e)| *e && *c == codeforme_core::INTERRUPTED_RESULT)
+    );
+    assert_eq!(*seen.lock().unwrap(), messages[1..]);
+}

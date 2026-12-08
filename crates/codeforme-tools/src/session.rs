@@ -3,7 +3,8 @@
 //! Layout under the sessions directory (`$XDG_DATA_HOME/codeforme/sessions` by default):
 //!
 //! ```text
-//! <session-id>/meta.json                       workspace root, start time, prompt
+//! <session-id>/meta.json                       workspace root, start time, prompt, provider, model, effort
+//! <session-id>/conversation.jsonl              the conversation, one message per line (see `conversation`)
 //! <session-id>/log.jsonl                       one JSON event per line (turns, shell runs, undo)
 //! <session-id>/checkpoints/<turn>/index.json   files this turn changed, with their old state
 //! <session-id>/checkpoints/<turn>/blobs/<n>    old content of each file that existed
@@ -14,6 +15,7 @@
 //! turn restores that state. The git index is never touched. Shell commands can change
 //! files in ways that cannot be captured; they are only noted in `log.jsonl`.
 
+use crate::conversation::ConversationStats;
 use crate::env::{Recorder, SavedFile};
 use crate::fsutil::atomic_write;
 use crate::gitwatch::is_watched_rel;
@@ -25,8 +27,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const META_FILE: &str = "meta.json";
-const LOG_FILE: &str = "log.jsonl";
+pub(crate) const META_FILE: &str = "meta.json";
+pub(crate) const LOG_FILE: &str = "log.jsonl";
 const CHECKPOINTS_DIR: &str = "checkpoints";
 const INDEX_FILE: &str = "index.json";
 const BLOBS_DIR: &str = "blobs";
@@ -57,13 +59,13 @@ fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> SessionError 
     move |source| SessionError::Io { context, source }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionMeta {
     pub id: String,
     pub workspace_root: PathBuf,
@@ -72,6 +74,12 @@ pub struct SessionMeta {
     pub prompt: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// Provider name the session last ran with (updated when a resume switches it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Reasoning effort the session last ran with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,8 +163,44 @@ impl Checkpoints {
         })
     }
 
+    /// Reopen the existing session `meta.id` to continue it. Turn numbers carry on after
+    /// the highest one ever used (including turns that were undone, whose checkpoints are
+    /// gone), so a new turn never reuses or overwrites an earlier turn's checkpoint.
+    /// `meta` replaces the stored metadata (provider, model and effort may have changed).
+    pub fn resume(sessions_dir: &Path, meta: &SessionMeta) -> Result<Checkpoints, SessionError> {
+        let dir = sessions_dir.join(&meta.id);
+        if !dir.is_dir() {
+            return Err(SessionError::Msg(format!(
+                "no session `{}` (see `codeforme sessions`)",
+                meta.id
+            )));
+        }
+        let store = SessionStore::new(sessions_dir);
+        let turn = store.highest_turn(&meta.id);
+        let json = serde_json::to_vec_pretty(meta).expect("serializable");
+        atomic_write(&dir.join(META_FILE), &json)
+            .map_err(io_err("cannot write session metadata"))?;
+        create_private_dir_all(&dir.join(CHECKPOINTS_DIR)).map_err(io_err(format!(
+            "cannot create session directory {}",
+            dir.display()
+        )))?;
+        let state = State {
+            turn,
+            ..State::default()
+        };
+        Ok(Checkpoints {
+            dir,
+            state: Mutex::new(state),
+        })
+    }
+
     pub fn session_dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Note a free-form event in the session log (best effort).
+    pub fn note_event(&self, event: &str, detail: &str) {
+        self.log(event, detail);
     }
 
     /// Start a new turn: later first-writes are grouped under it.
@@ -393,6 +437,9 @@ pub struct SessionSummary {
     pub files_changed: usize,
     /// Turns that still have a checkpoint, so can still be undone.
     pub turns: usize,
+    /// Size of the saved conversation; `None` for a session recorded before
+    /// conversations were saved.
+    pub conversation: Option<ConversationStats>,
     /// Turns already reverted by `undo`.
     pub turns_undone: usize,
 }
@@ -457,7 +504,7 @@ impl UndoHistory {
 }
 
 pub struct SessionStore {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl SessionStore {
@@ -471,7 +518,45 @@ impl SessionStore {
         &self.dir
     }
 
-    fn load_meta(&self, id: &str) -> Result<SessionMeta, SessionError> {
+    /// The metadata of session `id`.
+    pub fn meta(&self, id: &str) -> Result<SessionMeta, SessionError> {
+        self.load_meta(id)
+    }
+
+    /// The highest turn number ever used in a session: checkpoints that still exist,
+    /// turns announced in the log, and turns reverted by undo.
+    fn highest_turn(&self, id: &str) -> u32 {
+        let mut high = self.turns(id).last().copied().unwrap_or(0);
+        let log = fs::read_to_string(self.dir.join(id).join(LOG_FILE)).unwrap_or_default();
+        for v in log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        {
+            match v["event"].as_str() {
+                Some("turn") => {
+                    if let Some(t) = v["detail"].as_str().and_then(|d| d.parse::<u32>().ok()) {
+                        high = high.max(t);
+                    }
+                }
+                Some("undo") => {
+                    for t in v["turns"].as_array().into_iter().flatten() {
+                        if let Some(t) = t.as_u64().and_then(|t| u32::try_from(t).ok()) {
+                            high = high.max(t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        high
+    }
+
+    pub(crate) fn load_meta(&self, id: &str) -> Result<SessionMeta, SessionError> {
+        if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+            return Err(SessionError::Msg(format!(
+                "no session `{id}` (see `codeforme sessions`)"
+            )));
+        }
         let path = self.dir.join(id).join(META_FILE);
         let text = fs::read_to_string(&path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => {
@@ -548,8 +633,10 @@ impl SessionStore {
                 }
                 let undone = UndoHistory::read(&self.dir.join(&id).join(LOG_FILE));
                 files.extend(undone.files);
+                let conversation = self.conversation_stats(&id);
                 Some(SessionSummary {
                     meta,
+                    conversation,
                     files_changed: files.len() + undone.legacy_files,
                     turns: turns.len(),
                     turns_undone: undone.turns.len(),
@@ -961,6 +1048,8 @@ mod tests {
                 started_at: 100,
                 prompt: "do things".into(),
                 model: None,
+                provider: None,
+                effort: None,
             };
             let cp = Arc::new(Checkpoints::create(&sessions, &meta).unwrap());
             let env = ToolEnv::new(cp.clone());
@@ -1355,6 +1444,8 @@ mod tests {
                 started_at: ts,
                 prompt: id.into(),
                 model: None,
+                provider: None,
+                effort: None,
             };
             Checkpoints::create(dir.path(), &meta).unwrap();
         }
@@ -1562,6 +1653,8 @@ mod tests {
             started_at: 100,
             prompt: "do things".into(),
             model: None,
+            provider: None,
+            effort: None,
         };
         fs::write(
             r.cp.session_dir().join(META_FILE),

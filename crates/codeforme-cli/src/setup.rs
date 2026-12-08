@@ -1,0 +1,633 @@
+//! Everything needed to start or resume a conversation: provider and model choice, the
+//! usage tracker, tools and permissions, the saved conversation, and the agent.
+
+use crate::config::{Config, resolve_provider};
+use crate::sessions_cmd::sessions_dir;
+use crate::wiring::{WiringOptions, wire};
+use anyhow::{Context, Result, anyhow, bail};
+use codeforme_core::{
+    Agent, AgentConfig, AgentEvent, CancellationToken, Message, Provider, RunOutcome, ToolContext,
+};
+use codeforme_perm::{Mode, Prompter};
+use codeforme_providers::anthropic::Effort;
+use codeforme_tools::{ConversationWriter, SessionMeta, SessionStore, user_turn};
+use codeforme_usage::{Cost, Ledger, PricingTable, UsageTracker};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Byte-stable on purpose (no dates, paths or other per-run data) so provider-side prompt
+/// caching keeps hitting.
+pub const SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal, working in the user's workspace. \
+Inspect the workspace with tools before answering questions about it. File paths are relative to the workspace root. \
+Be concise and accurate.
+
+Tools, and when to prefer each:
+- grep: search file contents with a regex. Use it instead of grep in bash.
+- glob: find files by name pattern. Use it instead of find or ls in bash.
+- list_dir and read_file: look at directories and files. read_file takes offset and limit, and from_end to read the tail.
+- edit: change an existing file by exact string replacement. Read the file first, and include enough surrounding text \
+that old_string is unique. Prefer edit over write for existing files.
+- multi_edit: several edits to one file, applied atomically.
+- apply_patch: apply a unified diff, best for coordinated changes across files.
+- write: create a new file or replace a whole file.
+- diff: compare two files, or a file against proposed text.
+- git_status, git_diff, git_log, git_blame: read-only repository inspection; use them instead of git in bash.
+- bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
+so never use it for searching or editing.
+
+Working rules:
+- Issue independent tool calls together in one message; they run concurrently.
+- Never edit a file you have not read. If a tool says the file changed since you read it, read it again.
+- If a call is refused with \"permission denied\", do not repeat it; explain what you wanted to do or take another approach.
+- Verify your changes (build or run tests) when that is practical, and report what you did briefly.";
+
+/// Which session a run starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resume {
+    New,
+    /// The most recent session of the current workspace.
+    Latest,
+    Id(String),
+}
+
+impl Resume {
+    pub fn from_flags(continue_latest: bool, id: Option<&str>) -> Resume {
+        match (continue_latest, id) {
+            (_, Some(id)) => Resume::Id(id.to_string()),
+            (true, None) => Resume::Latest,
+            (false, None) => Resume::New,
+        }
+    }
+}
+
+/// Provider, model and effort for a session.
+pub struct Choice {
+    pub provider_name: String,
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+    pub effort: Effort,
+}
+
+/// Command line and config settings that decide the [`Choice`]. For a resumed session the
+/// ones left unset fall back to what the session last used.
+#[derive(Debug, Clone, Default)]
+pub struct Requested {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+pub fn choose(
+    config: &Config,
+    requested: &Requested,
+    previous: Option<&SessionMeta>,
+) -> Result<Choice> {
+    let effort = match requested.effort {
+        Some(e) => e,
+        None => match previous.and_then(|m| m.effort.as_deref()) {
+            Some(e) => e.parse::<Effort>().map_err(anyhow::Error::msg)?,
+            None => config.effort()?.unwrap_or(Effort::High),
+        },
+    };
+    let prev_provider = previous.and_then(|m| m.provider.as_deref());
+    let provider_name = requested.provider.as_deref().or(prev_provider);
+    let resolved = resolve_provider(config, provider_name, effort)?;
+    // The recorded model belongs to the recorded provider only.
+    let from_session = previous
+        .filter(|m| m.provider.as_deref().is_none_or(|p| p == resolved.name))
+        .and_then(|m| m.model.clone());
+    let model = requested
+        .model
+        .clone()
+        .or(from_session)
+        .or(resolved.default_model.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "no model for provider `{}`: pass --model or set `default_model` in the config file",
+                resolved.name
+            )
+        })?;
+    Ok(Choice {
+        provider_name: resolved.name,
+        provider: resolved.provider,
+        model,
+        effort,
+    })
+}
+
+/// Settings shared by every session of a process.
+pub struct SessionOptions {
+    pub budget: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub mode: Mode,
+    pub prompter: Arc<dyn Prompter>,
+}
+
+/// A started or resumed conversation, ready for turns.
+pub struct Session {
+    pub agent: Agent,
+    pub messages: Vec<Message>,
+    pub id: String,
+    pub workspace: PathBuf,
+    pub ledger: Option<Ledger>,
+    pub store: SessionStore,
+    conversation: Arc<ConversationWriter>,
+    /// Messages the conversation already had when it was opened.
+    pub resumed_messages: usize,
+}
+
+fn new_session_id() -> String {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!("{secs:x}-{}", std::process::id());
+    // Several sessions can start in one second of one process (`/clear`).
+    match SEQ.fetch_add(1, Ordering::Relaxed) {
+        0 => base,
+        n => format!("{base}-{n}"),
+    }
+}
+
+/// Find the session to resume and load its conversation.
+fn load_previous(
+    store: &SessionStore,
+    resume: &Resume,
+    workspace: &std::path::Path,
+) -> Result<Option<(SessionMeta, Vec<Message>)>> {
+    let meta = match resume {
+        Resume::New => return Ok(None),
+        Resume::Latest => store.latest_in_workspace(workspace).with_context(|| {
+            format!(
+                "no earlier session with a saved conversation in {} (see `codeforme sessions`)",
+                workspace.display()
+            )
+        })?,
+        Resume::Id(id) => store.meta(id)?,
+    };
+    let recorded = meta
+        .workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| meta.workspace_root.clone());
+    let here = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    if recorded != here {
+        bail!(
+            "session `{}` ran in {}, not in {}; run codeforme from that directory to resume it",
+            meta.id,
+            recorded.display(),
+            here.display()
+        );
+    }
+    let messages = store.load_conversation(&meta.id)?;
+    Ok(Some((meta, messages)))
+}
+
+/// What [`prepare`] needs to know before the first prompt.
+pub struct Prepared {
+    pub previous: Option<(SessionMeta, Vec<Message>)>,
+    pub choice: Choice,
+}
+
+/// Look up the session to resume (if any) and settle provider, model and effort.
+pub fn prepare(config: &Config, requested: &Requested, resume: &Resume) -> Result<Prepared> {
+    let dir = sessions_dir().context("cannot determine the data directory for sessions")?;
+    let workspace = std::env::current_dir()?;
+    let previous = load_previous(&SessionStore::new(dir), resume, &workspace)?;
+    let choice = choose(config, requested, previous.as_ref().map(|(m, _)| m))?;
+    Ok(Prepared { previous, choice })
+}
+
+impl Prepared {
+    /// Create the session (or reopen the resumed one) and the agent.
+    /// `first_prompt` becomes the listing text of a new session.
+    pub fn open(
+        self,
+        config: &Config,
+        options: &SessionOptions,
+        first_prompt: &str,
+    ) -> Result<Session> {
+        let Prepared { previous, choice } = self;
+        let mut pricing = PricingTable::builtin();
+        pricing.extend(config.pricing.clone());
+        let budget = options.budget.or(config.budget_usd);
+        if let Some(b) = budget.filter(|b| !b.is_finite() || *b < 0.0) {
+            bail!("budget must be a non-negative number of USD, got {b}");
+        }
+        let ledger = Ledger::default_location();
+        let session_id = previous
+            .as_ref()
+            .map_or_else(new_session_id, |(m, _)| m.id.clone());
+        let mut tracker =
+            UsageTracker::new(&session_id, pricing).with_budget(budget.map(Cost::from_usd));
+        if let Some(l) = ledger.clone() {
+            tracker = tracker.with_ledger(l);
+        }
+        if budget.is_some() && !tracker.has_price(&choice.model) {
+            eprintln!(
+                "warning: no pricing for `{}`, so the budget cannot be enforced (add pricing to config)",
+                choice.model
+            );
+        }
+        let mut agent_config = AgentConfig::new(&choice.model, SYSTEM_PROMPT);
+        if let Some(n) = config.max_iterations {
+            agent_config.max_iterations = n;
+        }
+        // Unset unless asked for: only Anthropic has a built-in default; other servers
+        // apply their own limits.
+        agent_config.max_tokens = options.max_tokens.or(config.max_tokens);
+        let workspace = std::env::current_dir()?;
+        let sessions =
+            sessions_dir().context("cannot determine the data directory for sessions")?;
+        let (mut meta, messages, resume) = match previous {
+            Some((meta, messages)) => (meta, messages, true),
+            None => (
+                SessionMeta {
+                    id: session_id.clone(),
+                    workspace_root: workspace.clone(),
+                    started_at: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                    prompt: first_prompt.to_string(),
+                    ..SessionMeta::default()
+                },
+                Vec::new(),
+                false,
+            ),
+        };
+        meta.model = Some(choice.model.clone());
+        meta.provider = Some(choice.provider_name.clone());
+        meta.effort = Some(choice.effort.as_str().to_string());
+        let wiring = wire(WiringOptions {
+            workspace_root: &workspace,
+            sessions_dir: sessions.clone(),
+            meta,
+            resume,
+            mode: options.mode,
+            permissions: config.permissions.clone(),
+            sandbox: config.sandbox,
+            sandbox_write_paths: config.sandbox_write_paths.clone(),
+            prompter: options.prompter.clone(),
+        })?;
+        let sink_writer = wiring.conversation.clone();
+        let agent = Agent::new(
+            choice.provider,
+            wiring.registry,
+            ToolContext::new(&workspace),
+            agent_config,
+            tracker,
+            wiring.gate,
+        )
+        .with_message_sink(Box::new(move |m| sink_writer.append(m)));
+        Ok(Session {
+            agent,
+            resumed_messages: messages.len(),
+            messages,
+            id: session_id,
+            workspace,
+            ledger,
+            store: SessionStore::new(sessions),
+            conversation: wiring.conversation,
+        })
+    }
+}
+
+impl Session {
+    pub fn set_cancel(&mut self, cancel: CancellationToken) {
+        self.agent.set_cancel(cancel);
+    }
+
+    /// Append the next user turn (with a note about undone changes, if there is one) to
+    /// the conversation and save it.
+    pub fn push_user_turn(&mut self, prompt: &str) {
+        let note = self.store.undo_note(&self.id);
+        let text = note.as_ref().map(|n| n.text(&self.workspace));
+        let message = user_turn(prompt, text.as_deref());
+        self.conversation.append(&message);
+        self.messages.push(message);
+        if let Some(n) = note {
+            self.store.mark_undo_noted(&self.id, &n);
+        }
+    }
+
+    /// Run the model on `prompt` as the next turn of the conversation.
+    pub async fn run_turn(
+        &mut self,
+        prompt: &str,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<RunOutcome, codeforme_core::AgentError> {
+        self.push_user_turn(prompt);
+        self.agent.run(&mut self.messages, on_event).await
+    }
+
+    /// A problem saving the conversation, if there was one since the last call.
+    pub fn take_save_error(&self) -> Option<String> {
+        self.conversation.take_error()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codeforme_core::{ChatRequest, ContentBlock, StreamEvent};
+    use codeforme_perm::{PermissionsConfig, UnavailablePrompter};
+    use codeforme_providers::MockProvider;
+    use codeforme_providers::anthropic::{self, AnthropicConfig};
+    use codeforme_providers::openai_compat::{self, OpenAiCompatConfig};
+    use codeforme_tools::{Checkpoints, SandboxMode};
+    use codeforme_usage::TokenUsage;
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input: 5,
+            output: 5,
+            ..Default::default()
+        }
+    }
+
+    /// A model turn that thinks (signed), then calls `read_file`.
+    fn thinking_tool_turn() -> Vec<StreamEvent> {
+        let mut events = vec![
+            StreamEvent::ThinkingDelta("let me look \u{2014} \"carefully\"".into()),
+            StreamEvent::SignatureDelta("EqQB+/signature==".into()),
+        ];
+        events.extend(MockProvider::tool_turn(
+            &[("t1", "read_file", r#"{"path":"a.txt","limit":2.50}"#)],
+            usage(),
+        ));
+        events
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        ws: PathBuf,
+        sessions: PathBuf,
+        store: SessionStore,
+    }
+
+    fn rig() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "one\ntwo\n").unwrap();
+        let sessions = dir.path().join("sessions");
+        Rig {
+            ws: ws.canonicalize().unwrap(),
+            store: SessionStore::new(&sessions),
+            sessions,
+            _dir: dir,
+        }
+    }
+
+    /// Wire session `id` (new or resumed) and build an agent that saves what it appends.
+    fn agent_for(
+        r: &Rig,
+        id: &str,
+        resume: bool,
+        provider: Arc<MockProvider>,
+        provider_name: &str,
+    ) -> (Agent, Arc<ConversationWriter>) {
+        let meta = SessionMeta {
+            id: id.into(),
+            started_at: 1,
+            prompt: "first".into(),
+            model: Some("claude-opus-5-5".into()),
+            provider: Some(provider_name.into()),
+            effort: Some("high".into()),
+            ..SessionMeta::default()
+        };
+        let w = wire(WiringOptions {
+            workspace_root: &r.ws,
+            sessions_dir: r.sessions.clone(),
+            meta,
+            resume,
+            mode: Mode::AutoYes,
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxMode::Off,
+            sandbox_write_paths: vec![],
+            prompter: Arc::new(UnavailablePrompter),
+        })
+        .unwrap();
+        let sink = w.conversation.clone();
+        let agent = Agent::new(
+            provider,
+            w.registry,
+            ToolContext::new(&r.ws),
+            AgentConfig::new("claude-opus-5-5", SYSTEM_PROMPT),
+            UsageTracker::new(id, PricingTable::builtin()),
+            w.gate,
+        )
+        .with_message_sink(Box::new(move |m| sink.append(m)));
+        (agent, w.conversation)
+    }
+
+    fn bodies(req: &ChatRequest) -> (String, String) {
+        let a = anthropic::build_request_body(req, &AnthropicConfig::default());
+        let o = openai_compat::build_request_body(req, &OpenAiCompatConfig::openai());
+        (a.to_string(), o.to_string())
+    }
+
+    /// Saving and reloading must not change a single byte of what the providers are sent,
+    /// or prompt caching would miss after every resume. The model may even change.
+    #[tokio::test]
+    async fn request_body_is_identical_after_a_save_and_load_round_trip() {
+        let r = rig();
+        let first = Arc::new(MockProvider::new(vec![
+            thinking_tool_turn(),
+            MockProvider::text_turn("it has two lines", usage()),
+        ]));
+        let (mut agent, writer) = agent_for(&r, "s1", false, first.clone(), "mock");
+        let mut messages = vec![Message::user_text("what is in a.txt?")];
+        writer.append(&messages[0]);
+        agent.run(&mut messages, &mut |_| {}).await.unwrap();
+        assert!(writer.take_error().is_none());
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(
+            &messages[1].content[0],
+            ContentBlock::Thinking { signature, .. } if signature == "EqQB+/signature=="
+        ));
+
+        let loaded = r.store.load_conversation("s1").unwrap();
+        assert_eq!(loaded, messages);
+        let request = |messages: Vec<Message>, model: &str| ChatRequest {
+            model: model.into(),
+            system: SYSTEM_PROMPT.into(),
+            messages,
+            tools: agent_tools(&r),
+            max_tokens: None,
+        };
+        let before = bodies(&request(messages.clone(), "claude-opus-5-5"));
+        let after = bodies(&request(loaded.clone(), "claude-opus-5-5"));
+        assert_eq!(before, after);
+        assert!(before.0.contains("EqQB+/signature=="));
+        // the request the provider really saw for the last model call matches too
+        let seen = first.requests();
+        assert_eq!(seen[1].messages, loaded[..3]);
+
+        // Continue in a new "process": the new request starts with the saved conversation
+        // unchanged, followed by the new prompt, on another model.
+        let second = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+            "yes",
+            usage(),
+        )]));
+        let (mut agent, writer) = agent_for(&r, "s1", true, second.clone(), "mock");
+        agent.set_model("claude-sonnet-5-5");
+        let mut resumed = r.store.load_conversation("s1").unwrap();
+        let turn = user_turn("and is it long?", None);
+        writer.append(&turn);
+        resumed.push(turn);
+        agent.run(&mut resumed, &mut |_| {}).await.unwrap();
+        let sent = &second.requests()[0];
+        assert_eq!(sent.model, "claude-sonnet-5-5");
+        assert_eq!(sent.messages[..4], messages[..]);
+        let prefix_a = bodies(&request(messages.clone(), "claude-sonnet-5-5"));
+        let prefix_b = bodies(&request(sent.messages[..4].to_vec(), "claude-sonnet-5-5"));
+        assert_eq!(prefix_a, prefix_b);
+        // everything was saved, in order, by the sink and the explicit user turn
+        let saved = r.store.load_conversation("s1").unwrap();
+        assert_eq!(saved, resumed);
+        let s = &r.store.list()[0];
+        assert_eq!(s.conversation.map(|c| (c.turns, c.messages)), Some((2, 6)));
+    }
+
+    fn agent_tools(r: &Rig) -> Vec<codeforme_core::ToolSpec> {
+        let w = wire(WiringOptions {
+            workspace_root: &r.ws,
+            sessions_dir: r.sessions.clone(),
+            meta: SessionMeta {
+                id: "tools-only".into(),
+                ..SessionMeta::default()
+            },
+            resume: false,
+            mode: Mode::AutoYes,
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxMode::Off,
+            sandbox_write_paths: vec![],
+            prompter: Arc::new(UnavailablePrompter),
+        })
+        .unwrap();
+        w.registry.specs()
+    }
+
+    fn meta(id: &str, ws: &std::path::Path, started: u64) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            workspace_root: ws.to_path_buf(),
+            started_at: started,
+            prompt: id.into(),
+            ..SessionMeta::default()
+        }
+    }
+
+    #[test]
+    fn resume_selection_latest_explicit_unknown_legacy_and_foreign_workspace() {
+        let r = rig();
+        let other = r.ws.parent().unwrap().join("other");
+        std::fs::create_dir(&other).unwrap();
+        for (id, ws, started, saved) in [
+            ("old", &r.ws, 1, true),
+            ("new", &r.ws, 2, true),
+            ("legacy", &r.ws, 3, false),
+            ("foreign", &other, 4, true),
+        ] {
+            let cp = Checkpoints::create(&r.sessions, &meta(id, ws, started)).unwrap();
+            if saved {
+                ConversationWriter::open(cp.session_dir())
+                    .unwrap()
+                    .append(&Message::user_text(id));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let pick = |resume: &Resume, ws: &std::path::Path| {
+            load_previous(&r.store, resume, ws)
+                .map(|p| p.map(|(m, msgs)| (m.id, msgs.len())))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(pick(&Resume::New, &r.ws), Ok(None));
+        // the most recent session *with a conversation* in this workspace
+        assert_eq!(pick(&Resume::Latest, &r.ws), Ok(Some(("new".into(), 1))));
+        assert_eq!(
+            pick(&Resume::Latest, &other),
+            Ok(Some(("foreign".into(), 1)))
+        );
+        assert_eq!(
+            pick(&Resume::Id("old".into()), &r.ws),
+            Ok(Some(("old".into(), 1)))
+        );
+        let unknown = pick(&Resume::Id("nope".into()), &r.ws).unwrap_err();
+        assert!(unknown.contains("no session `nope`"), "{unknown}");
+        let legacy = pick(&Resume::Id("legacy".into()), &r.ws).unwrap_err();
+        assert!(legacy.contains("no saved conversation"), "{legacy}");
+        let foreign = pick(&Resume::Id("foreign".into()), &r.ws).unwrap_err();
+        assert!(
+            foreign.contains("run codeforme from that directory"),
+            "{foreign}"
+        );
+        let none = pick(&Resume::Latest, &r.ws.join("empty")).unwrap_err();
+        assert!(none.contains("no earlier session"), "{none}");
+        // the legacy session still lists, with a note instead of counts
+        let list = crate::sessions_cmd::format_sessions(&r.store.list());
+        assert!(list.contains("no conversation"), "{list}");
+        assert!(list.contains("1 turn, 1 msg"), "{list}");
+    }
+
+    #[test]
+    fn choice_falls_back_to_what_the_session_used() {
+        let config = Config::parse(
+            r#"
+            [providers.local]
+            base_url = "http://localhost:1/v1"
+            default_model = "local-default"
+            "#,
+        )
+        .unwrap();
+        let prev = SessionMeta {
+            provider: Some("local".into()),
+            model: Some("local-big".into()),
+            effort: Some("low".into()),
+            ..SessionMeta::default()
+        };
+        let none = Requested::default();
+        let c = choose(&config, &none, Some(&prev)).unwrap();
+        assert_eq!(
+            (c.provider_name.as_str(), c.model.as_str(), c.effort),
+            ("local", "local-big", Effort::Low)
+        );
+        // a different model on the same provider
+        let c = choose(
+            &config,
+            &Requested {
+                model: Some("other".into()),
+                effort: Some(Effort::Max),
+                ..none.clone()
+            },
+            Some(&prev),
+        )
+        .unwrap();
+        assert_eq!((c.model.as_str(), c.effort), ("other", Effort::Max));
+        // an unknown provider is an error, not a silent fallback to the recorded one
+        let e = choose(
+            &config,
+            &Requested {
+                provider: Some("nope".into()),
+                ..none
+            },
+            Some(&prev),
+        );
+        assert!(e.err().unwrap().to_string().contains("unknown provider"));
+        // without a session: the config default
+        let c = choose(
+            &config,
+            &Requested {
+                provider: Some("local".into()),
+                ..Requested::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.model, "local-default");
+    }
+}

@@ -5,26 +5,29 @@ use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
 use codeforme_tools::{
-    Checkpoints, SandboxConfig, SandboxMode, SessionMeta, ToolEnv, registry_with_env,
+    Checkpoints, ConversationWriter, SandboxConfig, SandboxMode, SessionMeta, ToolEnv,
+    registry_with_env,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Everything the agent needs from this module.
 pub struct Wiring {
     pub registry: ToolRegistry,
     pub gate: Arc<dyn ToolGate>,
+    pub conversation: Arc<ConversationWriter>,
 }
 
 pub struct WiringOptions<'a> {
     pub workspace_root: &'a Path,
     pub sessions_dir: PathBuf,
-    pub session_id: String,
-    pub prompt: String,
-    pub model: String,
+    /// Stored as the session's metadata; its `workspace_root` is replaced by the
+    /// canonical form of `workspace_root`.
+    pub meta: SessionMeta,
+    /// Reopen the existing session `meta.id` instead of creating it.
+    pub resume: bool,
     pub mode: Mode,
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxMode,
@@ -59,17 +62,18 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", opts.workspace_root.display()))?;
     let meta = SessionMeta {
-        id: opts.session_id,
         workspace_root: root,
-        started_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-        prompt: opts.prompt,
-        model: Some(opts.model),
+        ..opts.meta
     };
-    let checkpoints = Arc::new(
+    let checkpoints = if opts.resume {
+        Checkpoints::resume(&opts.sessions_dir, &meta)
+    } else {
         Checkpoints::create(&opts.sessions_dir, &meta)
-            .context("cannot set up the undo checkpoint store")?,
+    };
+    let checkpoints = Arc::new(checkpoints.context("cannot set up the undo checkpoint store")?);
+    let conversation = Arc::new(
+        ConversationWriter::open(checkpoints.session_dir())
+            .context("cannot set up the conversation file")?,
     );
     let env = ToolEnv::new(checkpoints.clone());
     let registry = registry_with_env(
@@ -84,7 +88,11 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         permissions: PermissionGate::new(policy, opts.prompter),
         checkpoints,
     });
-    Ok(Wiring { registry, gate })
+    Ok(Wiring {
+        registry,
+        gate,
+        conversation,
+    })
 }
 
 /// Asks on the terminal (prompts go to stderr, answers come from stdin).
@@ -363,9 +371,14 @@ mod tests {
         let w = wire(WiringOptions {
             workspace_root: &ws,
             sessions_dir: sessions.clone(),
-            session_id: "sess".into(),
-            prompt: "edit it".into(),
-            model: "m".into(),
+            meta: SessionMeta {
+                id: "sess".into(),
+                started_at: 1,
+                prompt: "edit it".into(),
+                model: Some("m".into()),
+                ..SessionMeta::default()
+            },
+            resume: false,
             mode: Mode::Normal,
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
