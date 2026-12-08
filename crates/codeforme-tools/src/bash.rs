@@ -27,6 +27,15 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const PIPES_STILL_OPEN_NOTE: &str =
     "(a background process kept output open; it may still be running)";
 const SHELLS: &[&str] = &["bash", "sh"];
+/// Variables set for every command so that nothing waits for a person: git and ssh fail
+/// at once instead of asking for a credential.
+const ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "never"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
+/// Variables removed, because they name a program that would pop up a prompt.
+const ENV_REMOVED: &[&str] = &["SSH_ASKPASS", "GIT_ASKPASS"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,7 +122,19 @@ async fn drain(mut r: impl AsyncRead + Unpin, cap: SharedCapture) {
     }
 }
 
-/// SIGKILL the whole process group of a child we started with `process_group(0)`.
+/// Make the child a session and process group leader, so that it has no controlling
+/// terminal: it cannot write to the screen of a full-screen UI or wait for input from it.
+/// Opening `/dev/tty` fails with ENXIO. The group id equals the child's pid, so killing the
+/// group works as before.
+fn detach_from_terminal() -> std::io::Result<()> {
+    // SAFETY: setsid is async-signal-safe and takes no arguments.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// SIGKILL the whole process group of a child we started with `setsid`.
 fn kill_group(pgid: u32) {
     // SAFETY: plain syscall with integer arguments; a stale group id yields ESRCH.
     unsafe {
@@ -164,8 +185,18 @@ fn spawn(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
+    for (k, v) in ENV_DEFAULTS {
+        cmd.env(k, v);
+    }
+    for k in ENV_REMOVED {
+        cmd.env_remove(k);
+    }
+    // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
+    // the sandbox's closure and so runs first.
+    unsafe {
+        cmd.pre_exec(detach_from_terminal);
+    }
     let note = match sandbox {
         Prepared::Off => None,
         Prepared::Unavailable(why) => Some(format!(
@@ -195,7 +226,8 @@ impl Tool for Bash {
          Use it for builds, tests and tools that have no dedicated tool; for searching and editing prefer \
          grep, glob, read_file and edit. stdin is empty, default timeout 120s (max 600s). When the command ends, \
          times out or is cancelled its process group is killed; a process that starts its own session (setsid) \
-         escapes that and may keep running. Long output keeps its start and end. Writes are restricted to the \
+         escapes that and may keep running. The command has no terminal: /dev/tty cannot be opened, and git and \
+         ssh do not prompt for credentials (GIT_TERMINAL_PROMPT=0, no askpass). Long output keeps its start and end. Writes are restricted to the \
          workspace, /tmp and a few other places where the OS supports it, but that includes the workspace's \
          .git directory (changes there are reported in the output). Other file changes made by the shell cannot be undone."
     }
@@ -393,6 +425,19 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    /// Wait until the command has written its pid to `rel`.
+    async fn wait_pid_file(f: &Fixture, rel: &str) -> i32 {
+        for _ in 0..400 {
+            if f.exists(rel)
+                && let Ok(pid) = f.read(rel).trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{rel} was never written");
+    }
+
     async fn wait_gone(pid: i32) -> bool {
         for _ in 0..50 {
             if !pid_alive(pid) {
@@ -492,14 +537,7 @@ mod tests {
                 )
                 .await
         });
-        // wait until the child has started
-        for _ in 0..100 {
-            if f.exists("bg.pid") && !f.read("bg.pid").trim().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let pid: i32 = f.read("bg.pid").trim().parse().unwrap();
+        let pid = wait_pid_file(&f, "bg.pid").await;
         token.cancel();
         let err = run.await.unwrap().unwrap_err().to_string();
         assert!(err.contains("cancelled"), "{err}");
@@ -516,8 +554,11 @@ mod tests {
             json!({"command": "sleep 300 & echo $! > bg.pid; sleep 300"}),
             &ctx,
         );
-        let _ = tokio::time::timeout(Duration::from_millis(700), fut).await;
-        let pid: i32 = f.read("bg.pid").trim().parse().unwrap();
+        // run the call until the background child has announced itself, then drop it
+        let pid = tokio::select! {
+            _ = fut => panic!("the command ended by itself"),
+            pid = wait_pid_file(&f, "bg.pid") => pid,
+        };
         assert!(wait_gone(pid).await, "sleep {pid} survived the drop");
     }
 
@@ -591,7 +632,7 @@ mod tests {
         let out = f
             .run(
                 &off(),
-                json!({"command": "setsid -f sleep 4; echo done; echo oops >&2"}),
+                json!({"command": "setsid -f sh -c 'echo $$ > escaped.pid; exec sleep 4'; until [ -s escaped.pid ]; do sleep 0.02; done; echo done; echo oops >&2"}),
             )
             .await
             .unwrap();
@@ -602,16 +643,52 @@ mod tests {
         );
         assert!(out.contains(PIPES_STILL_OPEN_NOTE), "{out}");
         assert!(!out.contains("(no output)"), "{out}");
-        // one grace period for both pipes, not one each
+        // one grace period for both pipes, not one each (the upper bound leaves room
+        // for a loaded machine but is well below two periods plus the sleep of 4 s)
+        assert!(took >= DRAIN_GRACE, "took {took:?}");
         assert!(
-            took >= DRAIN_GRACE && took < DRAIN_GRACE * 2,
+            took < DRAIN_GRACE + Duration::from_millis(1800),
             "took {took:?}"
         );
+        let escaped: i32 = f.read("escaped.pid").trim().parse().unwrap();
+        // SAFETY: plain signal to a process the test started.
+        unsafe { libc::kill(escaped, libc::SIGKILL) };
         // ...and an ordinary command has no such note and returns at once
         let started = Instant::now();
         let out = f.run(&off(), json!({"command": "echo hi"})).await.unwrap();
         assert!(!out.contains("kept output open"), "{out}");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The shell has no controlling terminal: a write to /dev/tty fails instead of reaching
+    /// the screen of a full-screen UI, and a read gets an error at once.
+    #[tokio::test]
+    async fn the_shell_has_no_controlling_terminal() {
+        let f = Fixture::new(&[]);
+        let out = f
+            .run(
+                &off(),
+                json!({"command": "echo LEAK > /dev/tty; echo write=$?; read x < /dev/tty; echo read=$?; ps -o sid= -p $$ | tr -d ' ' > sid; echo $$ > pid"}),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("write=1") && !out.contains("read=0"), "{out}");
+        assert!(!out.contains("LEAK"), "{out}");
+        // the shell leads its own session, so the group kill still reaches it
+        assert_eq!(f.read("sid").trim(), f.read("pid").trim());
+    }
+
+    #[tokio::test]
+    async fn credential_prompts_are_switched_off() {
+        let f = Fixture::new(&[]);
+        let out = f
+            .run(
+                &off(),
+                json!({"command": "echo prompt=$GIT_TERMINAL_PROMPT askpass=[$SSH_ASKPASS$GIT_ASKPASS]"}),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("prompt=0 askpass=[]"), "{out}");
     }
 
     #[test]

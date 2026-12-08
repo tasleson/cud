@@ -308,6 +308,37 @@ fn slash_commands_help_effort_undo_and_clear() {
     let _ = tui.child.wait();
 }
 
+/// A command that writes to /dev/tty must not draw on the screen of the UI.
+#[test]
+#[ignore = "needs a pty"]
+fn shell_output_to_dev_tty_does_not_reach_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let file = dir.path().join("script.json");
+    let cmd = "printf 'TTY%s' LEAK > /dev/tty; echo wrote=$?";
+    let script = format!(
+        r#"[{{"tools": [["b1", "bash", {}]]}}, {{"text": "all done"}}]"#,
+        serde_json::to_string(&serde_json::json!({ "command": cmd }).to_string()).unwrap()
+    );
+    std::fs::write(&file, script).unwrap();
+    let mut tui = Tui::start(
+        &["chat", "-y", "--mock-script", file.to_str().unwrap()],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"run it\r");
+    let screen = tui.wait_for("all done", Duration::from_secs(10));
+    assert!(!screen.contains("TTYLEAK"), "{screen}");
+    let raw = String::from_utf8_lossy(&tui.raw.lock().unwrap()).to_string();
+    assert!(!raw.contains("TTYLEAK"), "leaked to the terminal");
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
 /// One short prompt against a real OpenAI-compatible server.
 #[test]
 #[ignore = "needs a pty and a live server"]
