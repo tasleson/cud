@@ -220,7 +220,8 @@ Changes made by `bash` cannot be checkpointed. They are only noted in
 `log.jsonl`, so `undo` does not revert them. The one exception is a small set of
 files in the workspace's `.git` that can run code or change what git does: see
 "Shell sandbox". Those are checkpointed, and undo may restore exactly those paths
-(`.git/config`, `.git/HEAD`, and files directly in `.git/hooks/` and `.git/info/`) and
+(`config`, `HEAD`, and files directly in `hooks/` and `info/` of a `.git` at most three
+levels below the workspace root, and `config` and `hooks/*` of its `modules/<name>/`) and
 nothing else inside `.git`; they are validated as strictly as every other undo path.
 
 ## Shell sandbox
@@ -241,13 +242,17 @@ commands that way when you approve them.
 Instead of preventing it, `bash` detects it. Before each command it records a
 fingerprint, the permission bits and (up to 1 MiB) the content of `.git/config`,
 `.git/HEAD` and the files directly in `.git/hooks/` and `.git/info/` (the inert
-`hooks/*.sample` files are skipped; a new real hook is not). Afterwards it compares. For
+`hooks/*.sample` files are skipped; a new real hook is not), and `config` and `hooks/*`
+of each submodule under `.git/modules/`. The same files are watched in repositories
+nested below the workspace, at most three directories deep (`target/` and
+`node_modules/` are not searched, nor are links followed). Afterwards it compares. For
 every difference the tool output gets a line such as
 `[warning: this command modified .git/hooks/pre-commit]` (also `created`, `deleted`), the
-session log records it, and the previous content is saved in the turn's checkpoint, so
-`codeforme undo` restores or removes those files. A file that is too large or not a plain
-file is reported but cannot be restored. Only a `.git` directory in the workspace root is
-watched, not a `gitdir:` file, and not other parts of `.git` (objects, refs, index).
+same line is printed to stderr so you see it without `--verbose`, the session log records
+it, and the previous content is saved in the turn's checkpoint, so `codeforme undo`
+restores or removes those files. A file that is too large or not a plain file is reported
+but cannot be restored. A `.git` that is a `gitdir:` file is ignored, and so are other
+parts of `.git` (objects, refs, index).
 
 This is not a security boundary. A model with network access can still exfiltrate
 anything it can read, `/tmp` is shared, and the restriction only covers file

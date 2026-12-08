@@ -16,7 +16,7 @@
 
 use crate::env::{Recorder, SavedFile};
 use crate::fsutil::atomic_write;
-use crate::gitwatch::{GIT_DIR as WATCH_GIT_DIR, WATCHED_DIRS, WATCHED_FILES};
+use crate::gitwatch::is_watched_rel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -783,8 +783,9 @@ fn check_confined(path: &Path, workspace: &Path, root_canon: &Path) -> Result<()
 }
 
 /// The only way a path inside `.git` may enter an undo plan: one of the watched files
-/// (`config`, `HEAD`, a file directly in `hooks/` or `info/`) of the workspace's own
-/// `.git` directory. The directory holding it is resolved, so a link cannot redirect the
+/// (see `gitwatch::is_watched_rel`: `config`, `HEAD`, a file directly in `hooks/` or
+/// `info/`, and submodule `config` and `hooks/*`) of a `.git` directory at most three
+/// levels below the workspace root. The directory holding it is resolved, so a link cannot redirect the
 /// write; the file itself is replaced, never followed.
 fn check_git_file(path: &Path, workspace: &Path, root_canon: &Path) -> Result<(), String> {
     let rel = path
@@ -799,12 +800,7 @@ fn check_git_file(path: &Path, workspace: &Path, root_canon: &Path) -> Result<()
             _ => Err("is not a plain path"),
         })
         .collect::<Result<_, _>>()?;
-    let watched = match names.as_slice() {
-        [g, f] => *g == WATCH_GIT_DIR && WATCHED_FILES.iter().any(|w| f == w),
-        [g, d, _] => *g == WATCH_GIT_DIR && WATCHED_DIRS.iter().any(|w| d == w),
-        _ => false,
-    };
-    if !watched {
+    if !is_watched_rel(&names) {
         return Err("is inside .git but is not a file undo may restore there".into());
     }
     let (parent, name) = (
@@ -1372,6 +1368,30 @@ mod tests {
             (r.ws.join(".git/HEAD"), true, None),
             (r.ws.join(".git/hooks/pre-commit"), true, None),
             (r.ws.join(".git/info/attributes"), true, None),
+            (r.ws.join("a/.git/config"), true, None),
+            (r.ws.join("a/b/c/.git/hooks/pre-commit"), true, None),
+            (r.ws.join(".git/modules/m/hooks/pre-commit"), true, None),
+            (r.ws.join(".git/modules/m/config"), true, None),
+            (
+                r.ws.join("a/b/c/d/.git/config"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join("target/x/.git/config"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join(".git/modules/m/HEAD"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join("a/.git/objects/ab"),
+                true,
+                Some("not a file undo may restore"),
+            ),
             (
                 r.ws.join(".git/objects/ab"),
                 true,

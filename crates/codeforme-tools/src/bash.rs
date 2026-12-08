@@ -345,6 +345,8 @@ impl Tool for Bash {
         // The sandbox cannot keep the shell out of `.git`; say so when it got in.
         let git_changes = git_before.changes();
         for w in warnings(&root, &git_changes) {
+            // the human sees it even without --verbose
+            eprintln!("{w}");
             text.push_str(&w);
             text.push('\n');
         }
