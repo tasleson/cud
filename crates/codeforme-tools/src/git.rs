@@ -907,10 +907,8 @@ pub(crate) struct Blamer {
     authors: Authors,
 }
 
-/// One file's blame: its HEAD content and who last changed each line.
+/// One file's blame: who last changed each line.
 pub(crate) struct FileBlame {
-    /// The file as committed at HEAD.
-    pub content: Vec<u8>,
     /// 1-based line to author.
     pub lines: std::collections::HashMap<usize, LineAuthor>,
 }
@@ -923,6 +921,15 @@ impl Blamer {
             repo,
             authors: Authors::default(),
         })
+    }
+
+    /// The file as committed at HEAD, or `None` when HEAD has no such file.
+    pub(crate) fn head_content(&self, path: &str) -> Option<Vec<u8>> {
+        let rel = self.repo.rel(path).ok()?;
+        let tree = self.repo.repo.head_commit().ok()?.tree().ok()?;
+        let entry = tree.lookup_entry_by_path(&rel).ok()??;
+        entry.mode().is_blob().then_some(())?;
+        Some(entry.object().ok()?.detach().data)
     }
 
     /// Who last changed the lines of the workspace-relative `path` from `first` to `last`
@@ -938,10 +945,7 @@ impl Blamer {
                 lines.insert(i + 1, who.clone());
             }
         }
-        Some(FileBlame {
-            content: outcome.blob,
-            lines,
-        })
+        Some(FileBlame { lines })
     }
 }
 

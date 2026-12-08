@@ -36,7 +36,7 @@ pub(crate) fn check_budget(files: &[PathBuf]) -> Result<(), ToolError> {
 }
 
 /// The error a cancelled scan ends with.
-fn cancelled() -> ToolError {
+pub(crate) fn cancelled() -> ToolError {
     ToolError::Failed("cancelled".into())
 }
 
@@ -108,5 +108,34 @@ pub(crate) fn push_timeout_note(out: &mut String, timed_out: bool) {
             "[stopped after {}s; narrow path or use include/exclude]",
             TIME_BUDGET.as_secs()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::Fixture;
+    use crate::{CodeMetrics, FindRiskyCode, FindSymbol, FindTodos, Outline, SpellCheck};
+    use codeforme_core::Tool;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn every_scan_stops_when_the_call_is_cancelled() {
+        let f = Fixture::new(&[("a.rs", "// TODO: x\nfn a() { b.unwrap(); }\n")]);
+        let tools: Vec<(Box<dyn Tool>, Value)> = vec![
+            (Box::new(FindTodos), json!({"blame": true})),
+            (Box::new(SpellCheck), json!({})),
+            (Box::new(FindRiskyCode), json!({})),
+            (Box::new(FindSymbol), json!({"name": "a"})),
+            (Box::new(CodeMetrics), json!({})),
+            (Box::new(Outline), json!({"path": "a.rs"})),
+        ];
+        for (tool, input) in tools {
+            let ctx = f.ctx();
+            // not cancelled: it works
+            tool.call(input.clone(), &ctx).await.unwrap();
+            ctx.cancel.cancel();
+            let err = tool.call(input, &ctx).await.unwrap_err();
+            assert_eq!(err.to_string(), "cancelled", "{}", tool.name());
+        }
     }
 }

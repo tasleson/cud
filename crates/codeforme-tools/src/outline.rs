@@ -102,6 +102,9 @@ fn outline_files(
     let mut left = limit;
     let (mut outlined, mut unsupported) = (0, Vec::new());
     for request in requested {
+        if ctx.cancel.is_cancelled() {
+            return Err(crate::scan::cancelled());
+        }
         let Target { root, base, .. } = Target::resolve(ctx, Some(request))?;
         let name = shown(&root, &base);
         if base.is_dir() {

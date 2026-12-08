@@ -8,9 +8,12 @@
 //! marker is an upper-case word at the start of the comment text (`// TODO: x`,
 //! `# FIXME(bob) x`), so a comment that merely mentions "TODO items" is not a finding.
 //!
-//! Blame is best effort. Lines are blamed as committed at HEAD and used only when the line
-//! still reads the same in the work tree; untracked files, edited lines and workspaces
-//! outside a repository get no author or age.
+//! Blame is best effort. Lines are blamed as committed at HEAD. A diff of HEAD's file against
+//! the work tree says which HEAD line each work tree line is, so lines that moved still get
+//! their author, and a line that was edited or added gets none; untracked files and
+//! workspaces outside a repository get no author or age. One file's blame is a single call
+//! into git that cannot be interrupted, so the time limit and cancellation are checked
+//! between files, and at most [`MAX_BLAMED_FILES`] files are blamed.
 
 use crate::git::{Blamer, LineAuthor};
 use crate::limits::{cap_output, format_age};
@@ -25,7 +28,7 @@ use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, clip, plural};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,8 +81,6 @@ struct Item {
     /// What follows the marker in parentheses: `TODO(alice)`.
     tag: Option<String>,
     text: String,
-    /// The whole source line, to check that blame still applies to it.
-    source_line: String,
     author: Option<LineAuthor>,
 }
 
@@ -152,7 +153,7 @@ impl Tool for FindTodos {
             scan.unreadable = pass.unreadable;
             scan.timed_out = pass.timed_out;
             let blamed = if input.blame {
-                annotate(&ctx, &mut scan)
+                annotate(&ctx, &mut scan)?
             } else {
                 BlameOutcome::Off
             };
@@ -238,7 +239,6 @@ fn todos_in(path: &str, source: &[u8], markers: &Regex) -> Vec<Item> {
                 .map(|t| t.as_str().trim().to_string())
                 .filter(|t| !t.is_empty()),
             text: clip(without_closer(caps["text"].trim()), TEXT_CHARS),
-            source_line: lines.get(line - 1).map_or("", |l| l.trim()).to_string(),
             author: None,
         });
     }
@@ -307,10 +307,33 @@ enum BlameOutcome {
     },
 }
 
+/// Which line of `old` each line of `new` is, for the lines the two share: both 1-based. Lines
+/// are compared without surrounding whitespace, so a changed line ending does not hide a line.
+fn map_to_old(old: &str, new: &str) -> HashMap<usize, usize> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (
+        old.lines().map(str::trim).collect(),
+        new.lines().map(str::trim).collect(),
+    );
+    similar::TextDiff::from_slices(&old, &new)
+        .ops()
+        .iter()
+        .flat_map(|op| match *op {
+            similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => (0..len)
+                .map(|i| (new_index + i + 1, old_index + i + 1))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// Attach authors to the items where git blame can say who wrote them.
-fn annotate(ctx: &ToolContext, scan: &mut Scan) -> BlameOutcome {
+fn annotate(ctx: &ToolContext, scan: &mut Scan) -> Result<BlameOutcome, ToolError> {
     let Some(mut blamer) = Blamer::open(ctx) else {
-        return BlameOutcome::Unavailable;
+        return Ok(BlameOutcome::Unavailable);
     };
     let started = Instant::now();
     let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -319,20 +342,36 @@ fn annotate(ctx: &ToolContext, scan: &mut Scan) -> BlameOutcome {
     }
     let (mut blamed, mut cut) = (0, false);
     for (n, (path, indexes)) in by_file.iter().enumerate() {
+        if ctx.cancel.is_cancelled() {
+            return Err(scan::cancelled());
+        }
         if n >= MAX_BLAMED_FILES || started.elapsed() > BLAME_BUDGET {
             cut = true;
             break;
         }
-        let first = indexes
+        let Some(head) = blamer.head_content(path) else {
+            continue;
+        };
+        let Ok(current) = std::fs::read(ctx.workspace_root.join(path)) else {
+            continue;
+        };
+        let to_head = map_to_old(
+            &String::from_utf8_lossy(&head),
+            &String::from_utf8_lossy(&current),
+        );
+        let at_head: Vec<Option<usize>> = indexes
             .iter()
-            .map(|&i| scan.items[i].line)
-            .min()
-            .unwrap_or(1);
-        let last = indexes
+            .map(|&i| to_head.get(&scan.items[i].line).copied())
+            .collect();
+        let Some((first, last)) = at_head
             .iter()
-            .map(|&i| scan.items[i].line)
-            .max()
-            .unwrap_or(first);
+            .flatten()
+            .fold(None, |r: Option<(usize, usize)>, &l| {
+                Some(r.map_or((l, l), |(a, b)| (a.min(l), b.max(l))))
+            })
+        else {
+            continue;
+        };
         let (first, last) = (
             u32::try_from(first).unwrap_or(u32::MAX),
             u32::try_from(last).unwrap_or(u32::MAX),
@@ -340,21 +379,14 @@ fn annotate(ctx: &ToolContext, scan: &mut Scan) -> BlameOutcome {
         let Some(file) = blamer.lines(path, first, last) else {
             continue;
         };
-        let content = String::from_utf8_lossy(&file.content);
-        let committed: Vec<&str> = content.lines().collect();
-        for &i in indexes {
-            let item = &mut scan.items[i];
-            // the work tree line must still be the committed one, or the blame is for other code
-            let same = committed
-                .get(item.line - 1)
-                .is_some_and(|l| l.trim() == item.source_line);
-            if let Some(author) = file.lines.get(&item.line).filter(|_| same) {
-                item.author = Some(author.clone());
+        for (&i, head_line) in indexes.iter().zip(&at_head) {
+            if let Some(author) = head_line.and_then(|l| file.lines.get(&l)) {
+                scan.items[i].author = Some(author.clone());
                 blamed += 1;
             }
         }
     }
-    BlameOutcome::Done { blamed, cut }
+    Ok(BlameOutcome::Done { blamed, cut })
 }
 
 /// Oldest first for the items with an author, then the others by path and line.
@@ -597,6 +629,54 @@ mod tests {
             out.find("a.rs:2").unwrap() < out.find("b.rs:1").unwrap(),
             "{out}"
         );
+    }
+
+    #[test]
+    fn work_tree_lines_map_to_the_head_lines_they_came_from() {
+        // (head, work tree, [(work tree line, head line)])
+        for (old, new, want) in [
+            ("a\nb\n", "a\nb\n", vec![(1, 1), (2, 2)]),
+            ("x\nx\na\n", "b\nx\nx\n", vec![(2, 1), (3, 2)]),
+            ("a\nb\nc\n", "a\nB\nc\n", vec![(1, 1), (3, 3)]),
+            ("a\r\nb\r\n", "a\nb\n", vec![(1, 1), (2, 2)]),
+            ("a\n", "", vec![]),
+        ] {
+            let mut got: Vec<(usize, usize)> = map_to_old(old, new).into_iter().collect();
+            got.sort();
+            assert_eq!(got, want, "{old:?} -> {new:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_lines_are_not_blamed_on_each_other_when_lines_shifted() {
+        let mut t = TestRepo::new();
+        t.commit(&[("a.rs", Some("// TODO: fix\nfn a() {}\n"))], "first");
+        t.commit(
+            &[("a.rs", Some("// TODO: fix\n// TODO: fix\nfn a() {}\n"))],
+            "second",
+        );
+        // a line goes in above: the second TODO now sits where a copy of it was at HEAD
+        t.fx.write("a.rs", b"// new\n// TODO: fix\n// TODO: fix\nfn a() {}\n");
+        let out = run(&t.fx, json!({})).await.unwrap();
+        let listed: Vec<&str> = out.lines().filter(|l| l.contains(".rs:")).collect();
+        assert_eq!(listed.len(), 2, "{out}");
+        // both come from HEAD and have an author; the older one is listed first
+        assert!(
+            listed[0].starts_with("a.rs:2 ") && listed[0].contains("[Test Author"),
+            "{out}"
+        );
+        assert!(
+            listed[1].starts_with("a.rs:3 ") && listed[1].contains("[Test Author"),
+            "{out}"
+        );
+        assert!(out.contains("blame: 2 of 2 have an author"), "{out}");
+        // a line that is new, with the same text as an old one, gets no author
+        t.fx.write(
+            "a.rs",
+            b"// TODO: fix\n// TODO: fix\nfn a() {}\n// TODO: fix\n",
+        );
+        let out = run(&t.fx, json!({})).await.unwrap();
+        assert!(out.contains("blame: 2 of 3 have an author"), "{out}");
     }
 
     #[tokio::test]
