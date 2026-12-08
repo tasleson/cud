@@ -46,6 +46,11 @@ enum Msg {
     Terminated(i32),
     /// A thread the UI cannot work without died; the text says what.
     Fatal(String),
+    /// What looking at the change for `/review` number `seq` found.
+    ReviewPrepared {
+        seq: u64,
+        result: Result<ReviewPrepared, String>,
+    },
 }
 
 enum Slot {
@@ -71,6 +76,25 @@ struct Chat {
     exit_code: u8,
     /// Why the session ended against the user's wishes, to report once the terminal is back.
     fatal: Option<String>,
+    /// Number of the last `/review`, so that a late answer to a cancelled one is ignored.
+    review_seq: u64,
+    /// Whether that `/review` is still looking at the change (no turn runs yet).
+    review_pending: bool,
+}
+
+/// Run `prepare` off the UI loop and send its result as [`Msg::ReviewPrepared`] number `seq`.
+fn spawn_review_prep(
+    tx: &UnboundedSender<Msg>,
+    seq: u64,
+    prepare: impl FnOnce() -> Result<ReviewPrepared, String> + Send + 'static,
+) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(prepare)
+            .await
+            .unwrap_or_else(|e| Err(format!("looking at the change failed: {e}")));
+        let _ = tx.send(Msg::ReviewPrepared { seq, result });
+    });
 }
 
 pub fn is_interactive() -> bool {
@@ -185,6 +209,8 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         replies,
         exit_code: 0,
         fatal: None,
+        review_seq: 0,
+        review_pending: false,
     };
     let signals = SignalWatcher::register()?;
     let (guard, mut terminal) = TerminalGuard::enter()?;
@@ -424,6 +450,22 @@ impl Chat {
                 self.cancel = None;
                 app.update(Event::TurnFinished(result));
             }
+            Msg::ReviewPrepared { seq, result } => {
+                if !(self.review_pending && seq == self.review_seq) {
+                    return false; // cancelled meanwhile
+                }
+                self.review_pending = false;
+                match result {
+                    Ok(ReviewPrepared::Ready(prompt)) => self.start_turn(prompt, true, app),
+                    Ok(ReviewPrepared::Nothing(message)) => {
+                        app.push_notice(NoticeLevel::Info, message);
+                        app.update(Event::TurnFinished(Ok(FinishReason::EndTurn)));
+                    }
+                    Err(e) => {
+                        app.update(Event::TurnFinished(Err(e)));
+                    }
+                }
+            }
             Msg::TurnLost(e) => {
                 self.cancel = None;
                 app.update(Event::TurnFinished(Err(format!("the turn crashed: {e}"))));
@@ -436,10 +478,13 @@ impl Chat {
     fn execute(&mut self, effect: Effect, app: &mut App, quit: &mut bool) {
         match effect {
             Effect::SendPrompt(text) => self.start_turn(text, false, app),
-            Effect::Review { range } => self.start_review(range, app),
+            Effect::Review { range } => self.start_review(range),
             Effect::CancelTurn => {
                 if let Some(c) = &self.cancel {
                     c.cancel();
+                } else if std::mem::take(&mut self.review_pending) {
+                    // still looking at the change: there is no turn to stop, only an answer to drop
+                    app.update(Event::TurnFinished(Ok(FinishReason::Cancelled)));
                 }
             }
             Effect::AnswerPermission { id, answer } => self.replies.answer(id, answer),
@@ -679,19 +724,17 @@ impl Chat {
         self.slot = Slot::Empty;
     }
 
-    /// `/review`: start a turn that may only inspect, or say at once that there is nothing
-    /// to review (no model call).
-    fn start_review(&mut self, range: Option<String>, app: &mut App) {
-        match prepare_here(&self.config, range.as_deref(), true) {
-            Ok(ReviewPrepared::Ready(prompt)) => self.start_turn(prompt, true, app),
-            Ok(ReviewPrepared::Nothing(message)) => {
-                app.push_notice(NoticeLevel::Info, message);
-                app.update(Event::TurnFinished(Ok(FinishReason::EndTurn)));
-            }
-            Err(e) => {
-                app.update(Event::TurnFinished(Err(e)));
-            }
-        }
+    /// `/review`: look at the change on a blocking thread (git status and tree walks can
+    /// take a while in a big repository, and the screen must keep redrawing and answering
+    /// keys), then start a turn that may only inspect, or say that there is nothing to
+    /// review (no model call). The app is already busy; [`Msg::ReviewPrepared`] ends that.
+    fn start_review(&mut self, range: Option<String>) {
+        self.review_seq += 1;
+        self.review_pending = true;
+        let config = self.config.clone();
+        spawn_review_prep(&self.tx, self.review_seq, move || {
+            prepare_here(&config, range.as_deref(), true)
+        });
     }
 
     /// Run `text` as the next turn. A `review` turn cannot edit files or use the shell.
@@ -814,6 +857,39 @@ mod tests {
         match rx.try_recv() {
             Ok(Msg::Fatal(why)) => assert_eq!(why, "the test helper stopped unexpectedly"),
             _ => panic!("expected Msg::Fatal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_preparation_runs_off_the_loop_and_reports_back() {
+        let (tx, mut rx) = unbounded_channel::<Msg>();
+        // the work blocks until released: the caller is not held up by it
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        spawn_review_prep(&tx, 1, move || {
+            wait.recv().unwrap();
+            Ok(ReviewPrepared::Nothing("nothing to review: x".into()))
+        });
+        assert!(rx.try_recv().is_err(), "nothing arrives while it works");
+        release.send(()).unwrap();
+        match rx.recv().await {
+            Some(Msg::ReviewPrepared { seq: 1, result }) => {
+                assert_eq!(
+                    result,
+                    Ok(ReviewPrepared::Nothing("nothing to review: x".into()))
+                );
+            }
+            _ => panic!("expected the prepared review"),
+        }
+        // a panic becomes an error for the screen, not a dead loop
+        spawn_review_prep(&tx, 2, || panic!("boom"));
+        match rx.recv().await {
+            Some(Msg::ReviewPrepared {
+                seq: 2,
+                result: Err(e),
+            }) => {
+                assert!(e.contains("looking at the change failed"), "{e}");
+            }
+            _ => panic!("expected an error"),
         }
     }
 
