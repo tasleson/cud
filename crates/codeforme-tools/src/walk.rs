@@ -188,6 +188,29 @@ pub(crate) fn is_scannable(path: &Path) -> bool {
         .is_ok_and(|_| !head.contains(&0))
 }
 
+/// Refuse a scan too big to hold in memory, with advice to narrow it.
+pub(crate) fn check_budget(
+    files: &[PathBuf],
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(), ToolError> {
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    if files.len() > max_files || bytes > max_bytes {
+        return Err(ToolError::InvalidInput(format!(
+            "{} files, {} MiB of text is too much to scan at once (limit {max_files} files, {} MiB); \
+             narrow the path or use include/exclude",
+            files.len(),
+            bytes >> 20,
+            max_bytes >> 20,
+        )));
+    }
+    Ok(())
+}
+
 /// The regular files below `base` (or `base` itself when it is a file), sorted by path,
 /// as chosen by [`builder`] and `opts`. `include` and `exclude` are rg-style globs.
 pub(crate) fn collect_files(
@@ -244,4 +267,26 @@ pub(crate) fn builder(
         b.overrides(ob.build().map_err(|e| format!("invalid globs: {e}"))?);
     }
     Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_scans_are_refused_with_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.txt"));
+                std::fs::write(&p, "x".repeat(2 << 20)).unwrap();
+                p
+            })
+            .collect();
+        assert!(check_budget(&files, 3, 6 << 20).is_ok());
+        for (max_files, max_bytes) in [(2, u64::MAX), (3, 5 << 20)] {
+            let err = check_budget(&files, max_files, max_bytes).unwrap_err();
+            assert!(err.to_string().contains("narrow the path"), "{err}");
+        }
+    }
 }

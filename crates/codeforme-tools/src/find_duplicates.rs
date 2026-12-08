@@ -3,14 +3,14 @@
 
 use crate::limits::cap_output;
 use crate::walk::{
-    Target, Visibility, WalkOpts, clamp_results, collect_files, is_scannable, shown,
+    Target, Visibility, WalkOpts, check_budget, clamp_results, collect_files, is_scannable, shown,
 };
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use duplihere::{Config, DEFAULT_MIN_LINES, Duplicate, Report};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const DEFAULT_MAX_RESULTS: usize = 20;
 pub const MAX_MAX_RESULTS: usize = 200;
@@ -113,25 +113,6 @@ fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<Str
         render(&report, root, limit, input.snippets),
         "lower max_results or narrow path",
     ))
-}
-
-/// Refuse a scan too big to hold in memory, with advice to narrow it.
-fn check_budget(files: &[PathBuf], max_files: usize, max_bytes: u64) -> Result<(), ToolError> {
-    let bytes: u64 = files
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum();
-    if files.len() > max_files || bytes > max_bytes {
-        return Err(ToolError::InvalidInput(format!(
-            "{} files, {} MiB of text is too much to compare at once (limit {max_files} files, {} MiB); \
-             narrow the path or use include/exclude",
-            files.len(),
-            bytes >> 20,
-            max_bytes >> 20,
-        )));
-    }
-    Ok(())
 }
 
 /// Lines that would disappear if every group were reduced to one copy.
@@ -293,23 +274,6 @@ mod tests {
         assert!(out.contains("scanned 1 file,"), "{out}");
         let out = run(&f, json!({"exclude": ["**/tests/**"]})).await.unwrap();
         assert!(out.contains("scanned 1 file,"), "{out}");
-    }
-
-    #[test]
-    fn oversized_scans_are_refused_with_advice() {
-        let dir = tempfile::tempdir().unwrap();
-        let files: Vec<PathBuf> = (0..3)
-            .map(|i| {
-                let p = dir.path().join(format!("{i}.txt"));
-                std::fs::write(&p, "x".repeat(2 << 20)).unwrap();
-                p
-            })
-            .collect();
-        assert!(check_budget(&files, 3, 6 << 20).is_ok());
-        for (max_files, max_bytes) in [(2, u64::MAX), (3, 5 << 20)] {
-            let err = check_budget(&files, max_files, max_bytes).unwrap_err();
-            assert!(err.to_string().contains("narrow the path"), "{err}");
-        }
     }
 
     #[tokio::test]
