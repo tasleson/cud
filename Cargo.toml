@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli"]
+members = ["crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 codeforme-usage = { path = "crates/codeforme-usage" }
@@ -14,6 +14,7 @@ codeforme-perm = { path = "crates/codeforme-perm" }
 codeforme-core = { path = "crates/codeforme-core" }
 codeforme-providers = { path = "crates/codeforme-providers" }
 codeforme-tools = { path = "crates/codeforme-tools" }
+codeforme-tui = { path = "crates/codeforme-tui" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -35,7 +36,11 @@ hyper = "1"
 ignore = "0.4"
 jiff = "1"
 landlock = "0.4"
+portable-pty = "0.9"
 libc = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui-textarea = "0.9"
 regex = "1"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -49,6 +54,8 @@ tokio-util = "0.7"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+vt100 = "0.18"
 wiremock = "0.6"
 
 [workspace.lints.clippy]
