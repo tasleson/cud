@@ -310,20 +310,10 @@ fn execute(
             let shown = path.display().to_string();
             match state {
                 Some(file) => {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            ToolError::Failed(format!("cannot create directories for {shown}: {e}"))
-                        })?;
-                    }
+                    env.create_parents(path, &shown)?;
                     env.commit(path, &file.encode(), &shown)?;
                 }
-                None => {
-                    env.recorder().before_write(path).map_err(|e| {
-                        ToolError::Failed(format!("cannot checkpoint {shown}: {e}"))
-                    })?;
-                    std::fs::remove_file(path)
-                        .map_err(|e| ToolError::Failed(format!("cannot delete {shown}: {e}")))?;
-                }
+                None => env.remove(path, &shown)?,
             }
         }
         Ok(())

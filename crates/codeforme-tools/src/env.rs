@@ -13,6 +13,12 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 pub trait Recorder: Send + Sync {
     /// Called with the absolute path right before a tool replaces or creates it.
     fn before_write(&self, path: &Path) -> std::io::Result<()>;
+    /// Called after the tool wrote `bytes` to `path`: the state the agent leaves behind.
+    fn after_write(&self, _path: &Path, _bytes: &[u8]) {}
+    /// Called after the tool deleted `path`.
+    fn after_delete(&self, _path: &Path) {}
+    /// Called after the tool created the directory `path` (parents before children).
+    fn created_dir(&self, _path: &Path) {}
     /// Free-form side effect that cannot be undone (e.g. a shell command ran).
     fn note(&self, _event: &str) {}
 }
@@ -123,6 +129,36 @@ impl ToolEnv {
         PathGuard { _guards: guards }
     }
 
+    /// Create the missing parent directories of `path`, telling the recorder which ones
+    /// are new so that undo can remove them again when they are empty.
+    pub fn create_parents(&self, path: &Path, shown: &str) -> Result<(), ToolError> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        let mut cur = Some(parent);
+        while let Some(dir) = cur.filter(|d| !d.exists()) {
+            missing.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+        let made = std::fs::create_dir_all(parent);
+        for dir in missing.iter().rev().filter(|d| d.is_dir()) {
+            self.recorder.created_dir(dir);
+        }
+        made.map_err(|e| ToolError::Failed(format!("cannot create directories for {shown}: {e}")))
+    }
+
+    /// Checkpoint, delete and tell the recorder.
+    pub fn remove(&self, path: &Path, shown: &str) -> Result<(), ToolError> {
+        self.recorder
+            .before_write(path)
+            .map_err(|e| ToolError::Failed(format!("cannot checkpoint {shown}: {e}")))?;
+        std::fs::remove_file(path)
+            .map_err(|e| ToolError::Failed(format!("cannot delete {shown}: {e}")))?;
+        self.recorder.after_delete(path);
+        Ok(())
+    }
+
     /// Checkpoint, atomically write and mark as read: the agent knows what it wrote.
     pub fn commit(&self, path: &Path, bytes: &[u8], shown: &str) -> Result<(), ToolError> {
         self.recorder
@@ -130,6 +166,7 @@ impl ToolEnv {
             .map_err(|e| ToolError::Failed(format!("cannot checkpoint {shown}: {e}")))?;
         atomic_write(path, bytes)
             .map_err(|e| ToolError::Failed(format!("cannot write {shown}: {e}")))?;
+        self.recorder.after_write(path, bytes);
         let stamp = FileStamp::of(path)
             .map_err(|e| ToolError::Failed(format!("cannot stat {shown}: {e}")))?;
         self.record_read(path, stamp);

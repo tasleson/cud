@@ -86,7 +86,19 @@ pub fn format_plan(plan: &UndoPlan) -> String {
             UndoAction::Restore => "restore",
             UndoAction::Delete => "delete (created by the agent)",
         };
-        out.push_str(&format!("  {verb}  {}\n", rel.display()));
+        let note = if f.changed_since {
+            "  (changed since the agent wrote it)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("  {verb}  {}{note}\n", rel.display()));
+    }
+    if !plan.dirs.is_empty() {
+        out.push_str(&format!(
+            "  and remove {} director{} the agent created, if empty\n",
+            plan.dirs.len(),
+            if plan.dirs.len() == 1 { "y" } else { "ies" }
+        ));
     }
     out
 }
@@ -117,17 +129,31 @@ pub fn undo_with(
             cwd_canon.display()
         )?;
     }
+    let conflicts: Vec<String> = plan
+        .conflicts()
+        .map(|f| f.path.display().to_string())
+        .collect();
+    if !args.force && !conflicts.is_empty() {
+        bail!(
+            "{} changed since the agent last wrote {}; undoing would discard those changes. \
+             Nothing was changed. Re-run with --force to undo anyway",
+            conflicts.join(", "),
+            if conflicts.len() == 1 { "it" } else { "them" }
+        );
+    }
     if !args.yes && !confirm()? {
         writeln!(out, "aborted; nothing was changed")?;
         return Ok(());
     }
-    let report = store.apply_undo(&plan)?;
+    let report = store.apply_undo(&plan, args.force)?;
     writeln!(
         out,
-        "done: {} file{} restored, {} deleted",
+        "done: {} file{} restored, {} deleted, {} director{} removed",
         report.restored,
         if report.restored == 1 { "" } else { "s" },
-        report.deleted
+        report.deleted,
+        report.dirs_removed,
+        if report.dirs_removed == 1 { "y" } else { "ies" }
     )?;
     Ok(())
 }
@@ -185,6 +211,7 @@ mod tests {
             session: None,
             steps: None,
             yes,
+            force: false,
         }
     }
 
@@ -215,13 +242,55 @@ mod tests {
         assert!(
             String::from_utf8(out)
                 .unwrap()
-                .contains("1 file restored, 1 deleted")
+                .contains("1 file restored, 1 deleted, 0 directories removed")
         );
         assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
         assert!(!ws.join("made.txt").exists());
         // nothing left to undo
         let e = undo_with(&store, &args(true), &ws, || Ok(true), &mut Vec::new()).unwrap_err();
         assert!(e.to_string().contains("no session has changes"), "{e}");
+    }
+
+    #[test]
+    fn undo_refuses_files_changed_since_the_agent_wrote_them_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let meta = SessionMeta {
+            id: "s1".into(),
+            workspace_root: ws.clone(),
+            started_at: 1_700_000_000,
+            prompt: "p".into(),
+            model: None,
+        };
+        let cp = Checkpoints::create(&dir.path().join("sessions"), &meta).unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        std::fs::write(ws.join("a.txt"), "old").unwrap();
+        cp.begin_turn();
+        cp.before_write(&ws.join("a.txt")).unwrap();
+        std::fs::write(ws.join("a.txt"), "agent").unwrap();
+        cp.after_write(&ws.join("a.txt"), b"agent");
+        // the user keeps working on the file
+        std::fs::write(ws.join("a.txt"), "agent plus my edit").unwrap();
+
+        let mut out = Vec::new();
+        let mut args = args(true);
+        let e = undo_with(&store, &args, &ws, || Ok(true), &mut out).unwrap_err();
+        let (e, listed) = (e.to_string(), String::from_utf8(out).unwrap());
+        assert!(e.contains("a.txt") && e.contains("--force"), "{e}");
+        assert!(
+            listed.contains("changed since the agent wrote it"),
+            "{listed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "agent plus my edit"
+        );
+
+        args.force = true;
+        undo_with(&store, &args, &ws, || Ok(true), &mut Vec::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
     }
 
     #[test]

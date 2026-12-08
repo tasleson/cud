@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,14 @@ const CHECKPOINTS_DIR: &str = "checkpoints";
 const INDEX_FILE: &str = "index.json";
 const BLOBS_DIR: &str = "blobs";
 const TURN_PREFIX: &str = "turn-";
+/// Session data may hold file contents: keep it private to the user.
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Permission bits restored by undo. Setuid, setgid and sticky are never restored.
+const MODE_MASK: u32 = 0o777;
+const GIT_DIR: &str = ".git";
+/// `after` value of a file the agent deleted.
+const AFTER_ABSENT: &str = "absent";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -73,6 +81,10 @@ struct Entry {
     /// Blob file name holding the old content, when the file existed.
     blob: Option<String>,
     mode: Option<u32>,
+    /// Fingerprint of what the agent last left at `path` (see [`fingerprint`]), or
+    /// [`AFTER_ABSENT`]. Undo compares it with the file's current state.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -80,6 +92,31 @@ struct TurnIndex {
     turn: u32,
     created_at: u64,
     entries: Vec<Entry>,
+    /// Directories this turn created, parents first.
+    #[serde(default)]
+    dirs: Vec<PathBuf>,
+}
+
+/// FNV-1a over the content plus its length. Only used to notice that a file changed
+/// since the agent wrote it, never as a security measure.
+fn fingerprint(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}-{}", bytes.len())
+}
+
+/// Create `path` and its parents readable by the owner only.
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(PRIVATE_DIR_MODE);
+    }
+    b.create(path)
 }
 
 /// Records pre-change state for one running session.
@@ -99,7 +136,7 @@ impl Checkpoints {
     /// Create the session directory and write its metadata.
     pub fn create(sessions_dir: &Path, meta: &SessionMeta) -> Result<Checkpoints, SessionError> {
         let dir = sessions_dir.join(&meta.id);
-        fs::create_dir_all(dir.join(CHECKPOINTS_DIR)).map_err(io_err(format!(
+        create_private_dir_all(&dir.join(CHECKPOINTS_DIR)).map_err(io_err(format!(
             "cannot create session directory {}",
             dir.display()
         )))?;
@@ -125,6 +162,7 @@ impl Checkpoints {
             turn: st.turn,
             created_at: now_secs(),
             entries: Vec::new(),
+            dirs: Vec::new(),
         };
         let turn = st.turn;
         drop(st);
@@ -150,21 +188,44 @@ impl Checkpoints {
     }
 }
 
-impl Recorder for Checkpoints {
-    fn before_write(&self, path: &Path) -> io::Result<()> {
-        let mut st = self.state.lock().unwrap();
+impl Checkpoints {
+    /// A write before any turn was announced still has to be undoable.
+    fn ensure_turn(st: &mut State) {
         if st.turn == 0 {
-            // A write before any turn was announced still has to be undoable.
             st.turn = 1;
             st.index.turn = 1;
             st.index.created_at = now_secs();
         }
+    }
+
+    /// Persist the current turn's index. Callers hold the state lock.
+    fn save_index(&self, st: &State) -> io::Result<()> {
+        let dir = self.turn_dir(st.turn);
+        create_private_dir_all(&dir)?;
+        let json = serde_json::to_vec_pretty(&st.index).expect("serializable");
+        atomic_write(&dir.join(INDEX_FILE), &json)
+    }
+
+    /// Remember what the agent left at `path`; best effort, like the log.
+    fn set_after(&self, path: &Path, after: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(e) = st.index.entries.iter_mut().find(|e| e.path == path) {
+            e.after = Some(after);
+            let _ = self.save_index(&st);
+        }
+    }
+}
+
+impl Recorder for Checkpoints {
+    fn before_write(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        Self::ensure_turn(&mut st);
         if !st.seen.insert(path.to_path_buf()) {
             return Ok(());
         }
         let turn_dir = self.turn_dir(st.turn);
         let blobs = turn_dir.join(BLOBS_DIR);
-        fs::create_dir_all(&blobs)?;
+        create_private_dir_all(&blobs)?;
         let entry = match fs::metadata(path) {
             Ok(meta) if meta.is_file() => {
                 let name = st.index.entries.len().to_string();
@@ -181,6 +242,7 @@ impl Recorder for Checkpoints {
                     existed: true,
                     blob: Some(name),
                     mode,
+                    after: None,
                 }
             }
             Ok(_) => {
@@ -194,16 +256,33 @@ impl Recorder for Checkpoints {
                 existed: false,
                 blob: None,
                 mode: None,
+                after: None,
             },
             Err(e) => return Err(e),
         };
         st.index.entries.push(entry);
-        let json = serde_json::to_vec_pretty(&st.index).expect("serializable");
-        atomic_write(&turn_dir.join(INDEX_FILE), &json)?;
+        self.save_index(&st)?;
         let (turn, shown) = (st.turn, path.display().to_string());
         drop(st);
         self.log("checkpoint", &format!("turn {turn}: {shown}"));
         Ok(())
+    }
+
+    fn after_write(&self, path: &Path, bytes: &[u8]) {
+        self.set_after(path, fingerprint(bytes));
+    }
+
+    fn after_delete(&self, path: &Path) {
+        self.set_after(path, AFTER_ABSENT.into());
+    }
+
+    fn created_dir(&self, path: &Path) {
+        let mut st = self.state.lock().unwrap();
+        Self::ensure_turn(&mut st);
+        if !st.index.dirs.iter().any(|d| d == path) {
+            st.index.dirs.push(path.to_path_buf());
+            let _ = self.save_index(&st);
+        }
     }
 
     fn note(&self, event: &str) {
@@ -223,6 +302,9 @@ pub enum UndoAction {
 pub struct UndoFile {
     pub path: PathBuf,
     pub action: UndoAction,
+    /// The file is no longer as the agent left it (edited by hand, or by the shell):
+    /// undoing would discard that change, so it needs `force`.
+    pub changed_since: bool,
     blob: Option<PathBuf>,
     mode: Option<u32>,
 }
@@ -234,13 +316,23 @@ pub struct UndoPlan {
     pub turns: Vec<u32>,
     /// Files in path order.
     pub files: Vec<UndoFile>,
+    /// Directories the agent created; removed afterwards when they are empty.
+    pub dirs: Vec<PathBuf>,
     turn_dirs: Vec<PathBuf>,
+}
+
+impl UndoPlan {
+    /// Files that changed since the agent last wrote them.
+    pub fn conflicts(&self) -> impl Iterator<Item = &UndoFile> {
+        self.files.iter().filter(|f| f.changed_since)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UndoReport {
     pub restored: usize,
     pub deleted: usize,
+    pub dirs_removed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +458,12 @@ impl SessionStore {
     }
 
     /// Work out what undoing the last `steps` checkpointed turns of `id` would do.
+    ///
+    /// Checkpoint data is read from disk and so is not trusted: every path must stay
+    /// inside the session's workspace (no `..`, no `.git`, symlinks resolved), every blob
+    /// must be a plain file of the turn's own `blobs` directory, and modes are masked.
+    /// One bad entry refuses the whole undo, so a damaged checkpoint never causes a
+    /// partial restore.
     pub fn plan_undo(&self, id: &str, steps: usize) -> Result<UndoPlan, SessionError> {
         let meta = self.load_meta(id)?;
         let mut turns = self.turns(id);
@@ -376,51 +474,120 @@ impl SessionStore {
         }
         turns.reverse();
         turns.truncate(steps.max(1));
-        // Walk newest to oldest so the oldest snapshot of each path wins.
+        let root = meta.workspace_root.canonicalize().map_err(|e| {
+            SessionError::Msg(format!(
+                "the session's workspace {} is unavailable: {e}",
+                meta.workspace_root.display()
+            ))
+        })?;
+        let confine = |path: &Path| -> Result<(), SessionError> {
+            check_confined(path, &meta.workspace_root, &root).map_err(|why| {
+                SessionError::Msg(format!(
+                    "corrupt checkpoint: {} {why}; refusing to undo anything",
+                    path.display()
+                ))
+            })
+        };
+        // Walk newest to oldest so the oldest snapshot of each path wins, while the
+        // newest record says what the agent last left there.
         let mut by_path: BTreeMap<PathBuf, UndoFile> = BTreeMap::new();
+        let mut left_by_agent: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
         let mut turn_dirs = Vec::new();
         for t in &turns {
             let (dir, index) = self.load_index(id, *t)?;
+            for d in index.dirs {
+                confine(&d)?;
+                dirs.push(d);
+            }
             for e in index.entries {
-                if !e.path.starts_with(&meta.workspace_root) {
-                    return Err(SessionError::Msg(format!(
-                        "checkpoint refers to {} which is outside the session's workspace {}; refusing to touch it",
-                        e.path.display(),
-                        meta.workspace_root.display()
-                    )));
-                }
+                confine(&e.path)?;
+                let blob = match (e.existed, &e.blob) {
+                    (true, Some(name)) => Some(check_blob(&dir, name).map_err(|why| {
+                        SessionError::Msg(format!(
+                            "corrupt checkpoint for {}: {why}; refusing to undo anything",
+                            e.path.display()
+                        ))
+                    })?),
+                    (true, None) => {
+                        return Err(SessionError::Msg(format!(
+                            "checkpoint for {} is incomplete; refusing to undo anything",
+                            e.path.display()
+                        )));
+                    }
+                    (false, _) => None,
+                };
+                left_by_agent
+                    .entry(e.path.clone())
+                    .or_insert_with(|| e.after.clone());
                 let file = UndoFile {
                     action: if e.existed {
                         UndoAction::Restore
                     } else {
                         UndoAction::Delete
                     },
-                    blob: e.blob.map(|b| dir.join(BLOBS_DIR).join(b)),
-                    mode: e.mode,
+                    changed_since: false,
+                    blob,
+                    mode: e.mode.map(|m| m & MODE_MASK),
                     path: e.path.clone(),
                 };
                 by_path.insert(e.path, file);
             }
             turn_dirs.push(dir);
         }
+        for (path, file) in &mut by_path {
+            file.changed_since = left_by_agent
+                .get(path)
+                .and_then(Option::as_deref)
+                .is_some_and(|after| !is_in_state(path, after));
+        }
+        dirs.sort();
+        dirs.dedup();
         Ok(UndoPlan {
             meta,
             turns,
             files: by_path.into_values().collect(),
+            dirs,
             turn_dirs,
         })
     }
 
-    /// Carry out `plan` and discard the reverted checkpoints.
-    pub fn apply_undo(&self, plan: &UndoPlan) -> Result<UndoReport, SessionError> {
-        let mut report = UndoReport::default();
+    /// Carry out `plan` and discard the reverted checkpoints. Files that changed since
+    /// the agent wrote them are only touched with `force`.
+    pub fn apply_undo(&self, plan: &UndoPlan, force: bool) -> Result<UndoReport, SessionError> {
+        let conflicts: Vec<String> = plan
+            .conflicts()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        if !force && !conflicts.is_empty() {
+            return Err(SessionError::Msg(format!(
+                "{} changed since the agent last wrote {}; undoing would discard those changes. \
+                 Nothing was changed; use --force to undo anyway",
+                conflicts.join(", "),
+                if conflicts.len() == 1 { "it" } else { "them" }
+            )));
+        }
+        // Read every blob before touching anything, so an unreadable one cannot leave
+        // the workspace half restored.
+        let mut contents = Vec::with_capacity(plan.files.len());
         for f in &plan.files {
-            match (&f.action, &f.blob) {
-                (UndoAction::Restore, Some(blob)) => {
-                    let bytes = fs::read(blob).map_err(io_err(format!(
-                        "cannot read checkpoint for {}",
+            contents.push(match (&f.action, &f.blob) {
+                (UndoAction::Restore, Some(blob)) => Some(fs::read(blob).map_err(io_err(
+                    format!("cannot read checkpoint for {}", f.path.display()),
+                ))?),
+                (UndoAction::Restore, None) => {
+                    return Err(SessionError::Msg(format!(
+                        "checkpoint for {} is incomplete",
                         f.path.display()
-                    )))?;
+                    )));
+                }
+                (UndoAction::Delete, _) => None,
+            });
+        }
+        let mut report = UndoReport::default();
+        for (f, bytes) in plan.files.iter().zip(contents) {
+            match bytes {
+                Some(bytes) => {
                     if let Some(parent) = f.path.parent() {
                         fs::create_dir_all(parent)
                             .map_err(io_err(format!("cannot create {}", parent.display())))?;
@@ -434,13 +601,7 @@ impl SessionStore {
                     }
                     report.restored += 1;
                 }
-                (UndoAction::Restore, None) => {
-                    return Err(SessionError::Msg(format!(
-                        "checkpoint for {} is incomplete",
-                        f.path.display()
-                    )));
-                }
-                (UndoAction::Delete, _) => match fs::remove_file(&f.path) {
+                None => match fs::remove_file(&f.path) {
                     Ok(()) => report.deleted += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
@@ -449,12 +610,24 @@ impl SessionStore {
                 },
             }
         }
+        // Deepest first; `remove_dir` only succeeds on an empty directory, so anything
+        // the user put there since is left alone.
+        let mut dirs: Vec<&PathBuf> = plan.dirs.iter().collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs {
+            if fs::remove_dir(d).is_ok() {
+                report.dirs_removed += 1;
+            }
+        }
         for d in &plan.turn_dirs {
             let _ = fs::remove_dir_all(d);
         }
         let line = serde_json::json!({
             "ts": now_secs(), "event": "undo",
-            "detail": format!("turns {:?}: {} restored, {} deleted", plan.turns, report.restored, report.deleted)
+            "detail": format!(
+                "turns {:?}: {} restored, {} deleted, {} directories removed",
+                plan.turns, report.restored, report.deleted, report.dirs_removed
+            )
         });
         if let Ok(mut f) = fs::OpenOptions::new()
             .create(true)
@@ -467,13 +640,71 @@ impl SessionStore {
     }
 }
 
+/// Is `path` as recorded by [`fingerprint`] (or absent, for [`AFTER_ABSENT`])?
+fn is_in_state(path: &Path, after: &str) -> bool {
+    if after == AFTER_ABSENT {
+        return matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => fs::read(path).is_ok_and(|b| fingerprint(&b) == after),
+        _ => false,
+    }
+}
+
+/// `path` must be an absolute path under `workspace` (as recorded, and again once
+/// symlinks in its existing part are resolved), without `..` or a `.git` component.
+fn check_confined(path: &Path, workspace: &Path, root_canon: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.starts_with(workspace) {
+        return Err("is outside the session's workspace".into());
+    }
+    for c in path.components() {
+        match c {
+            Component::ParentDir => return Err("contains `..`".into()),
+            Component::Normal(n) if n.eq_ignore_ascii_case(GIT_DIR) => {
+                return Err("is inside .git".into());
+            }
+            _ => {}
+        }
+    }
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(real) if real.starts_with(root_canon) => return Ok(()),
+            Ok(_) => return Err("resolves outside the session's workspace".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or("has no existing ancestor")?;
+            }
+            Err(e) => return Err(format!("cannot be resolved ({e})")),
+        }
+    }
+}
+
+/// The blob of an entry must be a plain file name naming a regular file in the turn's
+/// `blobs` directory.
+fn check_blob(turn_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let mut parts = Path::new(name).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(n)), None) if n == name
+    );
+    if !plain {
+        return Err(format!("blob `{name}` is not a plain file name"));
+    }
+    let blob = turn_dir.join(BLOBS_DIR).join(name);
+    match fs::symlink_metadata(&blob) {
+        Ok(m) if m.is_file() => Ok(blob),
+        Ok(_) => Err(format!("blob `{name}` is not a regular file")),
+        Err(e) => Err(format!("blob `{name}` is unreadable ({e})")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::env::{FileStamp, ToolEnv};
     use crate::{Edit, Write};
     use codeforme_core::{Tool, ToolContext};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::Arc;
 
     struct Rig {
@@ -544,7 +775,7 @@ mod tests {
 
         fn undo(&self, steps: usize) -> UndoReport {
             let plan = self.store.plan_undo("s1", steps).unwrap();
-            self.store.apply_undo(&plan).unwrap()
+            self.store.apply_undo(&plan, false).unwrap()
         }
     }
 
@@ -568,7 +799,7 @@ mod tests {
         let plan = r.store.plan_undo("s1", 1).unwrap();
         assert_eq!(plan.turns, vec![3]);
         assert_eq!(plan.files.len(), 1);
-        r.store.apply_undo(&plan).unwrap();
+        r.store.apply_undo(&plan, false).unwrap();
         assert_eq!(r.read("sub/n.txt"), "new\n");
         assert_eq!(r.read("a.txt"), "a3\n");
 
@@ -578,12 +809,15 @@ mod tests {
             report,
             UndoReport {
                 restored: 2,
-                deleted: 1
+                deleted: 1,
+                dirs_removed: 1
             }
         );
         assert_eq!(r.read("a.txt"), "a0\n");
         assert_eq!(r.read("b.txt"), "b0\n");
         assert!(!r.ws.join("sub/n.txt").exists());
+        // the directory the agent created for it is gone too
+        assert!(!r.ws.join("sub").exists());
         // nothing left
         let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
         assert!(e.contains("no changes to undo"), "{e}");
@@ -641,14 +875,216 @@ mod tests {
         assert_eq!(r.store.plan_undo("s1", 1).unwrap().files.len(), 2);
     }
 
+    /// Overwrite turn 1's checkpoint with `entries` (as JSON) and a blob `0` holding
+    /// "blob content".
+    fn craft(r: &Rig, entries: Value, dirs: Value) {
+        let turn = r.cp.turn_dir(1);
+        fs::create_dir_all(turn.join(BLOBS_DIR)).unwrap();
+        fs::write(turn.join(BLOBS_DIR).join("0"), "blob content").unwrap();
+        let index = json!({"turn": 1, "created_at": 1, "entries": entries, "dirs": dirs});
+        fs::write(turn.join(INDEX_FILE), index.to_string()).unwrap();
+    }
+
+    fn entry(path: &Path, blob: Option<&str>, mode: Option<u32>) -> Value {
+        json!({"path": path, "existed": blob.is_some(), "blob": blob, "mode": mode})
+    }
+
     #[test]
     fn tampered_checkpoints_cannot_reach_outside_the_workspace() {
+        // (what to put in the entry, expected error text); `{ws}` and `{out}` expand to
+        // the workspace and a directory next to it
+        let cases: [(&str, Option<&str>, &str); 15] = [
+            ("{ws}/../victim.txt", Some("0"), "`..`"),
+            ("{ws}/sub/../../victim.txt", Some("0"), "`..`"),
+            (
+                "{out}/victim.txt",
+                Some("0"),
+                "outside the session's workspace",
+            ),
+            ("victim.txt", Some("0"), "outside the session's workspace"),
+            ("{ws}/link/victim.txt", Some("0"), "resolves outside"),
+            ("{ws}/link", None, "resolves outside"),
+            ("{ws}/.git/hooks/pre-commit", Some("0"), ".git"),
+            ("{ws}/.GIT/config", Some("0"), ".git"),
+            ("{ws}/sub/.Git/x", None, ".git"),
+            ("{ws}/ok.txt", Some("../../victim.txt"), "plain file name"),
+            ("{ws}/ok.txt", Some("/etc/passwd"), "plain file name"),
+            ("{ws}/ok.txt", Some("sub/0"), "plain file name"),
+            ("{ws}/ok.txt", Some(".."), "plain file name"),
+            ("{ws}/ok.txt", Some("blobdir"), "not a regular file"),
+            ("{ws}/ok.txt", Some("blobsymlink"), "not a regular file"),
+        ];
+        for (path, blob, want) in cases {
+            let r = Rig::new(&[("ok.txt", "keep")]);
+            let out = r.ws.parent().unwrap().join("out");
+            fs::create_dir(&out).unwrap();
+            fs::write(out.join("victim.txt"), "victim").unwrap();
+            fs::write(r.ws.parent().unwrap().join("victim.txt"), "victim").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&out, r.ws.join("link")).unwrap();
+            r.cp.begin_turn();
+            r.cp.before_write(&r.ws.join("ok.txt")).unwrap(); // makes turn 1 real
+            let blobs = r.cp.turn_dir(1).join(BLOBS_DIR);
+            fs::create_dir_all(blobs.join("blobdir")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(out.join("victim.txt"), blobs.join("blobsymlink")).unwrap();
+            let path = path
+                .replace("{ws}", r.ws.to_str().unwrap())
+                .replace("{out}", out.to_str().unwrap());
+            // a valid entry first: it must not be restored when a later one is refused
+            craft(
+                &r,
+                json!([
+                    entry(&r.ws.join("ok.txt"), Some("0"), None),
+                    entry(Path::new(&path), blob, Some(0o4755))
+                ]),
+                json!([]),
+            );
+            fs::write(r.ws.join("ok.txt"), "keep").unwrap();
+            let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+            assert!(
+                e.contains(want) && e.contains("refusing"),
+                "{path} {blob:?}: {e}"
+            );
+            assert_eq!(r.read("ok.txt"), "keep", "{path}");
+            assert_eq!(
+                fs::read_to_string(out.join("victim.txt")).unwrap(),
+                "victim",
+                "{path}"
+            );
+        }
+        // an existing file with no blob, and a created file's directory entry that escapes
         let r = Rig::new(&[]);
         r.cp.begin_turn();
-        let outside = r.ws.parent().unwrap().join("outside.txt");
-        r.cp.before_write(&outside).unwrap();
+        craft(
+            &r,
+            json!([{"path": r.ws.join("a"), "existed": true, "blob": null, "mode": null}]),
+            json!([]),
+        );
         let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
-        assert!(e.contains("outside the session's workspace"), "{e}");
+        assert!(e.contains("incomplete"), "{e}");
+        craft(&r, json!([]), json!([r.ws.join("../elsewhere")]));
+        let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        assert!(e.contains("`..`"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_modes_never_carry_setuid_or_file_type_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        for raw in [0o4755, 0o104_755, 0o2755, 0o1755 | 0o4000] {
+            let r = Rig::new(&[]);
+            r.cp.begin_turn();
+            craft(
+                &r,
+                json!([entry(&r.ws.join("f"), Some("0"), Some(raw))]),
+                json!([]),
+            );
+            let plan = r.store.plan_undo("s1", 1).unwrap();
+            r.store.apply_undo(&plan, false).unwrap();
+            let mode = fs::metadata(r.ws.join("f")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o755, "{raw:o}");
+            assert_eq!(r.read("f"), "blob content");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Rig::new(&[("a.txt", "x")]);
+        r.cp.begin_turn();
+        r.cp.before_write(&r.ws.join("a.txt")).unwrap();
+        let session = r.cp.session_dir().to_path_buf();
+        for dir in [
+            session.clone(),
+            session.join(CHECKPOINTS_DIR),
+            r.cp.turn_dir(1),
+            r.cp.turn_dir(1).join(BLOBS_DIR),
+        ] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn files_changed_since_the_agent_wrote_them_need_force() {
+        // (what happens to the file after the agent's edit, is that a conflict)
+        enum After {
+            Nothing,
+            Edit,
+            Delete,
+        }
+        for (after, conflict) in [
+            (After::Nothing, false),
+            (After::Edit, true),
+            (After::Delete, true),
+        ] {
+            let r = Rig::new(&[("a.txt", "a0\n")]);
+            r.cp.begin_turn();
+            r.edit("a.txt", "a0", "a1").await;
+            match after {
+                After::Nothing => {}
+                After::Edit => fs::write(r.ws.join("a.txt"), "by hand\n").unwrap(),
+                After::Delete => fs::remove_file(r.ws.join("a.txt")).unwrap(),
+            }
+            let plan = r.store.plan_undo("s1", 1).unwrap();
+            assert_eq!(plan.conflicts().count(), usize::from(conflict));
+            if conflict {
+                let e = r.store.apply_undo(&plan, false).unwrap_err().to_string();
+                assert!(e.contains("a.txt") && e.contains("--force"), "{e}");
+                // nothing was touched and the checkpoint is still there
+                assert_eq!(
+                    fs::read_to_string(r.ws.join("a.txt")).ok().as_deref() == Some("by hand\n"),
+                    matches!(after, After::Edit)
+                );
+                assert!(r.store.plan_undo("s1", 1).is_ok());
+            }
+            r.store.apply_undo(&plan, true).unwrap();
+            assert_eq!(r.read("a.txt"), "a0\n");
+        }
+        // a file the agent created and the user then edited
+        let r = Rig::new(&[]);
+        r.cp.begin_turn();
+        r.write("new.txt", "mine\n").await;
+        fs::write(r.ws.join("new.txt"), "edited\n").unwrap();
+        let plan = r.store.plan_undo("s1", 1).unwrap();
+        assert!(r.store.apply_undo(&plan, false).is_err());
+        assert!(r.ws.join("new.txt").exists());
+        r.store.apply_undo(&plan, true).unwrap();
+        assert!(!r.ws.join("new.txt").exists());
+        // across turns the newest write is what counts
+        let r = Rig::new(&[("a.txt", "a0\n")]);
+        r.cp.begin_turn();
+        r.edit("a.txt", "a0", "a1").await;
+        r.cp.begin_turn();
+        r.edit("a.txt", "a1", "a2").await;
+        let plan = r.store.plan_undo("s1", 2).unwrap();
+        assert_eq!(plan.conflicts().count(), 0);
+        r.store.apply_undo(&plan, false).unwrap();
+        assert_eq!(r.read("a.txt"), "a0\n");
+    }
+
+    #[tokio::test]
+    async fn directories_the_agent_created_are_removed_when_empty() {
+        let r = Rig::new(&[("keep/old.txt", "o")]);
+        r.cp.begin_turn();
+        r.write("keep/new/deeper/f.txt", "1").await;
+        r.write("fresh/g.txt", "2").await;
+        r.write("fresh/more/h.txt", "3").await;
+        let plan = r.store.plan_undo("s1", 1).unwrap();
+        assert_eq!(plan.dirs.len(), 4, "{:?}", plan.dirs);
+        // somebody puts a file into one of them afterwards
+        fs::write(r.ws.join("keep/new/mine.txt"), "x").unwrap();
+        let report = r.store.apply_undo(&plan, false).unwrap();
+        assert_eq!((report.deleted, report.dirs_removed), (3, 3));
+        assert!(!r.ws.join("fresh").exists());
+        assert!(!r.ws.join("keep/new/deeper").exists());
+        assert!(
+            r.ws.join("keep/new/mine.txt").exists(),
+            "user data survives"
+        );
+        assert!(r.ws.join("keep/old.txt").exists());
     }
 
     #[test]

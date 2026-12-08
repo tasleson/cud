@@ -185,7 +185,7 @@ async fn grep_then_edit_then_undo() {
 
     let store = SessionStore::new(&sessions);
     let plan = store.plan_undo("live", 10).unwrap();
-    store.apply_undo(&plan).unwrap();
+    store.apply_undo(&plan, false).unwrap();
     assert_eq!(
         std::fs::read_to_string(ws.join("lib.rs")).unwrap(),
         original

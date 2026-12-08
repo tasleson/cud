@@ -62,6 +62,10 @@ pub struct UndoArgs {
     /// Do not ask for confirmation.
     #[arg(short, long)]
     pub yes: bool,
+    /// Also undo files that changed since the agent last wrote them (by you or by the
+    /// shell), discarding those changes.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(clap::Args)]

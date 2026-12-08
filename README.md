@@ -152,9 +152,19 @@ checkpoints/turn-0001/blobs/N      old content
 `codeforme sessions` lists recent sessions (time, directory, prompt, files
 changed). `codeforme undo` restores the files of the most recent session's last
 turn after listing them; `--steps N` goes back N turns, `--session ID` picks a
-session, `--yes` skips the confirmation. Files the agent created are deleted. The
-workspace root is stored, so undo works from any directory (it warns when the
-directory differs). The git index is never touched.
+session, `--yes` skips the confirmation. Files the agent created are deleted, and
+directories it created are removed again when they are empty. The workspace root
+is stored, so undo works from any directory (it warns when the directory
+differs). The git index is never touched.
+
+The checkpoint also records what the agent last wrote to each file. If a file has
+changed since (you edited it, or a shell command did), undo lists it and stops
+without touching anything; `--force` undoes it anyway and discards that change.
+Checkpoint data is not trusted: a path that leaves the workspace (through `..` or
+a symlink) or points into `.git`, or a blob that is not a plain file of the turn's
+own directory, makes the whole undo fail rather than restore part of it. Restored
+files get their permission bits only (never setuid), and the session directory is
+readable by you alone (mode 0700).
 
 Changes made by `bash` cannot be checkpointed. They are only noted in
 `log.jsonl`, so `undo` does not revert them.

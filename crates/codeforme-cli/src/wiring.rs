@@ -449,7 +449,7 @@ mod tests {
         let store = SessionStore::new(&sessions);
         let plan = store.plan_undo("sess", 1).unwrap();
         assert_eq!(plan.files.len(), 1);
-        store.apply_undo(&plan).unwrap();
+        store.apply_undo(&plan, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(ws.join("hello.txt")).unwrap(),
             "hello world\n"

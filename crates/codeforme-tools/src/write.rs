@@ -74,10 +74,8 @@ impl Tool for Write {
             };
             if existing {
                 env.check_fresh(&path, &requested)?;
-            } else if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ToolError::Failed(format!("cannot create directories for {requested}: {e}"))
-                })?;
+            } else {
+                env.create_parents(&path, &requested)?;
             }
             env.commit(&path, content.as_bytes(), &requested)?;
             let lines = content.lines().count();
