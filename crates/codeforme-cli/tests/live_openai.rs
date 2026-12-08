@@ -22,10 +22,16 @@ const ENV_KEY_ENV: &str = "CODEFORME_LIVE_OPENAI_API_KEY_ENV";
 const MAGIC: &str = "PLUMBTREE-7431";
 const TIMEOUT: Duration = Duration::from_secs(300);
 
+/// An empty value counts as unset.
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 #[tokio::test]
 #[ignore = "needs a live server; see the module docs"]
 async fn one_tool_using_turn() {
-    let (Ok(base_url), Ok(model)) = (std::env::var(ENV_BASE_URL), std::env::var(ENV_MODEL)) else {
+    let (Some(base_url), Some(model)) = (env_nonempty(ENV_BASE_URL), env_nonempty(ENV_MODEL))
+    else {
         eprintln!("skipping: set {ENV_BASE_URL} and {ENV_MODEL}");
         return;
     };
@@ -37,7 +43,7 @@ async fn one_tool_using_turn() {
     .unwrap();
 
     let mut cfg = OpenAiCompatConfig::custom("live", base_url);
-    cfg.api_key_env = std::env::var(ENV_KEY_ENV).ok();
+    cfg.api_key_env = env_nonempty(ENV_KEY_ENV);
     let provider = Arc::new(OpenAiCompatProvider::new(cfg).unwrap());
     let mut agent_cfg = AgentConfig::new(
         &model,

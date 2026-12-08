@@ -182,7 +182,12 @@ impl Agent {
             };
             let mut stream = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Ok(cancelled),
+                _ = self.cancel.cancelled() => {
+                    // The request may already have reached the server, so its prompt is
+                    // billed: record an input-only estimate.
+                    self.settle_and_record(TokenUsage::default(), false, 0, &sent, true, on_event);
+                    return Ok(cancelled);
+                }
                 r = self.provider.stream(request) => r?,
             };
             let mut asm = Assembler::new();

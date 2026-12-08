@@ -170,6 +170,10 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         }
     };
     let outcome = agent.run(&mut messages, &mut on_event).await;
+    if in_thinking && !json_mode {
+        // The stream ended mid-reasoning (no text or tool call followed).
+        eprintln!();
+    }
     if wrote_text && !json_mode {
         println!();
     }
@@ -197,6 +201,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
             "estimated": total.usage.estimated,
             "cost_usd": (total.unpriced_requests == 0).then(|| total.cost.as_usd()),
             "unpriced_requests": total.unpriced_requests,
+            "today_estimated": today.as_ref().is_some_and(|t| t.usage.estimated),
             "today_cost_usd": today.as_ref().filter(|t| t.unpriced_requests == 0).map(|t| t.cost.as_usd()),
         });
         println!("{line}");

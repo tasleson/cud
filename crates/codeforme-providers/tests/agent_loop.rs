@@ -496,3 +496,15 @@ async fn input_estimate_builds_on_the_previous_reported_prompt() {
     );
     assert_eq!(second.output, 2);
 }
+
+#[tokio::test]
+async fn cancel_while_connecting_records_an_input_only_estimate() {
+    let provider = Arc::new(MockProvider::new(vec![]).stalled_connect());
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10).with_cancel(token.clone());
+    let mut messages = vec![Message::user_text("x".repeat(400))];
+    let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    let u = a.usage().total().usage;
+    assert!(u.estimated && u.output == 0 && u.input >= 100, "{u:?}");
+}

@@ -13,6 +13,8 @@ pub struct MockProvider {
     requests: Mutex<Vec<ChatRequest>>,
     /// Turns from this index on never end after their scripted events.
     hang_from: Option<usize>,
+    /// `stream()` itself never returns (a stalled connect or header wait).
+    stall_connect: bool,
 }
 
 impl MockProvider {
@@ -21,7 +23,14 @@ impl MockProvider {
             turns: Mutex::new(turns.into()),
             requests: Mutex::default(),
             hang_from: None,
+            stall_connect: false,
         }
+    }
+
+    /// Make `stream()` hang before yielding anything, like a stalled connection.
+    pub fn stalled_connect(mut self) -> Self {
+        self.stall_connect = true;
+        self
     }
 
     /// After replaying its scripted events, every turn never ends (simulates a stalled
@@ -90,6 +99,9 @@ impl Provider for MockProvider {
             reqs.push(request);
             reqs.len() - 1
         };
+        if self.stall_connect {
+            std::future::pending::<()>().await;
+        }
         let turn = self
             .turns
             .lock()

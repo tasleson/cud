@@ -86,7 +86,9 @@ truncated stream, or a server that sends no usage), codeforme records an
 estimate (about 4 characters per token; input is built from the previous
 reported prompt size plus the new messages). Estimates are marked `estimated`
 in the ledger and JSON summary and shown with a `~` in the text summary and
-`usage` table. Reasoning streamed in `reasoning_content`/`reasoning` is shown
+`usage` table. Estimates count about 4 characters per token and undercount when a
+provider hides or summarizes its reasoning, so budget enforcement is soft for
+estimated requests. Reasoning streamed in `reasoning_content`/`reasoning` is shown
 with `--verbose`, counted in estimates, and never sent back to the server.
 
 ## Live test
