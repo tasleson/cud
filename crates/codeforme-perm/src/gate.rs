@@ -3,7 +3,7 @@
 use crate::request::{Request, describe};
 use crate::rules::{Decision, Policy};
 use async_trait::async_trait;
-use codeforme_core::{ToolContext, ToolGate};
+use codeforme_core::{CancellationToken, ToolContext, ToolGate};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -12,15 +12,25 @@ use tokio::sync::Mutex;
 pub enum Answer {
     Yes,
     No,
-    /// Allow this and similar calls for the rest of the session.
+    /// Allow what [`Policy::always_scope`] describes for the rest of the session.
     Always,
     /// Nobody can be asked (no terminal).
     Unavailable,
+    /// The run was interrupted while the question was open.
+    Cancelled,
 }
 
 #[async_trait]
 pub trait Prompter: Send + Sync {
-    async fn ask(&self, request: &Request) -> Answer;
+    /// Ask whether to run `request`. `always` describes what answering "always" would
+    /// permit (`None`: not offered, so "always" counts as "yes" once). Implementations
+    /// must return [`Answer::Cancelled`] promptly when `cancel` fires.
+    async fn ask(
+        &self,
+        request: &Request,
+        always: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Answer;
 }
 
 /// Used when there is no terminal: every question is unanswerable.
@@ -28,7 +38,7 @@ pub struct UnavailablePrompter;
 
 #[async_trait]
 impl Prompter for UnavailablePrompter {
-    async fn ask(&self, _request: &Request) -> Answer {
+    async fn ask(&self, _: &Request, _: Option<&str>, _: &CancellationToken) -> Answer {
         Answer::Unavailable
     }
 }
@@ -53,7 +63,7 @@ impl PermissionGate {
         &self.policy
     }
 
-    async fn check(&self, req: &Request) -> Result<(), String> {
+    async fn check(&self, req: &Request, cancel: &CancellationToken) -> Result<(), String> {
         match self.policy.decide(req) {
             Decision::Allow => return Ok(()),
             Decision::Deny(why) => return Err(format!("permission denied: {why}")),
@@ -64,12 +74,16 @@ impl PermissionGate {
         if self.policy.decide(req) == Decision::Allow {
             return Ok(());
         }
-        match self.prompter.ask(req).await {
+        let always = self.policy.always_scope(req);
+        match self.prompter.ask(req, always.as_deref(), cancel).await {
             Answer::Yes => Ok(()),
             Answer::Always => {
-                self.policy.allow_always(req);
+                if always.is_some() {
+                    self.policy.allow_always(req);
+                }
                 Ok(())
             }
+            Answer::Cancelled => Err("permission denied: the run was interrupted".into()),
             Answer::No => Err(format!(
                 "permission denied: the user declined `{}`. Do not retry the same call; ask the user how to proceed or try a different approach",
                 req.summary
@@ -87,7 +101,7 @@ impl PermissionGate {
 #[async_trait]
 impl ToolGate for PermissionGate {
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String> {
-        self.check(&describe(tool, input, &ctx.workspace_root))
+        self.check(&describe(tool, input, &ctx.workspace_root), &ctx.cancel)
             .await
     }
 }
@@ -107,6 +121,7 @@ mod tests {
         active: AtomicUsize,
         max_active: AtomicUsize,
         asked: StdMutex<Vec<String>>,
+        scopes: StdMutex<Vec<Option<String>>>,
     }
 
     impl Scripted {
@@ -116,13 +131,20 @@ mod tests {
                 active: AtomicUsize::new(0),
                 max_active: AtomicUsize::new(0),
                 asked: StdMutex::default(),
+                scopes: StdMutex::default(),
             })
         }
     }
 
     #[async_trait]
     impl Prompter for Scripted {
-        async fn ask(&self, request: &Request) -> Answer {
+        async fn ask(
+            &self,
+            request: &Request,
+            always: Option<&str>,
+            _: &CancellationToken,
+        ) -> Answer {
+            self.scopes.lock().unwrap().push(always.map(str::to_string));
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -170,17 +192,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn always_is_remembered() {
-        let p = Scripted::new(vec![Answer::Always]);
+    async fn always_is_remembered_within_its_scope() {
+        let p = Scripted::new(vec![
+            Answer::Always,
+            Answer::Yes,
+            Answer::Always,
+            Answer::No,
+        ]);
         let g = gate(p.clone(), Mode::Normal);
         let bash = |c: &str| json!({"command": c});
         g.authorize("bash", &bash("cargo test"), &ctx())
             .await
             .unwrap();
-        g.authorize("bash", &bash("cargo build"), &ctx())
+        g.authorize("bash", &bash("cargo test --release"), &ctx())
             .await
             .unwrap();
         assert_eq!(p.asked.lock().unwrap().len(), 1);
+        // another subcommand is a new question, and the prompt says what "always" covers
+        g.authorize("bash", &bash("cargo build"), &ctx())
+            .await
+            .unwrap();
+        // a compound command is asked every time and offers no "always" at all
+        g.authorize("bash", &bash("cargo test; rm x"), &ctx())
+            .await
+            .unwrap();
+        g.authorize("bash", &bash("cargo test; rm x"), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            *p.scopes.lock().unwrap(),
+            [
+                Some("simple `cargo test ...` commands".to_string()),
+                Some("simple `cargo build ...` commands".to_string()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn config_deny_beats_always() {
+        let policy = Policy::new(
+            PermissionsConfig {
+                default: crate::rules::Action::Ask,
+                rules: vec![crate::rules::Rule {
+                    tool: "edit".into(),
+                    pattern: Some("secrets/**".into()),
+                    action: crate::rules::Action::Deny,
+                }],
+            },
+            Mode::Normal,
+        )
+        .unwrap();
+        let p = Scripted::new(vec![Answer::Always]);
+        let g = PermissionGate::new(policy, p.clone());
+        let edit = |path: &str| json!({"path": path, "old_string": "x", "new_string": "y"});
+        g.authorize("edit", &edit("a.rs"), &ctx()).await.unwrap();
+        g.authorize("edit", &edit("b.rs"), &ctx()).await.unwrap();
+        let e = g
+            .authorize("edit", &edit("secrets/k"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("permissions rule"), "{e}");
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompt_denies() {
+        let g = gate(Scripted::new(vec![Answer::Cancelled]), Mode::Normal);
+        let e = g
+            .authorize("bash", &json!({"command": "make"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("interrupted"), "{e}");
     }
 
     #[tokio::test]

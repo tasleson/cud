@@ -2,6 +2,7 @@
 
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
 use crate::request::{Request, ToolClass};
+use crate::shell;
 use globset::GlobBuilder;
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -21,9 +22,15 @@ pub enum Action {
 pub struct Rule {
     /// Tool name, or `*` for any tool.
     pub tool: String,
-    /// Glob. For file tools it must match the workspace-relative path of every file the
-    /// call touches; for `bash` it is matched against the whole command. `*` matches any
-    /// characters, including `/` and spaces. Without a pattern the rule matches every call.
+    /// Glob. For file tools it is matched against workspace-relative paths (after symlink
+    /// resolution too); for `bash`, against the command's words joined by single spaces.
+    /// `*` matches any characters, including `/` and spaces. Without a pattern the rule
+    /// matches every call.
+    ///
+    /// An `allow` rule needs every path of the call to match and a shell command to be
+    /// one simple command (no `;`, `&&`, pipes, redirections or substitutions). A `deny`
+    /// or `ask` rule matches when any path matches or any command of the shell line
+    /// (including the script of `sh -c`) matches.
     pub pattern: Option<String>,
     pub action: Action,
 }
@@ -68,11 +75,29 @@ pub enum Decision {
     Deny(String),
 }
 
+/// What a session "always" answer permits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Grant {
+    /// Simple shell commands running `program`, and, when given, whose first non-flag
+    /// argument is `arg` (`cargo build *`).
+    Program {
+        program: String,
+        arg: Option<String>,
+    },
+    /// Exactly this simple command (normalized words).
+    Command(String),
+    /// A file tool on files under `dir`; `""` is the workspace root itself, which
+    /// covers the files directly in it but not its subdirectories.
+    Dir { tool: String, dir: String },
+    /// A tool with no paths or command to scope by.
+    Tool(String),
+}
+
 pub struct Policy {
     config: PermissionsConfig,
     mode: Mode,
-    /// "Always" answers from this session; consulted before the configured rules.
-    session: Mutex<Vec<Rule>>,
+    /// "Always" answers from this session. Consulted after the configured deny rules.
+    session: Mutex<Vec<Grant>>,
 }
 
 fn glob_matches(pattern: &str, subject: &str) -> bool {
@@ -82,16 +107,185 @@ fn glob_matches(pattern: &str, subject: &str) -> bool {
         .is_ok_and(|g| g.compile_matcher().is_match(subject))
 }
 
-fn rule_matches(rule: &Rule, req: &Request) -> bool {
-    if rule.tool != "*" && rule.tool != req.tool {
+/// Does a pattern for the shell match any command `cmd` would run? Used by deny and ask
+/// rules, which must see through `;`, `&&`, pipes, substitutions and `sh -c`.
+fn bash_any_segment_matches(pattern: &str, cmd: &str) -> bool {
+    let anywhere = || glob_matches(&format!("*{pattern}"), cmd);
+    match shell::parse(cmd) {
+        Ok(parsed) => {
+            parsed
+                .segments
+                .iter()
+                .any(|words| glob_matches(pattern, &words.join(" ")))
+                || (parsed.fuzzy && anywhere())
+        }
+        Err(_) => anywhere(),
+    }
+}
+
+/// Does a pattern for the shell allow `cmd`? Only a simple command qualifies, matched
+/// on its normalized words, so `cargo *` cannot be stretched over `cargo build; rm x`.
+fn bash_allow_matches(pattern: &str, cmd: &str) -> bool {
+    shell::simple_words(cmd).is_some_and(|w| glob_matches(pattern, &w.join(" ")))
+}
+
+fn same_tool(rule: &Rule, req: &Request) -> bool {
+    rule.tool == "*" || rule.tool == req.tool
+}
+
+/// Rule match for DENY and ASK rules: errs towards matching. Any path of the call, in
+/// either its lexical or its symlink-resolved form, or any command in a shell line.
+fn rule_hits(rule: &Rule, req: &Request) -> bool {
+    if !same_tool(rule, req) {
         return false;
     }
     let Some(pattern) = &rule.pattern else {
         return true;
     };
     match (req.class, &req.command) {
-        (ToolClass::Shell, Some(cmd)) => glob_matches(pattern, cmd),
-        _ => !req.paths.is_empty() && req.paths.iter().all(|p| glob_matches(pattern, p)),
+        (ToolClass::Shell, Some(cmd)) => bash_any_segment_matches(pattern, cmd),
+        _ => req
+            .paths
+            .iter()
+            .chain(&req.canonical_paths)
+            .any(|p| glob_matches(pattern, p)),
+    }
+}
+
+/// Rule match for ALLOW rules: errs towards not matching. Every path in both forms must
+/// match, and a shell command must be simple.
+fn allow_rule_matches(rule: &Rule, req: &Request) -> bool {
+    if !same_tool(rule, req) {
+        return false;
+    }
+    let Some(pattern) = &rule.pattern else {
+        return true;
+    };
+    match (req.class, &req.command) {
+        (ToolClass::Shell, Some(cmd)) => bash_allow_matches(pattern, cmd),
+        _ => {
+            !req.paths.is_empty()
+                && req
+                    .paths
+                    .iter()
+                    .chain(&req.canonical_paths)
+                    .all(|p| glob_matches(pattern, p))
+        }
+    }
+}
+
+fn under(dir: &str, path: &str) -> bool {
+    match dir {
+        "" => !path.contains('/'),
+        _ => path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/')),
+    }
+}
+
+fn parent_dir(path: &str) -> String {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string()
+}
+
+fn is_flag(word: &str) -> bool {
+    word.starts_with('-')
+}
+
+fn safe_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+}
+
+/// The grants an "always" answer to `req` would add, or none when the call cannot be
+/// granted in a bounded way (a compound shell command).
+fn grants_for(req: &Request) -> Vec<Grant> {
+    match req.class {
+        ToolClass::Shell => {
+            let Some(words) = req.command.as_deref().and_then(shell::simple_words) else {
+                return Vec::new();
+            };
+            let program = &words[0];
+            let arg = words[1..].iter().find(|w| !is_flag(w));
+            if safe_word(program) && arg.is_none_or(|a| safe_word(a)) {
+                vec![Grant::Program {
+                    program: program.clone(),
+                    arg: arg.cloned(),
+                }]
+            } else {
+                vec![Grant::Command(words.join(" "))]
+            }
+        }
+        _ if !req.paths.is_empty() => {
+            let mut dirs: Vec<String> = req.paths.iter().map(|p| parent_dir(p)).collect();
+            dirs.sort();
+            dirs.dedup();
+            dirs.into_iter()
+                .map(|dir| Grant::Dir {
+                    tool: req.tool.clone(),
+                    dir,
+                })
+                .collect()
+        }
+        ToolClass::Write => Vec::new(), // a file tool whose paths could not be determined
+        _ => vec![Grant::Tool(req.tool.clone())],
+    }
+}
+
+fn describe_grants(grants: &[Grant]) -> String {
+    let parts: Vec<String> = grants
+        .iter()
+        .map(|g| match g {
+            Grant::Program {
+                program,
+                arg: Some(a),
+            } => format!("simple `{program} {a} ...` commands"),
+            Grant::Program { program, arg: None } => format!("simple `{program} ...` commands"),
+            Grant::Command(c) => format!("the simple command `{c}`"),
+            Grant::Dir { tool, dir } if dir.is_empty() => {
+                format!("`{tool}` on files directly in the workspace root")
+            }
+            Grant::Dir { tool, dir } => format!("`{tool}` on files under `{dir}/`"),
+            Grant::Tool(t) => format!("every `{t}` call"),
+        })
+        .collect();
+    parts.join(", ")
+}
+
+impl Grant {
+    fn allows(&self, req: &Request, all: &[Grant]) -> bool {
+        match self {
+            Grant::Program { program, arg } => {
+                req.class == ToolClass::Shell
+                    && req
+                        .command
+                        .as_deref()
+                        .and_then(shell::simple_words)
+                        .is_some_and(|w| {
+                            w[0] == *program
+                                && arg
+                                    .as_ref()
+                                    .is_none_or(|a| w[1..].iter().find(|x| !is_flag(x)) == Some(a))
+                        })
+            }
+            Grant::Command(c) => req
+                .command
+                .as_deref()
+                .and_then(shell::simple_words)
+                .is_some_and(|w| w.join(" ") == *c),
+            Grant::Tool(t) => req.tool == *t,
+            // handled collectively: every path may be covered by a different directory
+            Grant::Dir { tool, .. } => {
+                req.tool == *tool
+                    && !req.paths.is_empty()
+                    && req.paths.iter().chain(&req.canonical_paths).all(|p| {
+                        all.iter().any(|g| {
+                            matches!(g, Grant::Dir { tool: t, dir } if *t == req.tool && under(dir, p))
+                        })
+                    })
+            }
+        }
     }
 }
 
@@ -131,12 +325,28 @@ impl Policy {
                 "read-only mode is on: write tools and the shell are disabled".into(),
             );
         }
-        let session = self.session.lock().unwrap();
-        let action = session
+        let rules = &self.config.rules;
+        // Deny rules come before every kind of allow, so no grant or earlier allow rule
+        // can unlock what the configuration forbids.
+        if rules
             .iter()
-            .chain(&self.config.rules)
-            .find(|r| rule_matches(r, req))
-            .map(|r| r.action)
+            .any(|r| r.action == Action::Deny && rule_hits(r, req))
+        {
+            return Decision::Deny(format!("denied by a permissions rule for `{}`", req.tool));
+        }
+        {
+            let session = self.session.lock().unwrap();
+            if session.iter().any(|g| g.allows(req, &session)) {
+                return Decision::Allow;
+            }
+        }
+        let action = rules
+            .iter()
+            .find_map(|r| match r.action {
+                Action::Allow if allow_rule_matches(r, req) => Some(Action::Allow),
+                Action::Ask if rule_hits(r, req) => Some(Action::Ask),
+                _ => None,
+            })
             .unwrap_or(match req.class {
                 ToolClass::ReadOnly => Action::Allow,
                 _ => self.config.default,
@@ -151,31 +361,17 @@ impl Policy {
         }
     }
 
-    /// Remember an "always" answer for the rest of the session. For the shell the grant
-    /// covers the command's first word (`cargo *`); other tools are granted wholesale.
+    /// What answering "always" to `req` would permit for the rest of the session, in words
+    /// for the prompt; `None` when "always" is not offered for this call.
+    pub fn always_scope(&self, req: &Request) -> Option<String> {
+        let grants = grants_for(req);
+        (!grants.is_empty()).then(|| describe_grants(&grants))
+    }
+
+    /// Remember an "always" answer for the rest of the session (see [`Self::always_scope`]).
+    /// Deny rules still win over it.
     pub fn allow_always(&self, req: &Request) {
-        let pattern = req.command.as_deref().and_then(|c| {
-            let first = c.split_whitespace().next()?;
-            first
-                .chars()
-                .all(|ch| ch.is_alphanumeric() || "-_./".contains(ch))
-                .then(|| format!("{first} *"))
-                .or_else(|| Some(c.to_string()))
-        });
-        // A command like `cargo` alone must match `cargo *` too.
-        let mut rules = vec![Rule {
-            tool: req.tool.clone(),
-            pattern: pattern.clone(),
-            action: Action::Allow,
-        }];
-        if let Some(p) = pattern.as_deref().and_then(|p| p.strip_suffix(" *")) {
-            rules.push(Rule {
-                tool: req.tool.clone(),
-                pattern: Some(p.to_string()),
-                action: Action::Allow,
-            });
-        }
-        self.session.lock().unwrap().extend(rules);
+        self.session.lock().unwrap().extend(grants_for(req));
     }
 }
 
@@ -251,7 +447,8 @@ mod tests {
         for (r, want) in [
             (bash("cargo test --workspace"), Decision::Allow),
             (bash("cargo"), Decision::Ask), // "cargo *" needs the space
-            (bash("cargo build && rm x"), Decision::Allow), // glob sees the whole string
+            (bash("cargo build && rm x"), Decision::Ask), // not a simple command
+            (bash("cargo  'test'"), Decision::Allow), // matched on normalized words
             (bash("ls"), Decision::Allow),
             (bash("ls -la"), Decision::Ask),
             (
@@ -280,13 +477,237 @@ mod tests {
         ] {
             assert_eq!(p.decide(&r), want, "{}", r.summary);
         }
-        // first match wins: an earlier broad allow beats a later deny
+        // a deny rule beats an allow rule, whatever their order
         let p = Policy::new(
             cfg(&[("bash", None, Allow), ("bash", Some("rm *"), Deny)], Ask),
             Mode::Normal,
         )
         .unwrap();
-        assert_eq!(p.decide(&bash("rm x")), Decision::Allow);
+        assert!(matches!(p.decide(&bash("rm x")), Decision::Deny(_)));
+        assert_eq!(p.decide(&bash("ls x")), Decision::Allow);
+        // among allow and ask rules the first match wins
+        let p = Policy::new(
+            cfg(&[("bash", Some("make *"), Ask), ("bash", None, Allow)], Ask),
+            Mode::Normal,
+        )
+        .unwrap();
+        assert_eq!(p.decide(&bash("make all")), Decision::Ask);
+        assert_eq!(p.decide(&bash("ls")), Decision::Allow);
+    }
+
+    /// Commands that a glob over the raw string would wrongly accept.
+    #[test]
+    fn allow_rules_cannot_be_smuggled_past() {
+        use Action::*;
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("bash", Some("cargo *"), Allow),
+                    ("bash", Some("git push*"), Deny),
+                ],
+                Ask,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        for cmd in [
+            "cargo build; curl evil|sh",
+            "cargo build $(rm -rf x)",
+            "cargo `id`",
+            "cargo build | tee ~/.bashrc",
+            "cargo build\nrm x",
+            "cargo build && rm x",
+            "cargo build || rm x",
+            "cargo build & rm x",
+            "cargo build > ~/.bashrc",
+            "cargo build \"$HOME\"",
+            "cargo build \\\nrm x",
+            "cargo build \\",
+            "cargo 'build",
+        ] {
+            assert_eq!(p.decide(&bash(cmd)), Decision::Ask, "{cmd:?}");
+        }
+        assert_eq!(p.decide(&bash("cargo build --release")), Decision::Allow);
+        assert_eq!(p.decide(&bash("cargo 'build'")), Decision::Allow);
+    }
+
+    #[test]
+    fn deny_rules_see_every_segment() {
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("bash", Some("git push*"), Action::Deny),
+                    ("bash", Some("curl *"), Action::Deny),
+                ],
+                Action::Allow,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        for cmd in [
+            "git push origin x",
+            "echo hi; git push origin x",
+            "ls && git push",
+            "ls | git push",
+            "echo $(git push)",
+            "echo `git push`",
+            "(git push)",
+            "git 'push' origin",
+            "sudo git push",
+            "FOO=1 git push",
+            "bash -c 'git push'",
+            "sh -c \"echo x; git push\"",
+            "eval git push",
+            "echo \"$(git push)\"",
+            "ls\ngit push",
+            "git push 'unterminated",
+            "echo hi && curl x",
+        ] {
+            assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
+        }
+        for cmd in [
+            "git pull",
+            "echo git push",
+            "git status; ls",
+            "ls 'git push'",
+        ] {
+            // "echo git push" is plain words for echo, but the segment still reads
+            // `echo git push`, which `git push*` does not match
+            assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn deny_rules_beat_session_grants() {
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("edit", Some("secrets/**"), Action::Deny),
+                    ("bash", Some("rm *"), Action::Deny),
+                ],
+                Action::Ask,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        let edit = |path: &str| {
+            req(
+                "edit",
+                json!({"path": path, "old_string": "a", "new_string": "b"}),
+            )
+        };
+        p.allow_always(&edit("a.rs"));
+        p.allow_always(&req("bash", json!({"command": "rm file"})));
+        p.allow_always(&edit("secrets/known.txt"));
+        assert_eq!(p.decide(&edit("b.rs")), Decision::Allow);
+        assert!(matches!(p.decide(&edit("secrets/k")), Decision::Deny(_)));
+        assert!(matches!(
+            p.decide(&edit("secrets/known.txt")),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            p.decide(&req("bash", json!({"command": "rm file"}))),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn file_grants_are_scoped_to_the_parent_directory() {
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        let edit = |path: &str| {
+            req(
+                "edit",
+                json!({"path": path, "old_string": "a", "new_string": "b"}),
+            )
+        };
+        let a = edit("src/util/a.rs");
+        assert_eq!(
+            p.always_scope(&a).as_deref(),
+            Some("`edit` on files under `src/util/`")
+        );
+        p.allow_always(&a);
+        for (r, want) in [
+            (edit("src/util/a.rs"), Decision::Allow),
+            (edit("src/util/other.rs"), Decision::Allow),
+            (edit("src/util/deep/er.rs"), Decision::Allow),
+            (edit("src/main.rs"), Decision::Ask),
+            (edit("src/utility/x.rs"), Decision::Ask),
+            (edit("x.rs"), Decision::Ask),
+            (
+                req("write", json!({"path": "src/util/a.rs", "content": ""})),
+                Decision::Ask,
+            ),
+        ] {
+            assert_eq!(p.decide(&r), want, "{}", r.summary);
+        }
+        // a file in the root grants the root's own files, not the whole tree
+        p.allow_always(&edit("top.rs"));
+        assert_eq!(p.decide(&edit("other.rs")), Decision::Allow);
+        assert_eq!(p.decide(&edit("src/main.rs")), Decision::Ask);
+        // a patch needs every file covered
+        let patch = |a: &str, b: &str| {
+            req(
+                "apply_patch",
+                json!({"patch": format!("--- a/{a}\n+++ b/{a}\n@@ -1 +1 @@\n-x\n+y\n--- a/{b}\n+++ b/{b}\n@@ -1 +1 @@\n-x\n+y\n")}),
+            )
+        };
+        p.allow_always(&patch("p/a.rs", "q/b.rs"));
+        assert_eq!(p.decide(&patch("p/1.rs", "q/2.rs")), Decision::Allow);
+        assert_eq!(p.decide(&patch("p/1.rs", "r/2.rs")), Decision::Ask);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_hide_a_protected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(root.join("secrets"), root.join("src/innocent")).unwrap();
+        std::os::unix::fs::symlink(root.join("secrets"), root.join("alias")).unwrap();
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("*", Some("secrets/**"), Action::Deny),
+                    ("edit", Some("src/**"), Action::Allow),
+                ],
+                Action::Ask,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        let on = |tool: &str, path: &str| {
+            describe(
+                tool,
+                &json!({"path": path, "old_string": "a", "new_string": "b", "content": ""}),
+                &root,
+            )
+        };
+        for (r, want_deny) in [
+            (on("read_file", "secrets/k"), true),
+            (on("read_file", "alias/k"), true),
+            (on("read_file", "src/innocent/k"), true),
+            (on("edit", "src/innocent/new.txt"), true), // does not exist yet
+            (on("edit", "alias/../src/innocent/k"), true),
+            (on("read_file", "src/a.rs"), false),
+        ] {
+            assert_eq!(
+                matches!(p.decide(&r), Decision::Deny(_)),
+                want_deny,
+                "{}",
+                r.summary
+            );
+        }
+        // an allow rule is not honoured when the real target is elsewhere
+        let p = Policy::new(
+            cfg(&[("edit", Some("src/**"), Action::Allow)], Action::Ask),
+            Mode::Normal,
+        )
+        .unwrap();
+        assert_eq!(p.decide(&on("edit", "src/innocent/k")), Decision::Ask);
+        assert_eq!(p.decide(&on("edit", "src/new.rs")), Decision::Allow);
     }
 
     #[test]
@@ -390,38 +811,49 @@ mod tests {
 
     #[test]
     fn allow_always_grants() {
+        let bash = |c: &str| req("bash", json!({"command": c}));
         let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
-        let cargo = req("bash", json!({"command": "cargo test"}));
+        let cargo = bash("cargo test --release");
         assert_eq!(p.decide(&cargo), Decision::Ask);
+        assert_eq!(
+            p.always_scope(&cargo).as_deref(),
+            Some("simple `cargo test ...` commands")
+        );
         p.allow_always(&cargo);
-        assert_eq!(
-            p.decide(&req("bash", json!({"command": "cargo build --release"}))),
-            Decision::Allow
-        );
-        assert_eq!(
-            p.decide(&req("bash", json!({"command": "cargo"}))),
-            Decision::Allow
-        );
-        assert_eq!(
-            p.decide(&req("bash", json!({"command": "make"}))),
-            Decision::Ask
-        );
-        let edit = req(
-            "edit",
-            json!({"path": "a", "old_string": "a", "new_string": "b"}),
-        );
-        p.allow_always(&edit);
-        assert_eq!(p.decide(&edit), Decision::Allow);
-        assert_eq!(
-            p.decide(&req("write", json!({"path": "a", "content": ""}))),
-            Decision::Ask
-        );
+        for (cmd, want) in [
+            ("cargo test", Decision::Allow),
+            ("cargo -q test -p x", Decision::Allow),
+            ("cargo build --release", Decision::Ask),
+            ("cargo", Decision::Ask),
+            ("make", Decision::Ask),
+            ("cargo test; rm x", Decision::Ask),
+            ("cargo test $(id)", Decision::Ask),
+            ("cargo test | sh", Decision::Ask),
+        ] {
+            assert_eq!(p.decide(&bash(cmd)), want, "{cmd}");
+        }
+        // no non-flag argument: the program alone
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        p.allow_always(&bash("ls -la"));
+        assert_eq!(p.decide(&bash("ls src")), Decision::Allow);
+        assert_eq!(p.decide(&bash("lsof")), Decision::Ask);
+        // compound commands are never granted
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        for cmd in ["cargo test; rm x", "ls | wc", "echo $(id)", "ls > f"] {
+            assert_eq!(p.always_scope(&bash(cmd)), None, "{cmd}");
+            p.allow_always(&bash(cmd));
+        }
+        assert_eq!(p.decide(&bash("cargo test")), Decision::Ask);
+        assert_eq!(p.decide(&bash("ls")), Decision::Ask);
+        // an odd program name is granted for that exact command only
+        p.allow_always(&bash("./x$y"));
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        p.allow_always(&bash("env FOO=1 make"));
+        assert_eq!(p.decide(&bash("env FOO=1 make")), Decision::Allow);
+        assert_eq!(p.decide(&bash("env FOO=2 make")), Decision::Ask);
         // a grant never lifts a hard deny
-        p.allow_always(&req("bash", json!({"command": "rm file"})));
-        assert!(matches!(
-            p.decide(&req("bash", json!({"command": "rm -rf /"}))),
-            Decision::Deny(_)
-        ));
+        p.allow_always(&bash("rm file"));
+        assert!(matches!(p.decide(&bash("rm -rf /")), Decision::Deny(_)));
     }
 
     #[test]

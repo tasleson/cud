@@ -5,15 +5,23 @@
 //! 1. Hard denies (writes into `.git`, writes outside the workspace, a short denylist of
 //!    destructive shell commands). Nothing overrides these, not even `--yes`.
 //! 2. Read-only mode refuses every write tool and the shell.
-//! 3. Session grants ("always") and then configured rules; the first match wins.
-//! 4. The tool's built-in default: read-only tools are allowed, everything else follows
+//! 3. Configured `deny` rules. They come before any allow, so no session grant or
+//!    earlier allow rule can unlock what the configuration forbids.
+//! 4. Session grants ("always"). They are narrow: a shell program and subcommand, or the
+//!    directory of the approved file.
+//! 5. The other configured rules, first match wins.
+//! 6. The tool's built-in default: read-only tools are allowed, everything else follows
 //!    `permissions.default` (itself `ask` unless configured).
-//! 5. `--yes` turns a remaining "ask" into "allow".
+//! 7. `--yes` turns a remaining "ask" into "allow".
+//!
+//! Allow rules and grants only ever apply to a *simple* shell command; see the `shell`
+//! module for what that means.
 
 mod gate;
 mod hard_deny;
 mod request;
 mod rules;
+mod shell;
 
 pub use gate::{Answer, PermissionGate, Prompter, UnavailablePrompter};
 pub use hard_deny::{bash_hard_deny, write_hard_deny};

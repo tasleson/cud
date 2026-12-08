@@ -2,13 +2,13 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use codeforme_core::{ToolContext, ToolGate, ToolRegistry};
+use codeforme_core::{CancellationToken, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
 use codeforme_tools::{
     Checkpoints, SandboxConfig, SandboxMode, SessionMeta, ToolEnv, registry_with_env,
 };
 use serde_json::Value;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -108,33 +108,99 @@ pub fn parse_answer(line: &str) -> Answer {
     }
 }
 
-pub fn format_question(req: &Request) -> String {
+/// The question shown for a call. `always` is what answering "always" would permit;
+/// when it is `None` that option is not offered.
+pub fn format_question(req: &Request, always: Option<&str>) -> String {
     let mut s = format!("\n? {}\n", req.summary);
     if let Some(p) = &req.preview {
         for l in p.lines() {
             s.push_str(&format!("    {l}\n"));
         }
     }
-    s.push_str("  Allow? [y]es / [n]o / [a]lways this session: ");
+    match always {
+        Some(scope) => s.push_str(&format!(
+            "  [a]lways would allow, for this session: {scope}\n  Allow? [y]es / [n]o / [a]lways: "
+        )),
+        None => s.push_str("  Allow? [y]es / [n]o: "),
+    }
     s
+}
+
+/// How often a pending prompt looks at the cancellation token.
+const PROMPT_POLL_MS: libc::c_int = 100;
+
+enum Reply {
+    Line(String),
+    Eof,
+    Cancelled,
+}
+
+/// Read a line from `fd` without ever blocking past a cancellation: wait with `poll` in
+/// short slices and check `cancel` between them. (A plain `read_line` on a blocking
+/// thread cannot be interrupted, and would then swallow the next line typed.)
+fn read_reply(fd: libc::c_int, cancel: &CancellationToken) -> Reply {
+    let mut bytes = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Reply::Cancelled;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pollfd and we pass a count of one.
+        let ready = unsafe { libc::poll(&mut pfd, 1, PROMPT_POLL_MS) };
+        if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Reply::Eof;
+        }
+        if ready <= 0 {
+            continue;
+        }
+        let mut byte = 0u8;
+        // SAFETY: reads at most one byte into a valid one-byte buffer.
+        let n = unsafe { libc::read(fd, (&raw mut byte).cast(), 1) };
+        match n {
+            0 => return Reply::Eof,
+            1 if byte == b'\n' => break,
+            1 => bytes.push(byte),
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return Reply::Eof,
+        }
+    }
+    Reply::Line(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[async_trait]
 impl Prompter for TtyPrompter {
-    async fn ask(&self, request: &Request) -> Answer {
-        let question = format_question(request);
-        tokio::task::spawn_blocking(move || {
+    async fn ask(
+        &self,
+        request: &Request,
+        always: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Answer {
+        let question = format_question(request, always);
+        let token = cancel.clone();
+        let reader = tokio::task::spawn_blocking(move || {
             let mut err = std::io::stderr().lock();
             let _ = err.write_all(question.as_bytes());
             let _ = err.flush();
-            let mut line = String::new();
-            match std::io::stdin().lock().read_line(&mut line) {
-                Ok(0) | Err(_) => Answer::No, // EOF: nobody answered
-                Ok(_) => parse_answer(&line),
+            drop(err);
+            read_reply(libc::STDIN_FILENO, &token)
+        });
+        // The reader notices the token within one poll slice and frees stdin.
+        let reply = tokio::select! {
+            r = reader => r.unwrap_or(Reply::Eof),
+            () = cancel.cancelled() => Reply::Cancelled,
+        };
+        match reply {
+            Reply::Line(l) => parse_answer(&l),
+            Reply::Eof => Answer::No, // nobody answered
+            Reply::Cancelled => {
+                eprintln!();
+                Answer::Cancelled
             }
-        })
-        .await
-        .unwrap_or(Answer::No)
+        }
     }
 }
 
@@ -166,11 +232,73 @@ mod tests {
             &json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
             Path::new("/ws"),
         );
-        let q = format_question(&req);
+        let q = format_question(&req, Some("`edit` on files directly in the workspace root"));
         assert!(
-            q.contains("? edit a.rs") && q.contains("    - x\n    + y\n") && q.contains("[a]lways"),
+            q.contains("? edit a.rs")
+                && q.contains("    - x\n    + y\n")
+                && q.contains("[a]lways would allow, for this session: `edit` on files directly")
+                && q.contains("[y]es / [n]o / [a]lways"),
             "{q}"
         );
+        let q = format_question(&req, None);
+        assert!(!q.contains("lways") && q.ends_with("[y]es / [n]o: "), "{q}");
+    }
+
+    fn pipe() -> (libc::c_int, libc::c_int) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe(2) writes.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    fn write_fd(fd: libc::c_int, bytes: &[u8]) {
+        // SAFETY: valid buffer and length.
+        assert_eq!(
+            unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) },
+            bytes.len() as isize
+        );
+    }
+
+    #[test]
+    fn reply_is_read_line_by_line_and_eof_is_reported() {
+        let (r, w) = pipe();
+        write_fd(w, b"yes\nsecond\n");
+        let token = CancellationToken::new();
+        assert!(matches!(read_reply(r, &token), Reply::Line(l) if l == "yes"));
+        assert!(matches!(read_reply(r, &token), Reply::Line(l) if l == "second"));
+        // SAFETY: closing descriptors we created.
+        unsafe { libc::close(w) };
+        assert!(matches!(read_reply(r, &token), Reply::Eof));
+        unsafe { libc::close(r) };
+    }
+
+    /// Ctrl-C while the question is open must end it quickly instead of waiting for Enter.
+    #[tokio::test]
+    async fn cancelling_a_pending_read_returns_promptly_and_leaves_input_alone() {
+        let (r, w) = pipe();
+        let token = CancellationToken::new();
+        let t = token.clone();
+        let reader = tokio::task::spawn_blocking(move || read_reply(r, &t));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let started = std::time::Instant::now();
+        token.cancel();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), reader)
+            .await
+            .expect("the reader must stop after cancellation")
+            .unwrap();
+        assert!(matches!(reply, Reply::Cancelled));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        // text typed afterwards was not swallowed by the abandoned reader
+        write_fd(w, b"later\n");
+        assert!(matches!(
+            read_reply(r, &CancellationToken::new()),
+            Reply::Line(l) if l == "later"
+        ));
+        // SAFETY: closing descriptors we created.
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
     }
 
     fn usage() -> TokenUsage {

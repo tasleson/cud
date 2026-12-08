@@ -51,7 +51,7 @@ pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolEr
     let rel = full.strip_prefix(&root).map_err(|_| outside())?;
     if rel
         .components()
-        .any(|c| matches!(c, Component::Normal(n) if n == GIT_DIR))
+        .any(|c| matches!(c, Component::Normal(n) if n.eq_ignore_ascii_case(GIT_DIR)))
     {
         return Err(ToolError::Denied(format!(
             "`{requested}` is inside .git, which the agent may not modify"
@@ -112,6 +112,9 @@ mod tests {
             (".git/hooks/pre-commit", false),
             ("sub/.git/x", false),
             (".gitignore", true),
+            // case-insensitive file systems reach .git under other spellings
+            (".GIT/config", false),
+            ("sub/.Git/x", false),
         ];
         for (req, ok) in cases {
             let r = resolve_for_write(&root, req);

@@ -1,5 +1,6 @@
 //! What a tool call is about, extracted from its JSON input.
 
+use codeforme_core::{PatchFile, normalize_patch, parse_patch};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
@@ -49,6 +50,10 @@ pub struct Request {
     /// Workspace-relative paths the call touches (lexically normalized; may start with
     /// `..` when the call escapes the workspace).
     pub paths: Vec<String>,
+    /// The same paths with symlinks resolved (the deepest existing ancestor is
+    /// canonicalized), relative to the canonical workspace root. Rules and hard denies
+    /// look at both forms, so a symlink cannot hide a protected path.
+    pub canonical_paths: Vec<String>,
     /// The shell command, for bash.
     pub command: Option<String>,
     /// One line for the prompt.
@@ -73,11 +78,65 @@ fn relativize(root: &Path, requested: &str) -> String {
             other => out.push(other.as_os_str()),
         }
     }
-    match out.strip_prefix(root) {
+    relative_to(root, &out)
+}
+
+fn relative_to(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
         Ok(rel) => rel.to_string_lossy().into_owned(),
         // outside the root: keep it visibly outside
-        Err(_) => format!("../{}", out.to_string_lossy().trim_start_matches('/')),
+        Err(_) => format!("../{}", path.to_string_lossy().trim_start_matches('/')),
     }
+}
+
+/// Resolve symlinks in the part of `path` that exists; the rest (not created yet) is
+/// appended lexically. `..` after a resolved component steps to its real parent.
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    let mut cur = PathBuf::new();
+    let mut missing = false;
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(n) if !missing => {
+                let cand = cur.join(n);
+                match std::fs::symlink_metadata(&cand).and_then(|_| cand.canonicalize()) {
+                    Ok(real) => cur = real,
+                    Err(_) => {
+                        missing = true;
+                        cur = cand;
+                    }
+                }
+            }
+            other => cur.push(other.as_os_str()),
+        }
+    }
+    cur
+}
+
+/// Workspace-relative form of `requested` after symlink resolution.
+fn canonical_relative(root_canon: &Path, root: &Path, requested: &str) -> String {
+    relative_to(root_canon, &canonicalize_lossy(&root.join(requested)))
+}
+
+/// Make text safe to show on a terminal prompt: control characters (including ESC and
+/// `\r`, which could rewrite what the user sees) and bidi overrides become `\xNN`/`\u{..}`.
+/// `keep_whitespace` leaves `\n` and `\t` alone, for multi-line previews.
+pub fn escape_control(s: &str, keep_whitespace: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' if keep_whitespace => out.push(c),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn clip(s: &str) -> String {
@@ -89,7 +148,7 @@ fn clip(s: &str) -> String {
 
 fn prefixed(prefix: char, text: &str, out: &mut Vec<String>) {
     for l in text.lines() {
-        out.push(format!("{prefix} {}", clip(l)));
+        out.push(format!("{prefix} {}", escape_control(&clip(l), true)));
     }
 }
 
@@ -105,39 +164,55 @@ fn finish_preview(mut lines: Vec<String>) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Paths named in a unified diff's headers.
-fn patch_paths(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let rest = line
-            .strip_prefix("+++ ")
-            .or_else(|| line.strip_prefix("--- "))
-            .or_else(|| line.strip_prefix("rename from "))
-            .or_else(|| line.strip_prefix("rename to "));
-        let Some(rest) = rest else { continue };
-        // drop a trailing timestamp ("path\t2024-...")
-        let rest = rest.split('\t').next().unwrap_or(rest).trim();
-        if rest == "/dev/null" || rest.is_empty() {
-            continue;
+/// Paths a patch touches, from the same parser `apply_patch` uses. When the patch does
+/// not parse (the tool will refuse it) the header lines are scanned so the prompt and the
+/// hard denies still see every path it names.
+fn patch_paths(patch: &str, root: &Path) -> Vec<String> {
+    let patch = normalize_patch(patch);
+    let mut paths: Vec<String> = Vec::new();
+    let mut add = |p: &str| {
+        if !paths.iter().any(|q| q == p) {
+            paths.push(p.to_string());
         }
-        let rest = if line.starts_with("rename") {
-            rest
-        } else {
-            rest.strip_prefix("a/")
-                .or_else(|| rest.strip_prefix("b/"))
-                .unwrap_or(rest)
-        };
-        if !paths.iter().any(|p| p == rest) {
-            paths.push(rest.to_string());
+    };
+    match parse_patch(&patch, root) {
+        Ok(files) => files.iter().flat_map(PatchFile::paths).for_each(&mut add),
+        Err(_) => {
+            for line in patch.lines() {
+                let Some(rest) = ["+++ ", "--- ", "rename from ", "rename to ", "diff --git "]
+                    .iter()
+                    .find_map(|p| line.strip_prefix(p))
+                else {
+                    continue;
+                };
+                for word in rest.split('\t').next().unwrap_or(rest).split_whitespace() {
+                    let word = word.strip_prefix("a/").or_else(|| word.strip_prefix("b/"));
+                    if let Some(w) = word.filter(|w| *w != "dev/null") {
+                        add(w);
+                    }
+                }
+            }
         }
     }
     paths
+}
+
+/// The command as the prompt shows it: every line, numbered, never clipped.
+fn numbered(command: &str) -> String {
+    command
+        .lines()
+        .enumerate()
+        .map(|(i, l)| format!("{:>3}  {}", i + 1, escape_control(l, true)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Build the [`Request`] for a call. Never fails: malformed input yields a request with
 /// what could be extracted (the tool itself will reject the input afterwards).
 pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
     let str_field = |k: &str| input.get(k).and_then(Value::as_str);
+    // text from the model that ends up in the one-line summary
+    let shown = |k: &str| escape_control(str_field(k).unwrap_or("?"), false);
     let mut raw_paths: Vec<String> = Vec::new();
     for key in ["path", "other_path"] {
         if let Some(p) = str_field(key) {
@@ -146,6 +221,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
     }
     let mut preview_lines = Vec::new();
     let mut command = None;
+    let mut full_preview = None;
     let summary = match tool {
         "edit" => {
             prefixed(
@@ -158,7 +234,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
                 str_field("new_string").unwrap_or(""),
                 &mut preview_lines,
             );
-            format!("edit {}", str_field("path").unwrap_or("?"))
+            format!("edit {}", shown("path"))
         }
         "multi_edit" => {
             let edits = input.get("edits").and_then(Value::as_array);
@@ -177,41 +253,57 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
             }
             format!(
                 "multi_edit {} ({} edits)",
-                str_field("path").unwrap_or("?"),
+                shown("path"),
                 edits.map_or(0, Vec::len)
             )
         }
         "write" => {
             let content = str_field("content").unwrap_or("");
             prefixed('+', content, &mut preview_lines);
-            format!(
-                "write {} ({} bytes)",
-                str_field("path").unwrap_or("?"),
-                content.len()
-            )
+            format!("write {} ({} bytes)", shown("path"), content.len())
         }
         "apply_patch" => {
             let patch = str_field("patch").unwrap_or("");
-            raw_paths = patch_paths(patch);
-            preview_lines.extend(patch.lines().map(clip));
-            format!("apply_patch to {}", raw_paths.join(", "))
+            raw_paths = patch_paths(patch, root);
+            preview_lines.extend(patch.lines().map(|l| escape_control(&clip(l), true)));
+            format!(
+                "apply_patch to {}",
+                escape_control(&raw_paths.join(", "), false)
+            )
         }
         "bash" => {
             command = str_field("command").map(str::to_string);
-            format!("bash: {}", command.as_deref().unwrap_or("?"))
+            let cmd = command.as_deref().unwrap_or("?");
+            let first = cmd.lines().next().unwrap_or("");
+            match cmd.lines().count() {
+                0 | 1 => format!("bash: {}", escape_control(first, false)),
+                n => {
+                    full_preview = Some(numbered(cmd));
+                    format!(
+                        "bash: {} (+{} more lines)",
+                        escape_control(first, false),
+                        n - 1
+                    )
+                }
+            }
         }
         _ => match str_field("path") {
-            Some(p) => format!("{tool} {p}"),
-            None => tool.to_string(),
+            Some(_) => format!("{} {}", escape_control(tool, false), shown("path")),
+            None => escape_control(tool, false),
         },
     };
+    let canon_root = canonicalize_lossy(root);
     Request {
         tool: tool.to_string(),
         class: classify(tool),
         paths: raw_paths.iter().map(|p| relativize(root, p)).collect(),
+        canonical_paths: raw_paths
+            .iter()
+            .map(|p| canonical_relative(&canon_root, root, p))
+            .collect(),
         command,
         summary,
-        preview: finish_preview(preview_lines),
+        preview: full_preview.or_else(|| finish_preview(preview_lines)),
     }
 }
 
@@ -270,7 +362,7 @@ mod tests {
             ("git_status", json!({}), vec![], None, "git_status"),
             (
                 "apply_patch",
-                json!({"patch": "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new/y.rs\n@@ -0,0 +1 @@\n+z\n"}),
+                json!({"patch": "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/new/y.rs b/new/y.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new/y.rs\n@@ -0,0 +1 @@\n+z\n"}),
                 vec!["x.rs", "new/y.rs"],
                 None,
                 "apply_patch to x.rs, new/y.rs",
@@ -291,6 +383,76 @@ mod tests {
         let big = "l\n".repeat(100);
         let r = describe("write", &json!({"path": "a", "content": big}), root);
         assert!(r.preview.unwrap().ends_with("... 70 more lines"));
+    }
+
+    #[test]
+    fn prompt_text_cannot_spoof_the_terminal() {
+        let root = Path::new("/ws");
+        let esc = |s: &str, keep| escape_control(s, keep);
+        assert_eq!(
+            esc("a\x1b[2Kb\rc\u{85}d\u{7f}", false),
+            "a\\x1b[2Kb\\x0dc\\x85d\\x7f"
+        );
+        assert_eq!(esc("a\n\tb", true), "a\n\tb");
+        assert_eq!(esc("a\nb", false), "a\\x0ab");
+        assert_eq!(esc("x\u{202e}y", true), "x\\u{202e}y");
+        for (tool, input) in [
+            (
+                "edit",
+                json!({"path": "a\x1b[2K.rs", "old_string": "o\rk\x1b[0m", "new_string": "n\u{9b}"}),
+            ),
+            ("write", json!({"path": "a\rb", "content": "c\x1bd"})),
+            ("bash", json!({"command": "echo hi\r\x1b[31m fake"})),
+            ("bash", json!({"command": "echo a\n\x1b[2J\necho b"})),
+            (
+                "apply_patch",
+                json!({"patch": "--- a/x\x1by\n+++ b/x\x1by\n@@ -1 +1 @@\n-a\r\n+b\x1b\n"}),
+            ),
+            ("mystery\x1b", json!({"path": "p\x1b"})),
+        ] {
+            let r = describe(tool, &input, root);
+            let text = format!("{}\n{}", r.summary, r.preview.clone().unwrap_or_default());
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "{tool}: {text:?}"
+            );
+            assert!(!r.summary.contains('\n'), "{tool}: {:?}", r.summary);
+        }
+    }
+
+    #[test]
+    fn multi_line_bash_is_shown_in_full_with_line_numbers() {
+        let cmd: String =
+            (1..=50).map(|i| format!("echo {i}\n")).collect::<String>() + &"x".repeat(300);
+        let r = describe("bash", &json!({"command": cmd}), Path::new("/ws"));
+        assert_eq!(r.summary, "bash: echo 1 (+50 more lines)");
+        let preview = r.preview.unwrap();
+        assert_eq!(preview.lines().count(), 51);
+        assert!(
+            preview.starts_with("  1  echo 1\n  2  echo 2\n"),
+            "{preview}"
+        );
+        assert!(preview.ends_with(&format!(" 51  {}", "x".repeat(300))));
+        // a one-line command needs no preview
+        let r = describe("bash", &json!({"command": "ls"}), Path::new("/ws"));
+        assert_eq!((r.summary.as_str(), r.preview), ("bash: ls", None));
+    }
+
+    #[test]
+    fn patch_paths_include_header_only_changes() {
+        let patch = "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\n\
+                     diff --git a/old.txt b/new.txt\nrename from old.txt\nrename to new.txt\n";
+        let r = describe("apply_patch", &json!({"patch": patch}), Path::new("/ws"));
+        assert_eq!(r.paths, ["empty.txt", "old.txt", "new.txt"]);
+        // an unparsable patch still reports the paths its headers name
+        let r = describe(
+            "apply_patch",
+            &json!({"patch": "--- a/.git/x\n+++ b/.git/x\n@@ garbage"}),
+            Path::new("/ws"),
+        );
+        assert_eq!(r.paths, [".git/x"]);
     }
 
     #[test]

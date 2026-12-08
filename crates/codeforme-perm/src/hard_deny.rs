@@ -5,20 +5,26 @@
 //! always be written to get around a pattern list. Real isolation needs an OS sandbox.
 
 use crate::request::{Request, ToolClass};
+use crate::shell;
 use regex::RegexSet;
 use std::sync::LazyLock;
 
 const GIT_DIR: &str = ".git";
 
-/// Patterns matched against the whole command string.
+/// A root, home directory or `$HOME` as the target of a destructive command (after
+/// [`normalize`]: quotes gone, `//` and `/.` folded to `/`).
+const DANGEROUS_ROOT: &str = r"(/\*?|~/?\*?|\$HOME/?\*?|\$\{HOME\}/?\*?)";
+
+/// Patterns matched against each command segment, normalized to single-space-joined words.
 const BASH_DENY: &[(&str, &str)] = &[
     (
-        r"\brm\s+(-[a-zA-Z]*\s+|--[a-z-]+\s+)*(/|/\*|~|~/|\$HOME|\$\{HOME\})(\s|$|;|&|\|)",
+        // flags may come before or after the target (`rm / -rf`)
+        r#"\brm\s+(\S+\s+)*DANGEROUS_ROOT([\s)"'`;&|]|$)"#,
         "removes the root or home directory",
     ),
     (r"\brm\s+.*--no-preserve-root", "rm --no-preserve-root"),
     (
-        r"\bgit\s+push\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+\S)",
+        r"\bgit\s+push\b.*(\s--force\b|\s-[a-zA-Z]*f[a-zA-Z]*\b|\s\+\S)",
         "force push",
     ),
     (r"\bmkfs(\.\w+)?\b", "formats a file system"),
@@ -33,30 +39,82 @@ const BASH_DENY: &[(&str, &str)] = &[
         r"\bchown\s+(-\w+\s+)*\S+\s+/(\s|$)",
         "changes ownership of /",
     ),
+    (
+        r"\bfind\s+(\S+\s+)*DANGEROUS_ROOT\s(.*\s)?-delete\b",
+        "deletes everything under the root or home directory",
+    ),
 ];
 
-static BASH_SET: LazyLock<RegexSet> =
-    LazyLock::new(|| RegexSet::new(BASH_DENY.iter().map(|(p, _)| *p)).expect("valid denylist"));
+static BASH_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(
+        BASH_DENY
+            .iter()
+            .map(|(p, _)| p.replace("DANGEROUS_ROOT", DANGEROUS_ROOT)),
+    )
+    .expect("valid denylist")
+});
 
-/// `Some(reason)` when `command` matches the destructive-command denylist.
-pub fn bash_hard_deny(command: &str) -> Option<&'static str> {
-    BASH_SET
-        .matches(command)
-        .iter()
-        .next()
-        .map(|i| BASH_DENY[i].1)
+/// Fold the spellings of one path together so patterns see `/` for `//`, `/.` and `/./`.
+fn normalize_path_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut prev_slash = false;
+    for c in word.chars() {
+        if c == '/' && prev_slash {
+            continue;
+        }
+        prev_slash = c == '/';
+        out.push(c);
+    }
+    loop {
+        if out.len() > 1 && out.ends_with("/.") {
+            out.truncate(out.len() - 1);
+        } else if out.contains("/./") {
+            out = out.replace("/./", "/");
+        } else {
+            return out;
+        }
+    }
 }
 
-/// `Some(reason)` for write requests that touch `.git` or leave the workspace.
+/// Words with quotes already removed by the lexer; `--` dropped, paths normalized.
+fn normalize(words: &[String]) -> String {
+    words
+        .iter()
+        .filter(|w| *w != "--")
+        .map(|w| normalize_path_word(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn matching_reason(text: &str) -> Option<&'static str> {
+    BASH_SET.matches(text).iter().next().map(|i| BASH_DENY[i].1)
+}
+
+/// `Some(reason)` when `command` (or any command in it, including the script of
+/// `bash -c`/`eval`) matches the destructive-command denylist.
+pub fn bash_hard_deny(command: &str) -> Option<&'static str> {
+    let by_segment = shell::parse(command).ok().and_then(|parsed| {
+        parsed
+            .segments
+            .iter()
+            .find_map(|words| matching_reason(&normalize(words)))
+    });
+    // The raw string still catches what the lexer splits apart (a fork bomb) or hides
+    // (substitution inside double quotes), and anything it could not parse.
+    by_segment.or_else(|| matching_reason(command))
+}
+
+/// `Some(reason)` for write requests that touch `.git` or leave the workspace. Both the
+/// lexical and the symlink-resolved form of each path are checked.
 pub fn write_hard_deny(req: &Request) -> Option<String> {
     if req.class != ToolClass::Write {
         return None;
     }
-    for p in &req.paths {
+    for p in req.paths.iter().chain(&req.canonical_paths) {
         if p == ".." || p.starts_with("../") {
             return Some(format!("`{p}` is outside the workspace"));
         }
-        if p.split('/').any(|c| c == GIT_DIR) {
+        if p.split('/').any(|c| c.eq_ignore_ascii_case(GIT_DIR)) {
             return Some(format!(
                 "`{p}` is inside .git, which the agent may not modify"
             ));
@@ -88,6 +146,39 @@ mod tests {
             "echo x > /dev/sda",
             ":(){ :|:& };:",
             "chmod -R 777 /",
+            // spellings of the same targets
+            "rm -rf -- /",
+            "rm -rf ~/*",
+            "rm -rf $HOME/*",
+            "rm -rf \"$HOME\"",
+            "rm -rf '/'",
+            "rm -rf //",
+            "rm -rf /.",
+            "rm -rf /./",
+            "rm -r -f '~'/ ; true",
+            "rm / -rf",
+            "git push -fu",
+            "git push -uf origin x",
+            "git push --force-with-lease",
+            "git push --force-if-includes",
+            "find / -delete",
+            "find ~ -name x -delete",
+            "find $HOME -delete",
+            // inside other commands, wrappers and nested shells
+            "echo hi; rm -rf \"$HOME\"",
+            "ls && git push -f",
+            "sudo rm -rf /",
+            "FOO=1 rm -rf /",
+            "bash -c 'rm -rf /'",
+            "sh -c \"cd x; git push --force\"",
+            "bash -lc 'echo ok; mkfs.ext4 /dev/sda1'",
+            "eval rm -rf /",
+            "eval 'git push -f'",
+            "bash -c \"bash -c 'rm -rf /'\"",
+            "echo \"$(rm -rf /)\"",
+            "echo `rm -rf /`",
+            "(rm -rf /)",
+            "rm -rf 'unterminated /",
         ];
         let allowed = [
             "rm -rf target",
@@ -102,6 +193,16 @@ mod tests {
             "echo mkfsx",
             "ls /",
             "grep -rf patterns /usr",
+            "rm -rf /tmp//foo",
+            "rm -rf ./",
+            "rm -rf ~/.cache/x",
+            "rm -rf $HOME/.cache/x",
+            "git push -u origin feature-f",
+            "git push --follow-tags",
+            "find . -name '*.o' -delete",
+            "find /var/log -name x",
+            "bash -c 'ls /'",
+            "echo hi; git push origin main",
         ];
         for c in denied {
             assert!(bash_hard_deny(c).is_some(), "should deny: {c}");
@@ -129,6 +230,10 @@ mod tests {
             ("/etc/x", true),
             ("/ws/.git/HEAD", true),
             ("/ws/ok.rs", false),
+            (".GIT/config", true),
+            ("sub/.Git/hooks/x", true),
+            (".gIt", true),
+            (".github/x", false),
         ] {
             let req = describe("write", &json!({"path": path, "content": ""}), root);
             assert_eq!(write_hard_deny(&req).is_some(), denied, "{path}");

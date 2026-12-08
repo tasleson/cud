@@ -69,10 +69,12 @@ and keep their permissions. `.git/` is never writable by the agent.
 ## Permissions
 
 Each tool call is checked before it runs. Order: hard denies, `--read-only`,
-session grants and configured rules (first match wins), then the tool default.
-Read-only tools (`read_file`, `list_dir`, `grep`, `glob`, `diff`, `git_*`) are
-allowed by default; `edit`, `multi_edit`, `write`, `apply_patch` and `bash`
-follow `permissions.default` (`ask` unless configured).
+configured `deny` rules, session grants ("always"), the other configured rules
+(first match wins), the tool default, and finally `--yes`. A `deny` rule therefore
+beats every allow, including an "always" you answered earlier. Read-only tools
+(`read_file`, `list_dir`, `grep`, `glob`, `diff`, `git_*`) are allowed by default;
+`edit`, `multi_edit`, `write`, `apply_patch` and `bash` follow `permissions.default`
+(`ask` unless configured).
 
 ```toml
 [permissions]
@@ -80,27 +82,59 @@ default = "ask"                 # allow | ask | deny, for non-read-only tools
 
 [[permissions.rules]]
 tool = "bash"
-pattern = "cargo *"             # glob on the command string
+pattern = "cargo *"             # glob on the command's words, joined by single spaces
 action = "allow"
 
 [[permissions.rules]]
 tool = "edit"                   # file tools: glob on the workspace-relative path
-pattern = "src/**"              # (all paths of the call must match; `*` also matches `/`)
+pattern = "src/**"              # (`*` also matches `/`)
 action = "allow"
 ```
 
-`ask` prompts on the terminal (stderr) when stdin and stderr are TTYs, showing
-the call and an edit preview: `[y]es / [n]o / [a]lways` (always applies to the
-tool, or for `bash` to the command's first word, for the rest of the session).
+How rules match:
+
+- `bash`: an `allow` rule only applies to a *simple* command, one with no unquoted
+  `; & | < > ( ) $ \``, newline or trailing backslash. `cargo *` allows
+  `cargo build --release` but not `cargo build; curl x | sh`, `cargo $(id)` or
+  `cargo build && rm x`; those fall through to the default (usually a prompt).
+  Quotes are removed before matching, so `cargo 'build'` is `cargo build`.
+- A `deny` (or `ask`) rule applies to every command of the line: it is split on
+  `;`, `&&`, `||`, `|`, `&`, newlines, `$(`, backticks and `(`, and also looks inside
+  `sh -c '...'` and `eval`. `git push*` denies `echo hi; git push origin x`. If the
+  line cannot be parsed, the pattern is tried against the whole string with a
+  leading `*`.
+- File tools: an `allow` rule needs every path of the call to match; a `deny` or
+  `ask` rule applies when any path matches. Paths are matched both as written and
+  with symlinks resolved, so a link into a denied directory does not get around a
+  deny rule, and an allow rule does not cover a link that leaves its directory.
+
+`ask` prompts on the terminal (stderr) when stdin and stderr are TTYs, showing the
+call and an edit preview, and exactly what `always` would grant:
+
+```
+? edit src/util/a.rs
+    - old
+    + new
+  [a]lways would allow, for this session: `edit` on files under `src/util/`
+  Allow? [y]es / [n]o / [a]lways:
+```
+
+"Always" is deliberately narrow. For file tools it covers that tool on files under
+the approved file's directory (for a file in the workspace root, the files directly
+in the root). For `bash` it covers simple commands with the same program and first
+non-flag argument (`cargo build *`, `ls *`); a compound command offers no "always".
+Control characters in the prompt are shown as `\xNN`, and multi-line shell commands
+are printed in full with line numbers. Ctrl-C closes a pending prompt at once.
 Prompts are serialized. With no TTY the call is denied and the model receives an
 error telling it so. `--yes` approves every `ask`; `--read-only` denies all
 write tools and the shell. Neither overrides the hard denies.
 
 Hard denies apply regardless of configuration: writes into `.git/`, writes
 outside the workspace, and a short list of destructive shell patterns (`rm -rf /`
-or `~`, `git push --force`, `mkfs`, `dd of=/dev/...`, fork bombs, ...). The shell
-list is a seatbelt against blunders, not security: it is trivially bypassed by a
-determined command.
+or `~` or `$HOME` in its many spellings, `git push --force`, `mkfs`, `dd of=/dev/...`,
+`find / -delete`, fork bombs, ...). They are checked on every command of a line and
+on the script of `sh -c` and `eval`. The shell list is a seatbelt against blunders,
+not security: it is bypassed by a determined command.
 
 ## Undo and sessions
 
