@@ -43,6 +43,8 @@ pub struct Options {
     pub no_references: bool,
     /// Never answer `shutdown`.
     pub ignore_shutdown: bool,
+    /// Never publish diagnostics.
+    pub silent: bool,
 }
 
 fn is_word(c: char) -> bool {
@@ -129,7 +131,7 @@ impl State {
     }
 
     fn publish(&self, uri: &str) {
-        if self.opts.pull_diagnostics {
+        if self.opts.pull_diagnostics || self.opts.silent {
             return;
         }
         let items = self.diagnostics(self.docs.get(uri).map_or("", String::as_str));

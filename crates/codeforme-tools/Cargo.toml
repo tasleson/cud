@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 codeforme-core.workspace = true
 codeforme-lint.workspace = true
+codeforme-lsp.workspace = true
 async-trait.workspace = true
 diffy.workspace = true
 directories.workspace = true
@@ -44,3 +45,7 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 landlock.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+# The scripted server the LSP tool tests talk to.
+codeforme-lsp = { workspace = true, features = ["testing"] }

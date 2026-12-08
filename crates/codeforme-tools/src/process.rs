@@ -218,10 +218,19 @@ pub(crate) fn spawn(
     spec: &Spec<'_>,
     sandbox: Prepared,
 ) -> std::io::Result<(tokio::process::Child, Option<String>)> {
+    spawn_with_stdin(spec, sandbox, Stdio::null())
+}
+
+/// [`spawn`] with a choice of standard input: a language server talks over a pipe.
+pub(crate) fn spawn_with_stdin(
+    spec: &Spec<'_>,
+    sandbox: Prepared,
+    stdin: Stdio,
+) -> std::io::Result<(tokio::process::Child, Option<String>)> {
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args)
         .current_dir(spec.cwd)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

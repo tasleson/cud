@@ -22,6 +22,7 @@ mod limits;
 mod lint;
 mod list_dir;
 mod lock;
+mod lsp;
 mod outline;
 mod path;
 mod process;
@@ -43,6 +44,7 @@ pub use apply_patch::ApplyPatch;
 pub use audit_dependencies::AuditDependencies;
 pub use bash::Bash;
 pub use code_metrics::CodeMetrics;
+pub use codeforme_lsp::kill_all_servers as kill_language_servers;
 pub use conversation::{
     CONVERSATION_FILE, ConversationStats, ConversationWriter, LoadedConversation, UndoNote,
     user_turn,
@@ -63,6 +65,11 @@ pub use grep::Grep;
 pub use lint::Lint;
 pub use list_dir::ListDir;
 pub use lock::{LOCK_FILE, SessionLock};
+pub use lsp::{
+    DEFAULT_INDEX_WAIT_SECS as LSP_DEFAULT_INDEX_WAIT_SECS,
+    DEFAULT_TIMEOUT_SECS as LSP_DEFAULT_TIMEOUT_SECS, Lsp, LspConfig,
+    ServerEntry as LspServerEntry,
+};
 pub use outline::Outline;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
@@ -83,14 +90,28 @@ pub fn builtin_registry() -> ToolRegistry {
     registry_with_env(ToolEnv::detached(), SandboxConfig::default())
 }
 
-/// Registry whose tools share `env` (read tracking, locks, checkpoint recorder).
+/// Registry whose tools share `env` (read tracking, locks, checkpoint recorder), with the
+/// default language servers.
 pub fn registry_with_env(env: Arc<ToolEnv>, sandbox: SandboxConfig) -> ToolRegistry {
+    let lsp = Lsp::new(env.clone(), sandbox.clone(), LspConfig::default());
+    registry_with_lsp(env, sandbox, &lsp)
+}
+
+/// [`registry_with_env`] with the language server tools on `lsp`, which the caller keeps
+/// to shut the servers down when the session ends.
+pub fn registry_with_lsp(env: Arc<ToolEnv>, sandbox: SandboxConfig, lsp: &Lsp) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    register_builtin(&mut registry, &env, sandbox);
+    register_builtin(&mut registry, &env, sandbox, lsp);
     registry
 }
 
-pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox: SandboxConfig) {
+pub fn register_builtin(
+    registry: &mut ToolRegistry,
+    env: &Arc<ToolEnv>,
+    sandbox: SandboxConfig,
+    lsp: &Lsp,
+) {
+    lsp.register(registry);
     registry
         .register(ReadFile::new(env.clone()))
         .register(ListDir)
@@ -150,6 +171,10 @@ mod tests {
                 "grep",
                 "lint",
                 "list_dir",
+                "lsp_definition",
+                "lsp_diagnostics",
+                "lsp_hover",
+                "lsp_references",
                 "multi_edit",
                 "outline",
                 "read_file",

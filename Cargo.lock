@@ -443,6 +443,7 @@ dependencies = [
  "async-trait",
  "codeforme-core",
  "codeforme-lint",
+ "codeforme-lsp",
  "diffy",
  "directories",
  "duplihere",

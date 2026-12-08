@@ -28,4 +28,6 @@ pub use server::{Capabilities, Server, Synced, Timeouts, kill_all_servers, locat
 pub use spec::{ServerEntry, ServerSpec, builtin_specs, find_root, merge_specs};
 pub use uri::{path_to_uri, uri_to_path};
 
-pub use lsp_types::{Diagnostic, DiagnosticSeverity, Location, Position, Range, Uri};
+pub use lsp_types::{
+    Diagnostic, DiagnosticSeverity, Location, NumberOrString, Position, Range, Uri,
+};
