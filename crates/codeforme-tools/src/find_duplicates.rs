@@ -10,7 +10,7 @@ use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use duplihere::{Config, DEFAULT_MIN_LINES, Duplicate, Report};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_RESULTS: usize = 20;
 pub const MAX_MAX_RESULTS: usize = 200;
@@ -18,6 +18,10 @@ pub const MAX_MAX_RESULTS: usize = 200;
 const SNIPPET_LINES: usize = 6;
 /// Longest snippet line shown, in characters.
 const SNIPPET_LINE_CHARS: usize = 120;
+/// Most files one scan takes; `duplihere` holds every line in memory.
+const MAX_FILES: usize = 5000;
+/// Most bytes of text one scan takes.
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Locations listed per group before the rest is summarized.
 const MAX_LOCATIONS: usize = 8;
 
@@ -55,11 +59,11 @@ impl Tool for FindDuplicates {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File or directory to scan, relative to the workspace root (default: the root)."},
-                "include": {"type": "array", "items": {"type": "string"}, "description": "Only scan files matching these globs, e.g. [\"*.rs\"]."},
-                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files matching these globs, e.g. [\"tests/**\"]."},
+                "include": {"type": "array", "items": {"type": "string"}, "description": "Only scan files matching these globs, e.g. [\"*.rs\"]. Gitignore-style, relative to `path`: a pattern with a `/` is anchored there, one without matches at any depth."},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files matching these globs, e.g. [\"tests/**\"] (the `tests` directory directly under `path`; use \"**/tests/**\" for any depth)."},
                 "min_lines": {"type": "integer", "minimum": 1, "description": format!("Shortest duplicate to report, in lines (default {DEFAULT_MIN_LINES}).")},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": MAX_MAX_RESULTS, "description": format!("Maximum duplicate groups to list (default {DEFAULT_MAX_RESULTS}).")},
-                "snippets": {"type": "boolean", "description": "Show the first lines of the first occurrence of each group."}
+                "snippets": {"type": "boolean", "description": "Show the first lines of the first occurrence of each group. The code is printed verbatim, so it may include secrets; leave it off unless you need to see the code."}
             },
             "additionalProperties": false
         })
@@ -102,12 +106,32 @@ fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<Str
     if files.is_empty() {
         return Ok("no files to scan\n".into());
     }
+    check_budget(&files, MAX_FILES, MAX_TOTAL_BYTES)?;
     let report = duplihere::find_duplicates(files, &cfg)
         .map_err(|e| ToolError::Failed(format!("duplicate scan failed: {e}")))?;
     Ok(cap_output(
         render(&report, root, limit, input.snippets),
         "lower max_results or narrow path",
     ))
+}
+
+/// Refuse a scan too big to hold in memory, with advice to narrow it.
+fn check_budget(files: &[PathBuf], max_files: usize, max_bytes: u64) -> Result<(), ToolError> {
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    if files.len() > max_files || bytes > max_bytes {
+        return Err(ToolError::InvalidInput(format!(
+            "{} files, {} MiB of text is too much to compare at once (limit {max_files} files, {} MiB); \
+             narrow the path or use include/exclude",
+            files.len(),
+            bytes >> 20,
+            max_bytes >> 20,
+        )));
+    }
+    Ok(())
 }
 
 /// Lines that would disappear if every group were reduced to one copy.
@@ -248,6 +272,44 @@ mod tests {
         assert!(out.contains("scanned 2 files"), "{out}");
         let out = run(&f, json!({"path": "a.rs"})).await.unwrap();
         assert!(out.contains("scanned 1 file,"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn globs_are_relative_to_path_and_anchored_when_they_contain_a_slash() {
+        let f = Fixture::new(&[
+            ("tests/a.rs", &block("a", 8)),
+            ("src/b.rs", &block("b", 8)),
+            ("src/tests/c.rs", &block("c", 8)),
+        ]);
+        // `tests/**` is the top-level directory only
+        let out = run(&f, json!({"exclude": ["tests/**"]})).await.unwrap();
+        assert!(out.contains("scanned 2 files"), "{out}");
+        assert!(!out.contains("tests/a.rs"), "{out}");
+        assert!(out.contains("src/tests/c.rs"), "{out}");
+        // relative to `path`, not to the workspace root
+        let out = run(&f, json!({"path": "src", "exclude": ["tests/**"]}))
+            .await
+            .unwrap();
+        assert!(out.contains("scanned 1 file,"), "{out}");
+        let out = run(&f, json!({"exclude": ["**/tests/**"]})).await.unwrap();
+        assert!(out.contains("scanned 1 file,"), "{out}");
+    }
+
+    #[test]
+    fn oversized_scans_are_refused_with_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.txt"));
+                std::fs::write(&p, "x".repeat(2 << 20)).unwrap();
+                p
+            })
+            .collect();
+        assert!(check_budget(&files, 3, 6 << 20).is_ok());
+        for (max_files, max_bytes) in [(2, u64::MAX), (3, 5 << 20)] {
+            let err = check_budget(&files, max_files, max_bytes).unwrap_err();
+            assert!(err.to_string().contains("narrow the path"), "{err}");
+        }
     }
 
     #[tokio::test]
