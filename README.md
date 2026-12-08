@@ -101,3 +101,22 @@ CODEFORME_LIVE_OPENAI_BASE_URL=http://localhost:1234/v1 \
 CODEFORME_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
   cargo test -p codeforme-cli --test live_openai -- --ignored --nocapture
 ```
+
+## Roadmap
+
+1. **Core loop and accounting** (done). Agent loop, Anthropic and
+   OpenAI-compatible providers, token and cost ledger with budgets and
+   estimates, `read_file` / `list_dir`, headless `codeforme run`.
+2. **Core tools and safety.** In-process search (grep via the ripgrep crates,
+   glob/find via `ignore`), edit, multi-edit, apply-patch, write, diff, and git
+   status/diff/log/blame via `gix`. A shell tool for builds and tests. An
+   allow/ask/deny permission engine per tool and path, and checkpoints so every
+   edit can be undone.
+3. **Interactive TUI.** A ratatui interface with a live token, cost and
+   context status bar, session persistence and resume.
+4. **Code quality.** Duplicate detection through the `duplihere` library, and a
+   built-in guidelines pass (DRY, KISS, YAGNI, Rust API guidelines, OWASP) used
+   both in the system prompt and as a review step.
+5. **Code intelligence and scale.** Tree-sitter outlines and symbol search, an
+   LSP client for definitions, references and diagnostics, an MCP client,
+   context compaction, and subagents with separately attributed cost.
