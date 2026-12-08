@@ -1,9 +1,11 @@
 # codeforme
 
 An agentic coding CLI in Rust with multi-provider support and exact token and
-cost accounting. Milestone 1 provides the core loop, the Anthropic and
-OpenAI-compatible providers, a usage ledger, and `read_file` / `list_dir` tools.
-Everything runs in-process; there is no fork/exec.
+cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
+providers, a usage ledger, in-process search, edit, diff and git tools, a
+permission engine, undo, and a sandboxed shell tool. Common tools run
+in-process (ripgrep's library crates, `ignore`, `gix`, `similar`, `diffy`);
+the only tool that spawns a process is the explicit `bash` tool.
 
 Licensed under GPL-3.0-only (it will link `duplihere`, which is GPL-3.0-only).
 
@@ -16,8 +18,9 @@ cargo test --workspace     # offline; no API keys needed
 
 Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agent
 loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
-`codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools),
-`codeforme-cli` (the `codeforme` binary).
+`codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
+checkpoints, sandbox), `codeforme-perm` (permission engine), `codeforme-cli` (the
+`codeforme` binary).
 
 ## Run
 
@@ -27,7 +30,11 @@ codeforme run -p "Summarize what src/ contains"
 codeforme run -p "..." --provider openai --model <model>
 codeforme run -p "..." --effort max --budget 0.50 --max-tokens 8000 --verbose
 codeforme run -p "..." --json        # JSON lines on stdout
+codeforme run -p "..." --yes         # approve every "ask" (hard denies still apply)
+codeforme run -p "..." --read-only   # no write tools, no shell
 codeforme usage [--today | --all]
+codeforme sessions [--limit N]       # recent sessions and the files they changed
+codeforme undo [--session ID] [--steps N] [--yes]
 ```
 
 Text streams to stdout; tool activity and the usage summary (tokens, cache hit
@@ -35,8 +42,102 @@ rate, cost of this run, today's total) go to stderr. Exit code 2 means the run
 ended without a normal end of turn (refusal, budget, token or iteration limit).
 `-v`/`-vv` or `RUST_LOG` enable logging.
 
-The file tools are confined to the current directory. Ctrl-C stops the run,
-records the usage of the interrupted request, prints the summary and exits 130.
+The file tools are confined to the current directory. Ctrl-C stops the run
+(killing any running shell command's process group), records the usage of the
+interrupted request, prints the summary and exits 130.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `read_file`, `list_dir` | Numbered file lines (`offset`, `limit`, `from_end` for tail); directory listing. |
+| `grep` | Regex search via the ripgrep crates over a gitignore-aware parallel walk. Modes `content`, `files_with_matches`, `count`; context, include/exclude globs, multiline, fixed strings, `hidden`/`no_ignore`. Sorted, capped, binary files skipped. |
+| `glob` | Find files by glob; sorted by path or newest first. |
+| `edit`, `multi_edit` | Exact string replacement (unique match or `replace_all`); `multi_edit` applies several edits to one file atomically. CRLF and BOM are preserved. |
+| `write` | Create or overwrite a file (parents created); returns a summary only. |
+| `apply_patch` | Unified diff, multi-file, with create/delete/rename. Offset search, whitespace tolerance and GNU-style fuzz; validates every hunk before writing anything. |
+| `diff` | Unified diff of two files, or a file against given text (`similar`). |
+| `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). |
+| `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
+
+Edits are safe by construction: `edit`, `multi_edit` and overwriting `write`
+refuse a file that was not read in this session or that changed on disk since
+(re-read it first); mutations of one path are serialized, so concurrent edits
+in the same turn compose; files are replaced atomically (temp file and rename)
+and keep their permissions. `.git/` is never writable by the agent.
+
+## Permissions
+
+Each tool call is checked before it runs. Order: hard denies, `--read-only`,
+session grants and configured rules (first match wins), then the tool default.
+Read-only tools (`read_file`, `list_dir`, `grep`, `glob`, `diff`, `git_*`) are
+allowed by default; `edit`, `multi_edit`, `write`, `apply_patch` and `bash`
+follow `permissions.default` (`ask` unless configured).
+
+```toml
+[permissions]
+default = "ask"                 # allow | ask | deny, for non-read-only tools
+
+[[permissions.rules]]
+tool = "bash"
+pattern = "cargo *"             # glob on the command string
+action = "allow"
+
+[[permissions.rules]]
+tool = "edit"                   # file tools: glob on the workspace-relative path
+pattern = "src/**"              # (all paths of the call must match; `*` also matches `/`)
+action = "allow"
+```
+
+`ask` prompts on the terminal (stderr) when stdin and stderr are TTYs, showing
+the call and an edit preview: `[y]es / [n]o / [a]lways` (always applies to the
+tool, or for `bash` to the command's first word, for the rest of the session).
+Prompts are serialized. With no TTY the call is denied and the model receives an
+error telling it so. `--yes` approves every `ask`; `--read-only` denies all
+write tools and the shell. Neither overrides the hard denies.
+
+Hard denies apply regardless of configuration: writes into `.git/`, writes
+outside the workspace, and a short list of destructive shell patterns (`rm -rf /`
+or `~`, `git push --force`, `mkfs`, `dd of=/dev/...`, fork bombs, ...). The shell
+list is a seatbelt against blunders, not security: it is trivially bypassed by a
+determined command.
+
+## Undo and sessions
+
+Before a tool first changes a file in a turn (one model message), the previous
+content, or a marker that the file did not exist, is saved under
+`$XDG_DATA_HOME/codeforme/sessions/<session-id>/`:
+
+```
+meta.json                      workspace root, start time, prompt, model
+log.jsonl                      turns, checkpoints, shell commands run, undo events
+checkpoints/turn-0001/index.json   files changed that turn and their old state
+checkpoints/turn-0001/blobs/N      old content
+```
+
+`codeforme sessions` lists recent sessions (time, directory, prompt, files
+changed). `codeforme undo` restores the files of the most recent session's last
+turn after listing them; `--steps N` goes back N turns, `--session ID` picks a
+session, `--yes` skips the confirmation. Files the agent created are deleted. The
+workspace root is stored, so undo works from any directory (it warns when the
+directory differs). The git index is never touched.
+
+Changes made by `bash` cannot be checkpointed. They are only noted in
+`log.jsonl`, so `undo` does not revert them.
+
+## Shell sandbox
+
+On Linux the shell runs under Landlock: it can read everywhere but write only in
+the workspace, `/tmp`, `/dev` device nodes and `sandbox_write_paths`. If the
+kernel does not support Landlock the command runs unsandboxed and the tool output
+says so. Set `sandbox = "off"` to disable it.
+
+This is not a security boundary. A model with network access can still exfiltrate
+anything it can read, `/tmp` is shared, and the restriction only covers file
+writes on supported kernels. Toolchains that write elsewhere (for example a cargo
+registry in `~/.cargo`) need `sandbox_write_paths = ["/home/you/.cargo"]`. The
+shell's process group is killed on timeout (default 120 s, max 600 s) and on
+Ctrl-C, which also ends background jobs the command started.
 
 The budget (`--budget` / `budget_usd`) is per run (session) and is checked before
 each model request, so the request that crosses the cap still completes and may
@@ -54,6 +155,8 @@ effort = "high"          # low | medium | high | xhigh | max
 budget_usd = 5.0         # stop before a new request once spend reaches this
 max_iterations = 50
 max_tokens = 8192        # optional output cap; Anthropic defaults to 64000, others to the server default
+sandbox = "landlock"     # landlock | off (shell write restrictions, Linux)
+sandbox_write_paths = [] # extra directories the sandboxed shell may write to
 
 # Any OpenAI-compatible server (OpenAI itself is built in as "openai").
 [providers.ollama]
@@ -93,6 +196,12 @@ with `--verbose`, counted in estimates, and never sent back to the server.
 
 ## Live test
 
+Only ONE model may be loaded on the LM Studio node at a time, or it runs out of
+RAM. Use only the model named in `CODEFORME_LIVE_OPENAI_MODEL` (qwen/qwen3-coder-next
+for the shared node), never request another model, and never run live tests in
+parallel. Before a run, check that `GET <server>/api/v0/models` lists that model as
+the only entry with `"state": "loaded"`.
+
 An opt-in test runs one tool-using turn against a real OpenAI-compatible
 server. It is ignored by default and does nothing unless both variables are set:
 
@@ -102,16 +211,18 @@ CODEFORME_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
   cargo test -p codeforme-cli --test live_openai -- --ignored --nocapture
 ```
 
+It includes a grep-then-edit scenario that checks the edit lands and `undo` restores the file.
+
 ## Roadmap
 
 1. **Core loop and accounting** (done). Agent loop, Anthropic and
    OpenAI-compatible providers, token and cost ledger with budgets and
    estimates, `read_file` / `list_dir`, headless `codeforme run`.
-2. **Core tools and safety.** In-process search (grep via the ripgrep crates,
-   glob/find via `ignore`), edit, multi-edit, apply-patch, write, diff, and git
-   status/diff/log/blame via `gix`. A shell tool for builds and tests. An
-   allow/ask/deny permission engine per tool and path, and checkpoints so every
-   edit can be undone.
+2. **Core tools and safety** (done). In-process search (grep via the ripgrep
+   crates, glob via `ignore`), edit, multi-edit, apply-patch, write, diff, and
+   git status/diff/log/blame via `gix`. A sandboxed shell tool for builds and
+   tests. An allow/ask/deny permission engine per tool and path, and checkpoints
+   so every edit can be undone.
 3. **Interactive TUI.** A ratatui interface with a live token, cost and
    context status bar, session persistence and resume.
 4. **Code quality.** Duplicate detection through the `duplihere` library, and a

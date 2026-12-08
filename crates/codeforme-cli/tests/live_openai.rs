@@ -8,6 +8,12 @@
 //!   cargo test -p codeforme-cli --test live_openai -- --ignored --nocapture
 //! ```
 //! `CODEFORME_LIVE_OPENAI_API_KEY_ENV` optionally names an env var holding a key.
+//!
+//! LM Studio constraint: only ONE model may be loaded on the node at a time, or it runs
+//! out of RAM. Use only the model named in `CODEFORME_LIVE_OPENAI_MODEL`, never request
+//! another one, and do not run these tests in parallel (use `--test-threads=1`). Before a
+//! run, check that `GET <server>/api/v0/models` shows that model as the only one with
+//! `"state": "loaded"`.
 
 use codeforme_core::{Agent, AgentConfig, AgentEvent, FinishReason, Message, ToolContext};
 use codeforme_perm::{Mode, PermissionGate, PermissionsConfig, Policy, UnavailablePrompter};
