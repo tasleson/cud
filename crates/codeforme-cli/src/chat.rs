@@ -224,6 +224,47 @@ fn spawn_signal_watcher(tx: UnboundedSender<Msg>) {
     });
 }
 
+/// What a `/provider`, `/model` or `/effort` switch changed, for [`switch_warnings`].
+struct SwitchFacts<'a> {
+    /// (provider, model, effort) in use before and after.
+    before: (&'a str, &'a str, &'a str),
+    after: (&'a str, &'a str, &'a str),
+    effort_asked: bool,
+    /// The new provider acts on the effort setting.
+    uses_effort: bool,
+    /// Switching provider found no default model there, so the old model name was kept.
+    kept_model: bool,
+    /// The conversation already has messages (and so something cached by the provider).
+    has_history: bool,
+}
+
+/// Things the user should know about a settings switch.
+fn switch_warnings(f: &SwitchFacts) -> Vec<String> {
+    let mut out = Vec::new();
+    if f.effort_asked && !f.uses_effort {
+        out.push(format!(
+            "{} ignores the effort setting; only Anthropic models use it",
+            f.after.0
+        ));
+    }
+    if f.kept_model {
+        out.push(format!(
+            "{} has no default model, so `{}` from the previous provider is still set; \
+             pick one with /model",
+            f.after.0, f.after.1
+        ));
+    }
+    let effort_matters = f.uses_effort && f.before.2 != f.after.2;
+    if f.has_history && (f.before.0 != f.after.0 || f.before.1 != f.after.1 || effort_matters) {
+        out.push(
+            "the provider's prompt cache for this conversation is lost; the next request \
+             rebuilds it and costs more"
+                .to_string(),
+        );
+    }
+    out
+}
+
 impl Chat {
     /// Returns the closing summary to print once the terminal is restored.
     async fn run_loop(
@@ -389,6 +430,9 @@ impl Chat {
             provider_override: self.requested.provider_override.clone(),
         };
         let switching_provider = provider.is_some();
+        let effort_asked = effort.is_some();
+        let before = (st.provider.clone(), st.model.clone(), st.effort.clone());
+        let mut kept_model = false;
         if let Some(p) = provider {
             want.provider = Some(p);
             // the old provider's model name rarely exists on the new one
@@ -406,7 +450,10 @@ impl Chat {
                 // no default model there: keep the current model name, which `/model` can fix
                 want.model = Some(st.model.clone());
                 match choose(&self.config, &want, None) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        kept_model = true;
+                        c
+                    }
                     Err(_) => {
                         app.push_notice(NoticeLevel::Error, format!("{first:#}"));
                         return;
@@ -423,6 +470,19 @@ impl Chat {
             choice.model.clone(),
             choice.effort,
         );
+        let has_history = match &self.slot {
+            Slot::Ready(s) => !s.messages.is_empty(),
+            Slot::Prepared(p) => p.previous.as_ref().is_some_and(|(_, m)| !m.is_empty()),
+            Slot::Running | Slot::Empty => false,
+        };
+        let warnings = switch_warnings(&SwitchFacts {
+            before: (&before.0, &before.1, &before.2),
+            after: (&provider_name, &model, effort.as_str()),
+            effort_asked,
+            uses_effort: choice.uses_effort,
+            kept_model,
+            has_history,
+        });
         match &mut self.slot {
             Slot::Ready(s) => {
                 s.agent.set_provider(choice.provider);
@@ -450,6 +510,9 @@ impl Chat {
             model,
             effort: effort.as_str().to_string(),
         });
+        for w in warnings {
+            app.push_notice(NoticeLevel::Warning, w);
+        }
     }
 
     /// `/clear`: the next prompt starts a new session with the settings now in use.
@@ -538,6 +601,80 @@ impl Chat {
                 Some(session_status_line(s))
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANTH: &str = "anthropic";
+    const LOCAL: &str = "local";
+
+    fn facts<'a>(
+        before: (&'a str, &'a str, &'a str),
+        after: (&'a str, &'a str, &'a str),
+    ) -> SwitchFacts<'a> {
+        SwitchFacts {
+            before,
+            after,
+            effort_asked: false,
+            uses_effort: after.0 == ANTH,
+            kept_model: false,
+            has_history: true,
+        }
+    }
+
+    #[test]
+    fn switch_warning_table() {
+        let a = (ANTH, "opus", "high");
+        let cache = "prompt cache";
+        // (facts, substrings expected one per warning, in order)
+        let cases: Vec<(SwitchFacts, Vec<&str>)> = vec![
+            // effort ignored on a non-Anthropic provider, nothing cached changes
+            (
+                SwitchFacts {
+                    effort_asked: true,
+                    ..facts((LOCAL, "m", "high"), (LOCAL, "m", "low"))
+                },
+                vec!["local ignores the effort setting"],
+            ),
+            // effort change on Anthropic with history rebuilds the cache
+            (
+                SwitchFacts {
+                    effort_asked: true,
+                    ..facts(a, (ANTH, "opus", "low"))
+                },
+                vec![cache],
+            ),
+            // model change with history
+            (facts(a, (ANTH, "sonnet", "high")), vec![cache]),
+            // no history: nothing to rebuild
+            (
+                SwitchFacts {
+                    has_history: false,
+                    ..facts(a, (ANTH, "sonnet", "high"))
+                },
+                vec![],
+            ),
+            // nothing changed
+            (facts(a, a), vec![]),
+            // provider switch that kept the old model name
+            (
+                SwitchFacts {
+                    kept_model: true,
+                    ..facts(a, (LOCAL, "opus", "high"))
+                },
+                vec!["local has no default model, so `opus`", cache],
+            ),
+        ];
+        for (f, expected) in cases {
+            let got = switch_warnings(&f);
+            assert_eq!(got.len(), expected.len(), "{:?}: {got:?}", f.after);
+            for (g, e) in got.iter().zip(&expected) {
+                assert!(g.contains(e), "{g:?} lacks {e:?}");
+            }
         }
     }
 }

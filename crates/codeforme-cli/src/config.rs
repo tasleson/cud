@@ -129,6 +129,8 @@ pub struct ResolvedProvider {
     pub provider: Arc<dyn Provider>,
     pub name: String,
     pub default_model: Option<String>,
+    /// The provider acts on the reasoning effort (only Anthropic does).
+    pub uses_effort: bool,
 }
 
 pub fn resolve_provider(
@@ -215,6 +217,7 @@ pub fn resolve_provider(
         provider,
         name,
         default_model,
+        uses_effort: kind == ProviderKind::Anthropic,
     })
 }
 

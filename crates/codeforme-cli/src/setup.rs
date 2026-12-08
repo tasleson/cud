@@ -74,6 +74,8 @@ pub struct Choice {
     pub provider: Arc<dyn Provider>,
     pub model: String,
     pub effort: Effort,
+    /// The provider acts on `effort`; elsewhere the setting is ignored.
+    pub uses_effort: bool,
 }
 
 /// Command line and config settings that decide the [`Choice`]. For a resumed session the
@@ -108,6 +110,7 @@ pub fn choose(
                 .clone()
                 .unwrap_or_else(|| MOCK_MODEL.to_string()),
             effort,
+            uses_effort: false,
         });
     }
     let prev_provider = previous.and_then(|m| m.provider.as_deref());
@@ -133,6 +136,7 @@ pub fn choose(
         provider: resolved.provider,
         model,
         effort,
+        uses_effort: resolved.uses_effort,
     })
 }
 
