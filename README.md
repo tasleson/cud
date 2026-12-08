@@ -752,10 +752,16 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    a review with no terminal and no `--yes` runs without `audit_dependencies` (and without
    `lint` unless `--lint` is given); the
    `--fail-on` verdict is only as good as the model's own count in its summary block.
-5. **Code intelligence and scale.** Tree-sitter outlines and symbol search (the
-   tree-sitter parsing already exists from milestone 4, in the `syntax` module that
-   `code_metrics` uses), an LSP client for definitions, references and diagnostics, an MCP client,
-   context compaction, and subagents with separately attributed cost.
+5. **Code intelligence and scale** (partly done). Done: tree-sitter outlines and
+   symbol search (`outline`, `find_symbol`), an LSP client in its own crate
+   (`codeforme-lsp`) behind `lsp_definition`, `lsp_references`, `lsp_hover` and
+   `lsp_diagnostics` (see Language servers), and context compaction, automatic and
+   through `/compact` (see Context compaction). Three in-process quality tools came
+   with it: `find_risky_code` (unsafe and panicking constructs), `find_todos` (with
+   blame age) and `spell_check` (the `typos` library). Still open: an MCP client, and
+   subagents with separately attributed cost. Known limits: only the clangd backend
+   has run against a real server in tests; rust-analyzer, pyright, pylsp,
+   typescript-language-server and gopls are covered only by a scripted fake server.
 6. **Web research.** `web_search` and `web_fetch` tools so the agent can look
    up answers online. Pages are fetched with `reqwest` (already a dependency).
    The main content is extracted with `dom_smoothie`, a port of Mozilla's
