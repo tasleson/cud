@@ -57,6 +57,8 @@ struct Chat {
     slot: Slot,
     tx: UnboundedSender<Msg>,
     cancel: Option<CancellationToken>,
+    /// The session the running turn belongs to, to reopen it if the turn dies.
+    running_session: Option<String>,
     replies: Arc<Replies>,
 }
 
@@ -160,6 +162,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         slot: Slot::Prepared(Box::new(prepared)),
         tx: tx.clone(),
         cancel: None,
+        running_session: None,
         replies,
     };
     let signals = SignalWatcher::register()?;
@@ -324,6 +327,7 @@ impl Chat {
                 }
             }
             Msg::TurnDone { session, result } => {
+                self.running_session = None;
                 if let Some(e) = session.take_save_error() {
                     app.push_notice(NoticeLevel::Warning, e);
                 }
@@ -332,9 +336,9 @@ impl Chat {
                 app.update(Event::TurnFinished(result));
             }
             Msg::TurnLost(e) => {
-                self.slot = Slot::Empty;
                 self.cancel = None;
                 app.update(Event::TurnFinished(Err(format!("the turn crashed: {e}"))));
+                self.reopen_lost_session(app);
             }
         }
         true
@@ -532,6 +536,42 @@ impl Chat {
         }
     }
 
+    /// The session moved into a turn task that died. Dropping it released its lock and
+    /// everything it had saved is on disk, so open it again from there and carry on with
+    /// the same conversation rather than silently starting a new one.
+    fn reopen_lost_session(&mut self, app: &mut App) {
+        let reopened = match self.running_session.take() {
+            Some(id) => prepare(&self.config, &self.requested, &Resume::Id(id.clone()))
+                .map(|p| (id, p))
+                .map_err(|e| format!("{e:#}")),
+            None => Err("the session is unknown".to_string()),
+        };
+        match reopened {
+            Ok((id, mut prepared)) => {
+                for w in std::mem::take(&mut prepared.warnings) {
+                    app.push_notice(NoticeLevel::Warning, w);
+                }
+                app.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "session {id} is still open with what was saved before the crash; \
+                         send your message again"
+                    ),
+                );
+                self.slot = Slot::Prepared(Box::new(prepared));
+            }
+            Err(e) => {
+                app.push_notice(
+                    NoticeLevel::Error,
+                    format!(
+                        "could not reopen the session ({e}); the next message starts a new one"
+                    ),
+                );
+                self.slot = Slot::Empty;
+            }
+        }
+    }
+
     /// `/clear`: the next prompt starts a new session with the settings now in use.
     fn new_session(&mut self, app: &App) {
         if matches!(self.slot, Slot::Running) {
@@ -569,6 +609,7 @@ impl Chat {
         for w in std::mem::take(&mut session.warnings) {
             app.push_notice(NoticeLevel::Warning, w);
         }
+        self.running_session = Some(session.id.clone());
         let cancel = CancellationToken::new();
         session.set_cancel(cancel.clone());
         self.cancel = Some(cancel);

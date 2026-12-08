@@ -218,6 +218,39 @@ fn external_signals_restore_the_terminal() {
     }
 }
 
+/// A turn whose task panics must not take the terminal down (the panic is not on the UI
+/// thread), and the next prompt continues the same session.
+#[test]
+#[ignore = "needs a pty"]
+fn a_panicking_turn_keeps_the_screen_and_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, _ws) = start_with_script(
+        dir.path(),
+        r#"[{"panic": true}, {"text": "second answer"}]"#,
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"first\r");
+    // (long notices wrap, so look for short pieces)
+    let screen = tui.wait_for("still open", Duration::from_secs(10));
+    assert!(screen.contains("the turn crashed"), "{screen}");
+    {
+        let raw = String::from_utf8_lossy(&tui.raw.lock().unwrap()).to_string();
+        assert!(!raw.contains(LEAVE_ALT_SCREEN), "the terminal was restored");
+    }
+    tui.send(b"second\r");
+    tui.wait_for("second answer", Duration::from_secs(10));
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+    let sessions: Vec<_> = std::fs::read_dir(dir.path().join("data/codeforme/sessions"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(sessions.len(), 1, "a new session was started: {sessions:?}");
+    let screen = tui.contents();
+    assert!(screen.contains(&sessions[0]), "{screen}");
+}
+
 const WRITE_SCRIPT: &str = r#"[
   {"tools": [["w1", "write", "{\"path\": \"made.txt\", \"content\": \"hi\\n\"}"]]},
   {"text": "all done"}
