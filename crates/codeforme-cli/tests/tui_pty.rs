@@ -444,6 +444,56 @@ fn shell_output_to_dev_tty_does_not_reach_the_screen() {
     let _ = tui.child.wait();
 }
 
+/// `/review` runs a turn that cannot edit, even under `-y`; the next ordinary prompt can.
+/// With nothing changed it says so and does not call the model.
+#[test]
+#[ignore = "needs a pty"]
+fn review_cannot_edit_but_the_next_prompt_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    gix::init(&workspace).unwrap();
+    let file = dir.path().join("script.json");
+    let edit = r#"{"path":"a.txt","old_string":"x","new_string":"y"}"#;
+    let script = serde_json::json!([
+        {"tools": [["e1", "edit", edit]]},
+        {"text": "review finished"},
+        // an edit needs the file to have been read first
+        {"tools": [["r2", "read_file", r#"{"path":"a.txt"}"#]]},
+        {"tools": [["e2", "edit", edit]]},
+        {"text": "edit finished"}
+    ]);
+    std::fs::write(&file, script.to_string()).unwrap();
+    let mut tui = Tui::start(
+        &["chat", "-y", "--mock-script", file.to_str().unwrap()],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    // nothing changed yet: no turn, no model call
+    tui.send(b"/review\r");
+    tui.wait_for("nothing to review", Duration::from_secs(10));
+    std::fs::write(workspace.join("a.txt"), "x\n").unwrap();
+    tui.send(b"/review\r");
+    let screen = tui.wait_for("review finished", Duration::from_secs(10));
+    // the refused edit is shown as failed
+    assert!(screen.contains("edit a.txt \u{2717}"), "{screen}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "x\n"
+    );
+    tui.send(b"now fix it\r");
+    tui.wait_for("edit finished", Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "y\n"
+    );
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
 /// One short prompt against a real OpenAI-compatible server.
 #[test]
 #[ignore = "needs a pty and a live server"]

@@ -104,6 +104,7 @@ pub enum Command {
     Effort(String),
     Provider(String),
     Usage,
+    Review(Option<String>),
     Clear,
     Quit,
 }
@@ -116,7 +117,7 @@ pub struct CommandInfo {
     pub while_busy: bool,
 }
 
-pub const COMMANDS: [CommandInfo; 9] = [
+pub const COMMANDS: [CommandInfo; 10] = [
     CommandInfo {
         name: "help",
         usage: "/help",
@@ -158,6 +159,12 @@ pub const COMMANDS: [CommandInfo; 9] = [
         usage: "/usage",
         help: "today's token and cost table",
         while_busy: true,
+    },
+    CommandInfo {
+        name: "review",
+        usage: "/review [range]",
+        help: "read-only review of the uncommitted changes, or of a range such as main..HEAD",
+        while_busy: false,
     },
     CommandInfo {
         name: "clear",
@@ -231,6 +238,10 @@ pub fn parse_command(input: &str) -> Result<Option<Command>, String> {
                 .map(|n| Some(Command::Undo(n)))
                 .ok_or_else(|| usage("undo")),
         },
+        "review" if arg.contains(char::is_whitespace) => Err(usage("review")),
+        "review" => Ok(Some(Command::Review(
+            (!arg.is_empty()).then(|| arg.to_string()),
+        ))),
         "model" => one_arg(Command::Model, "model"),
         "provider" => one_arg(Command::Provider, "provider"),
         "effort" => {
@@ -336,6 +347,11 @@ pub enum Modal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     SendPrompt(String),
+    /// Start a turn that reviews the uncommitted changes (`None`) or a revision range. It
+    /// may only inspect; the loop builds the prompt.
+    Review {
+        range: Option<String>,
+    },
     /// Cancel the running turn (and whatever question it has open).
     CancelTurn,
     AnswerPermission {
@@ -990,6 +1006,7 @@ impl App {
             Command::Effort(_) => "effort",
             Command::Provider(_) => "provider",
             Command::Usage => "usage",
+            Command::Review(_) => "review",
             Command::Clear => "clear",
             Command::Quit => "quit",
         };
@@ -1011,6 +1028,14 @@ impl App {
             Command::Undo(steps) => vec![Effect::PlanUndo { steps }],
             Command::Sessions => vec![Effect::ListSessions],
             Command::Usage => vec![Effect::ShowUsage],
+            Command::Review(range) => {
+                // The turn starts like a typed prompt; the loop ends it at once when there
+                // is nothing to review.
+                self.entries.push(Entry::User(text.trim().to_string()));
+                self.busy = Some(Busy::default());
+                self.scroll_top = None;
+                vec![Effect::Review { range }]
+            }
             Command::Model(m) => vec![Effect::SetModel(m)],
             Command::Effort(e) => vec![Effect::SetEffort(e)],
             Command::Provider(p) => vec![Effect::SetProvider(p)],
@@ -1759,7 +1784,7 @@ mod tests {
 
     #[test]
     fn parse_command_table() {
-        let cases: [(&str, Result<Option<Command>, &str>); 24] = [
+        let cases: [(&str, Result<Option<Command>, &str>); 28] = [
             ("hello", Ok(None)),
             ("", Ok(None)),
             ("/etc/hosts is a file", Ok(None)),
@@ -1773,6 +1798,16 @@ mod tests {
             ("/undo x", Err("usage: /undo [N]")),
             ("/sessions", Ok(Some(Command::Sessions))),
             ("/usage", Ok(Some(Command::Usage))),
+            ("/review", Ok(Some(Command::Review(None)))),
+            (
+                "/review main..HEAD",
+                Ok(Some(Command::Review(Some("main..HEAD".into())))),
+            ),
+            (
+                "  /review   abc123  ",
+                Ok(Some(Command::Review(Some("abc123".into())))),
+            ),
+            ("/review a b", Err("usage: /review [range]")),
             ("/clear", Ok(Some(Command::Clear))),
             ("/quit", Ok(Some(Command::Quit))),
             ("/exit", Ok(Some(Command::Quit))),
@@ -1826,6 +1861,7 @@ mod tests {
                         "/effort",
                         "/provider",
                         "/usage",
+                        "/review",
                         "/clear",
                         "/quit",
                     ],
@@ -1834,6 +1870,8 @@ mod tests {
             ("/s", Replace("/sessions ".into())),
             ("/u", choices("/u", &["/undo", "/usage"])),
             ("/mo", Replace("/model ".into())),
+            ("/rev", Replace("/review ".into())),
+            ("/re", Replace("/review ".into())),
             ("/model x", None),
             ("/effort q", None),
             ("/effort h", Replace("/effort high".into())),
@@ -1916,6 +1954,36 @@ mod tests {
         // commands are recalled like prompts
         app.update(key(KeyCode::Up));
         assert_eq!(app.input_text(), "/usage");
+    }
+
+    #[test]
+    fn review_starts_a_turn_like_a_prompt_and_waits_for_an_idle_session() {
+        let mut app = app();
+        app.set_input("/review main..HEAD");
+        assert_eq!(
+            app.update(key(KeyCode::Enter)),
+            vec![Effect::Review {
+                range: Some("main..HEAD".into())
+            }]
+        );
+        assert!(app.is_busy());
+        assert_eq!(app.entries, vec![Entry::User("/review main..HEAD".into())]);
+        assert_eq!(app.input_text(), "");
+        // not while a turn runs
+        app.set_input("/review");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.text.contains("/review needs the running turn"))
+        );
+        // the loop ends the turn when there is nothing to review
+        app.update(Event::TurnFinished(Ok(FinishReason::EndTurn)));
+        assert!(!app.is_busy());
+        app.set_input("/review");
+        assert_eq!(
+            app.update(key(KeyCode::Enter)),
+            vec![Effect::Review { range: None }]
+        );
+        assert!(help_text().contains("/review [range]"));
     }
 
     #[test]

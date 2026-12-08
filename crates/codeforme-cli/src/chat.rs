@@ -4,6 +4,7 @@
 use crate::ChatArgs;
 use crate::config::Config;
 use crate::report::run_summary;
+use crate::review::{Prepared as ReviewPrepared, prepare_here};
 use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
 use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
 use crate::terminal::{Terminal, TerminalGuard, restore};
@@ -27,6 +28,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How often the spinner advances.
 const TICK: Duration = Duration::from_millis(100);
+/// How a session whose first turn is a review is listed.
+const REVIEW_LISTING: &str = "(review)";
 /// How long quitting waits for a cancelled turn to record its usage.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
@@ -432,7 +435,8 @@ impl Chat {
 
     fn execute(&mut self, effect: Effect, app: &mut App, quit: &mut bool) {
         match effect {
-            Effect::SendPrompt(text) => self.start_turn(text, app),
+            Effect::SendPrompt(text) => self.start_turn(text, false, app),
+            Effect::Review { range } => self.start_review(range, app),
             Effect::CancelTurn => {
                 if let Some(c) = &self.cancel {
                     c.cancel();
@@ -675,12 +679,34 @@ impl Chat {
         self.slot = Slot::Empty;
     }
 
-    fn start_turn(&mut self, text: String, app: &mut App) {
+    /// `/review`: start a turn that may only inspect, or say at once that there is nothing
+    /// to review (no model call).
+    fn start_review(&mut self, range: Option<String>, app: &mut App) {
+        match prepare_here(&self.config, range.as_deref()) {
+            Ok(ReviewPrepared::Ready(prompt)) => self.start_turn(prompt, true, app),
+            Ok(ReviewPrepared::Nothing(message)) => {
+                app.push_notice(NoticeLevel::Info, message);
+                app.update(Event::TurnFinished(Ok(FinishReason::EndTurn)));
+            }
+            Err(e) => {
+                app.update(Event::TurnFinished(Err(e)));
+            }
+        }
+    }
+
+    /// Run `text` as the next turn. A `review` turn cannot edit files or use the shell.
+    fn start_turn(&mut self, text: String, review: bool, app: &mut App) {
+        // what the session listing shows for a session whose first turn this is
+        let listing = if review {
+            REVIEW_LISTING
+        } else {
+            text.as_str()
+        };
         let opened = match std::mem::replace(&mut self.slot, Slot::Running) {
             Slot::Ready(s) => Ok(*s),
-            Slot::Prepared(p) => p.open(&self.config, &self.options, &text),
+            Slot::Prepared(p) => p.open(&self.config, &self.options, listing),
             Slot::Empty => prepare(&self.config, &self.requested, &Resume::New)
-                .and_then(|p| p.open(&self.config, &self.options, &text)),
+                .and_then(|p| p.open(&self.config, &self.options, listing)),
             Slot::Running => {
                 self.slot = Slot::Running;
                 return;
@@ -698,6 +724,7 @@ impl Chat {
             app.push_notice(NoticeLevel::Warning, w);
         }
         self.running_session = Some(session.id.clone());
+        session.review_lock.set(review);
         let cancel = CancellationToken::new();
         session.set_cancel(cancel.clone());
         self.cancel = Some(cancel);
