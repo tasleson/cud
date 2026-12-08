@@ -12,6 +12,7 @@ mod env;
 mod find_duplicates;
 mod find_risky_code;
 mod find_symbol;
+mod find_todos;
 mod fsutil;
 mod git;
 mod gitwatch;
@@ -50,6 +51,7 @@ pub use env::{FileStamp, NoRecorder, NoticeSink, PathGuard, Recorder, SavedFile,
 pub use find_duplicates::FindDuplicates;
 pub use find_risky_code::FindRiskyCode;
 pub use find_symbol::FindSymbol;
+pub use find_todos::FindTodos;
 pub use fsutil::{atomic_write, atomic_write_with_mode, resolve_for_read, resolve_for_write};
 pub use git::{
     ChangeScope, ChangedFile, Changes, GitBlame, GitDiff, GitLog, GitStatus, changed_files,
@@ -97,6 +99,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(Outline)
         .register(FindSymbol)
         .register(FindRiskyCode)
+        .register(FindTodos)
         .register(AuditDependencies::default())
         .register(Lint::new(sandbox.clone()))
         .register(Edit::new(env.clone()))
@@ -134,6 +137,7 @@ mod tests {
                 "find_duplicates",
                 "find_risky_code",
                 "find_symbol",
+                "find_todos",
                 "git_blame",
                 "git_diff",
                 "git_log",

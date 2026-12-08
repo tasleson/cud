@@ -101,7 +101,7 @@ const CPP_EXTRA: &[(&str, Role)] = &[
     ("catch_clause", Catch),
 ];
 
-const COMMENTS: &[&str] = &["comment", "line_comment", "block_comment"];
+pub(super) const COMMENTS: &[&str] = &["comment", "line_comment", "block_comment"];
 
 use DefKind as K;
 

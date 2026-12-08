@@ -786,9 +786,45 @@ git_tool!(
     run_blame
 );
 
-fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
-    let rel = repo.rel(&input.path)?;
-    let suspect = match input.rev.as_deref() {
+/// Who last changed a line, and when.
+#[derive(Debug, Clone)]
+pub(crate) struct LineAuthor {
+    pub name: String,
+    /// `YYYY-MM-DD`, or `unknown`.
+    pub date: String,
+    /// Seconds since the Unix epoch, 0 when the commit has no usable date.
+    pub seconds: i64,
+}
+
+/// Commit authors looked up once per commit.
+#[derive(Default)]
+struct Authors(BTreeMap<gix::ObjectId, LineAuthor>);
+
+impl Authors {
+    fn of(&mut self, repo: &Repo, id: gix::ObjectId) -> Result<&LineAuthor, ToolError> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(id) {
+            let commit = repo
+                .repo
+                .find_commit(id)
+                .map_err(|e| git_err("cannot read commit", e))?;
+            let a = commit.author().map_err(|e| git_err("bad author", e))?;
+            let time = a.time().ok();
+            slot.insert(LineAuthor {
+                name: a.name.to_str_lossy().into_owned(),
+                date: time.map_or_else(
+                    || "unknown".into(),
+                    |t| t.format_or_unix(gix::date::time::format::SHORT),
+                ),
+                seconds: time.map_or(0, |t| t.seconds),
+            });
+        }
+        Ok(&self.0[&id])
+    }
+}
+
+/// The commit to blame from: `rev`, or HEAD.
+fn blame_suspect(repo: &Repo, rev: Option<&str>) -> Result<gix::ObjectId, ToolError> {
+    Ok(match rev {
         Some(rev) => repo
             .repo
             .rev_parse_single(rev)
@@ -799,9 +835,29 @@ fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
             .head_id()
             .map_err(|_| ToolError::Failed("the repository has no commits yet".into()))?
             .detach(),
-    };
+    })
+}
+
+fn blame(
+    repo: &Repo,
+    rel: &str,
+    suspect: gix::ObjectId,
+    ranges: Option<std::ops::RangeInclusive<u32>>,
+) -> Result<gix::blame::Outcome, ToolError> {
     let mut options = gix::repository::blame_file::Options::default();
-    if input.start_line.is_some() || input.end_line.is_some() {
+    if let Some(range) = ranges {
+        options.ranges = gix::blame::BlameRanges::from_one_based_inclusive_range(range)
+            .map_err(|e| ToolError::InvalidInput(format!("bad line range: {e}")))?;
+    }
+    repo.repo
+        .blame_file(BStr::new(rel.as_bytes()), suspect, options)
+        .map_err(|e| ToolError::Failed(format!("cannot blame {rel}: {e}")))
+}
+
+fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
+    let rel = repo.rel(&input.path)?;
+    let suspect = blame_suspect(repo, input.rev.as_deref())?;
+    let ranges = if input.start_line.is_some() || input.end_line.is_some() {
         let start = input.start_line.unwrap_or(1);
         let end = input.end_line.unwrap_or(u32::MAX);
         if start > end {
@@ -809,38 +865,28 @@ fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
                 "start_line is after end_line".into(),
             ));
         }
-        options.ranges = gix::blame::BlameRanges::from_one_based_inclusive_range(start..=end)
-            .map_err(|e| ToolError::InvalidInput(format!("bad line range: {e}")))?;
-    }
-    let outcome = repo
-        .repo
-        .blame_file(BStr::new(rel.as_bytes()), suspect, options)
-        .map_err(|e| ToolError::Failed(format!("cannot blame {}: {e}", input.path)))?;
+        Some(start..=end)
+    } else {
+        None
+    };
+    let outcome = blame(repo, &rel, suspect, ranges).map_err(|e| match e {
+        ToolError::Failed(_) => ToolError::Failed(format!("cannot blame {}", input.path)),
+        other => other,
+    })?;
     let lines: Vec<&[u8]> = outcome.blob.split_inclusive(|&b| b == b'\n').collect();
-    let mut who: BTreeMap<gix::ObjectId, (String, String)> = BTreeMap::new();
+    let mut authors = Authors::default();
     let mut out = String::new();
     for entry in &outcome.entries {
-        if let std::collections::btree_map::Entry::Vacant(slot) = who.entry(entry.commit_id) {
-            let commit = repo
-                .repo
-                .find_commit(entry.commit_id)
-                .map_err(|e| git_err("cannot read commit", e))?;
-            let a = commit.author().map_err(|e| git_err("bad author", e))?;
-            let name: String = a.name.to_str_lossy().chars().take(MAX_BLAME_NAME).collect();
-            let date = a.time().map_or_else(
-                |_| "unknown".into(),
-                |t| t.format_or_unix(gix::date::time::format::SHORT),
-            );
-            slot.insert((name, date));
-        }
-        let (name, date) = &who[&entry.commit_id];
+        let who = authors.of(repo, entry.commit_id)?;
+        let name: String = who.name.chars().take(MAX_BLAME_NAME).collect();
         for i in entry.range_in_blamed_file() {
             let text = lines
                 .get(i)
                 .map_or(Cow::Borrowed(""), |l| String::from_utf8_lossy(l));
             out.push_str(&format!(
-                "{} ({name:<w$} {date}) {:>5}) {}\n",
+                "{} ({name:<w$} {}) {:>5}) {}\n",
                 repo.short(entry.commit_id),
+                who.date,
                 i + 1,
                 text.trim_end_matches(['\n', '\r']),
                 w = MAX_BLAME_NAME
@@ -851,6 +897,52 @@ fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
         out,
         "use start_line and end_line to blame a range",
     ))
+}
+
+/// Blame for the lines of files as committed at HEAD, for tools that annotate their own
+/// findings. Best effort by design: everything that goes wrong (no repository, no commits,
+/// an untracked or hidden file) is `None`, never an error.
+pub(crate) struct Blamer {
+    repo: Repo,
+    authors: Authors,
+}
+
+/// One file's blame: its HEAD content and who last changed each line.
+pub(crate) struct FileBlame {
+    /// The file as committed at HEAD.
+    pub content: Vec<u8>,
+    /// 1-based line to author.
+    pub lines: std::collections::HashMap<usize, LineAuthor>,
+}
+
+impl Blamer {
+    pub(crate) fn open(ctx: &ToolContext) -> Option<Blamer> {
+        let repo = Repo::open(ctx).ok()?;
+        repo.repo.head_id().ok()?;
+        Some(Blamer {
+            repo,
+            authors: Authors::default(),
+        })
+    }
+
+    /// Who last changed the lines of the workspace-relative `path` from `first` to `last`
+    /// (1-based, inclusive).
+    pub(crate) fn lines(&mut self, path: &str, first: u32, last: u32) -> Option<FileBlame> {
+        let rel = self.repo.rel(path).ok()?;
+        let suspect = blame_suspect(&self.repo, None).ok()?;
+        let outcome = blame(&self.repo, &rel, suspect, Some(first..=last)).ok()?;
+        let mut lines = std::collections::HashMap::new();
+        for entry in &outcome.entries {
+            let who = self.authors.of(&self.repo, entry.commit_id).ok()?.clone();
+            for i in entry.range_in_blamed_file() {
+                lines.insert(i + 1, who.clone());
+            }
+        }
+        Some(FileBlame {
+            content: outcome.blob,
+            lines,
+        })
+    }
 }
 
 // ---- added lines, for scan_secrets ----
@@ -1121,20 +1213,20 @@ fn workspace_relative(prefix: &str, path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::Fixture;
     use gix::objs::tree::EntryKind;
 
     /// A repository created purely through gix, with the workspace at its root.
-    struct TestRepo {
-        fx: Fixture,
+    pub(crate) struct TestRepo {
+        pub fx: Fixture,
         repo: gix::Repository,
         clock: i64,
     }
 
     impl TestRepo {
-        fn new() -> TestRepo {
+        pub fn new() -> TestRepo {
             let fx = Fixture::new(&[]);
             let repo = gix::init(fx.root()).unwrap();
             TestRepo {
@@ -1188,7 +1280,7 @@ mod tests {
         }
 
         /// Write files to the work tree, commit them and sync the index.
-        fn commit(&mut self, changes: &[(&str, Option<&str>)], msg: &str) -> gix::ObjectId {
+        pub fn commit(&mut self, changes: &[(&str, Option<&str>)], msg: &str) -> gix::ObjectId {
             for (p, c) in changes {
                 match c {
                     Some(c) => self.fx.write(p, c.as_bytes()),

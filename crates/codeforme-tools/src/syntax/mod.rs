@@ -15,6 +15,11 @@ pub(crate) mod sources;
 pub(crate) use defs::{Definition, definitions};
 pub(crate) use langs::LANGS;
 
+/// Is a node of this kind a comment, in any supported language?
+pub(crate) fn is_comment(kind: &str) -> bool {
+    langs::COMMENTS.contains(&kind)
+}
+
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant};
