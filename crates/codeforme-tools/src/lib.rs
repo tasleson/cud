@@ -27,7 +27,7 @@ pub use bash::Bash;
 pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
-pub use fsutil::{atomic_write, atomic_write_with_mode, resolve_for_write};
+pub use fsutil::{atomic_write, atomic_write_with_mode, resolve_for_read, resolve_for_write};
 pub use git::{GitBlame, GitDiff, GitLog, GitStatus};
 pub use glob::Glob;
 pub use grep::Grep;

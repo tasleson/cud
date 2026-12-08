@@ -2,7 +2,7 @@
 //! ever spawned.
 
 use crate::diff::unified;
-use crate::fsutil::resolve_for_write;
+use crate::fsutil::resolve_for_read;
 use crate::limits::cap_output;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
@@ -23,11 +23,21 @@ fn git_err(what: &str, e: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(format!("{what}: {e}"))
 }
 
+fn slash_path(p: &std::path::Path) -> String {
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// An opened repository plus the workspace's position inside it.
 struct Repo {
     repo: gix::Repository,
     workdir: std::path::PathBuf,
     root: std::path::PathBuf,
+    /// The workspace's own position in the repository (`""` when it is the work tree
+    /// root). Queries without a path are limited to this directory.
+    prefix: String,
 }
 
 impl Repo {
@@ -44,29 +54,35 @@ impl Repo {
             .ok_or_else(|| ToolError::Failed("bare repositories are not supported".into()))?
             .canonicalize()
             .map_err(|e| git_err("cannot resolve the repository work tree", e))?;
+        let prefix = root
+            .strip_prefix(&workdir)
+            .map(slash_path)
+            .map_err(|_| ToolError::Denied("the workspace is outside the work tree".into()))?;
         Ok(Repo {
             repo,
             workdir,
             root,
+            prefix,
         })
     }
 
+    /// The scope of a query: the given path, or the whole workspace.
+    fn scope(&self, path: Option<&str>) -> Result<String, ToolError> {
+        match path {
+            Some(p) => self.rel(p),
+            None => Ok(self.prefix.clone()),
+        }
+    }
+
     /// Repository-relative, `/`-separated form of a workspace-relative path (the path
-    /// need not exist, e.g. a deleted file). `""` is the repository root.
+    /// need not exist, e.g. a deleted file). `""` is the repository root. The path stays
+    /// confined to the workspace; `.git` may be named, since this only reads.
     fn rel(&self, requested: &str) -> Result<String, ToolError> {
-        let abs = resolve_for_write(&self.root, requested).or_else(|e| match e {
-            // `.git` is not writable but naming it in a read-only query is just useless
-            ToolError::Denied(m) if m.contains(".git") => Ok(self.root.join(requested)),
-            other => Err(other),
-        })?;
+        let abs = resolve_for_read(&self.root, requested)?;
         let rel = abs
             .strip_prefix(&self.workdir)
             .map_err(|_| ToolError::Denied(format!("`{requested}` is outside the repository")))?;
-        Ok(rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/"))
+        Ok(slash_path(rel))
     }
 
     fn short(&self, id: gix::ObjectId) -> String {
@@ -93,7 +109,13 @@ impl Repo {
             .records
             .into_iter()
             .filter(|e| e.mode.is_blob())
-            .map(|e| (e.filepath.to_str_lossy().into_owned(), e.oid))
+            .map(|e| {
+                let blob = Blob {
+                    id: e.oid,
+                    executable: e.mode.kind() == gix::objs::tree::EntryKind::BlobExecutable,
+                };
+                (e.filepath.to_str_lossy().into_owned(), blob)
+            })
             .collect())
     }
 
@@ -106,7 +128,13 @@ impl Repo {
             .entries()
             .iter()
             .filter(|e| e.stage_raw() == 0 && e.mode.contains(gix::index::entry::Mode::FILE))
-            .map(|e| (e.path(&index).to_str_lossy().into_owned(), e.id))
+            .map(|e| {
+                let blob = Blob {
+                    id: e.id,
+                    executable: e.mode.contains(gix::index::entry::Mode::FILE_EXECUTABLE),
+                };
+                (e.path(&index).to_str_lossy().into_owned(), blob)
+            })
             .collect())
     }
 
@@ -133,8 +161,21 @@ impl Repo {
     }
 }
 
-/// Repository-relative path to blob id.
-type Files = BTreeMap<String, gix::ObjectId>;
+/// A regular file as git stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Blob {
+    id: gix::ObjectId,
+    executable: bool,
+}
+
+impl Blob {
+    fn mode(self) -> &'static str {
+        mode_str(self.executable)
+    }
+}
+
+/// Repository-relative path to file.
+type Files = BTreeMap<String, Blob>;
 
 fn in_scope(path: &str, scope: &str) -> bool {
     scope.is_empty()
@@ -146,15 +187,41 @@ fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(BINARY_SNIFF)].contains(&0)
 }
 
-fn render_file_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+/// One side of a file diff.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    data: &'a [u8],
+    executable: bool,
+}
+
+fn as_side(s: &Option<(Vec<u8>, bool)>) -> Option<Side<'_>> {
+    s.as_ref().map(|(data, executable)| Side {
+        data,
+        executable: *executable,
+    })
+}
+
+fn mode_str(executable: bool) -> &'static str {
+    if executable { "100755" } else { "100644" }
+}
+
+fn render_file_diff(path: &str, old: Option<Side<'_>>, new: Option<Side<'_>>) -> String {
     let mut out = format!("diff --git a/{path} b/{path}\n");
     match (old, new) {
         (None, Some(_)) => out.push_str("new file\n"),
         (Some(_), None) => out.push_str("deleted file\n"),
+        (Some(o), Some(n)) if o.executable != n.executable => out.push_str(&format!(
+            "old mode {}\nnew mode {}\n",
+            mode_str(o.executable),
+            mode_str(n.executable)
+        )),
         _ => {}
     }
+    let (old, new) = (old.map(|s| s.data), new.map(|s| s.data));
     if old.is_some_and(is_binary) || new.is_some_and(is_binary) {
-        out.push_str("Binary files differ\n");
+        if old != new {
+            out.push_str("Binary files differ\n");
+        }
         return out;
     }
     let text = |d: Option<&[u8]>| d.map(|d| String::from_utf8_lossy(d).into_owned());
@@ -180,37 +247,120 @@ fn render_file_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Strin
     out
 }
 
+/// A file removed and another added with the very same content is a rename. Only exact
+/// matches are detected (no similarity scoring), and only when the content is unique on
+/// both sides.
+fn exact_renames<'a>(
+    removed: &BTreeMap<&'a str, Blob>,
+    added: &BTreeMap<&'a str, Blob>,
+) -> BTreeMap<&'a str, &'a str> {
+    let mut renames = BTreeMap::new();
+    for (from, old) in removed {
+        let same = |b: &&Blob| b.id == old.id;
+        let mut targets = added.iter().filter(|(_, b)| same(b));
+        let (first, second) = (targets.next(), targets.next());
+        let sources = removed.values().filter(|b| same(b)).count();
+        if let (Some((to, _)), None, 1) = (first, second, sources) {
+            renames.insert(*from, *to);
+        }
+    }
+    renames
+}
+
 /// Diff two id maps (trees or the index).
 fn diff_maps(repo: &Repo, old: &Files, new: &Files, scope: &str) -> Result<String, ToolError> {
     let paths: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    let changed: Vec<&String> = paths
+        .into_iter()
+        .filter(|p| in_scope(p, scope) && old.get(*p) != new.get(*p))
+        .collect();
+    let removed: BTreeMap<&str, Blob> = changed
+        .iter()
+        .filter(|p| !new.contains_key(**p))
+        .map(|p| (p.as_str(), old[*p]))
+        .collect();
+    let added: BTreeMap<&str, Blob> = changed
+        .iter()
+        .filter(|p| !old.contains_key(**p))
+        .map(|p| (p.as_str(), new[*p]))
+        .collect();
+    let renames = exact_renames(&removed, &added);
+    let renamed_to: BTreeSet<&str> = renames.values().copied().collect();
     let mut out = String::new();
-    for p in paths.into_iter().filter(|p| in_scope(p, scope)) {
-        let (o, n) = (old.get(p), new.get(p));
-        if o == n {
+    for p in changed {
+        if renamed_to.contains(p.as_str()) {
             continue;
         }
-        let od = o.map(|id| repo.blob(*id)).transpose()?;
-        let nd = n.map(|id| repo.blob(*id)).transpose()?;
-        out.push_str(&render_file_diff(p, od.as_deref(), nd.as_deref()));
+        if let Some(to) = renames.get(p.as_str()) {
+            let (o, n) = (old[p], new[*to]);
+            out.push_str(&format!("diff --git a/{p} b/{to}\n"));
+            if o.executable != n.executable {
+                out.push_str(&format!("old mode {}\nnew mode {}\n", o.mode(), n.mode()));
+            }
+            out.push_str(&format!(
+                "similarity index 100%\nrename from {p}\nrename to {to}\n"
+            ));
+            continue;
+        }
+        let side = |blob: Option<&Blob>| -> Result<Option<(Vec<u8>, bool)>, ToolError> {
+            blob.map(|b| Ok((repo.blob(b.id)?, b.executable)))
+                .transpose()
+        };
+        let (od, nd) = (side(old.get(p))?, side(new.get(p))?);
+        out.push_str(&render_file_diff(p, as_side(&od), as_side(&nd)));
     }
     Ok(out)
+}
+
+/// Whether the file on disk has an executable bit, as git would record it. Where the
+/// file system has none (or `core.fileMode` is off) the staged mode is kept.
+#[cfg(unix)]
+fn disk_executable(repo: &Repo, meta: &std::fs::Metadata, staged: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match repo.repo.filesystem_options() {
+        Ok(caps) if !caps.executable_bit => staged,
+        _ => meta.permissions().mode() & 0o111 != 0,
+    }
+}
+
+#[cfg(not(unix))]
+fn disk_executable(_repo: &Repo, _meta: &std::fs::Metadata, staged: bool) -> bool {
+    staged
 }
 
 /// Diff the index against the work tree (tracked files only, like `git diff`).
 fn diff_worktree(repo: &Repo, scope: &str) -> Result<String, ToolError> {
     let index = repo.index_files()?;
     let mut out = String::new();
-    for (p, id) in index.iter().filter(|(p, _)| in_scope(p, scope)) {
-        let disk = match std::fs::read(repo.workdir.join(p)) {
-            Ok(d) => Some(d),
+    for (p, blob) in index.iter().filter(|(p, _)| in_scope(p, scope)) {
+        let full = repo.workdir.join(p);
+        let disk = match std::fs::read(&full) {
+            Ok(d) => {
+                let meta = std::fs::metadata(&full)
+                    .map_err(|e| git_err(&format!("cannot stat {p}"), e))?;
+                Some((d, disk_executable(repo, &meta, blob.executable)))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(git_err(&format!("cannot read {p}"), e)),
         };
-        let staged = repo.blob(*id)?;
-        if disk.as_deref() == Some(staged.as_slice()) {
+        let staged = repo.blob(blob.id)?;
+        if disk
+            .as_ref()
+            .is_some_and(|(d, exec)| *d == staged && *exec == blob.executable)
+        {
             continue;
         }
-        out.push_str(&render_file_diff(p, Some(&staged), disk.as_deref()));
+        out.push_str(&render_file_diff(
+            p,
+            Some(Side {
+                data: &staged,
+                executable: blob.executable,
+            }),
+            disk.as_ref().map(|(data, executable)| Side {
+                data,
+                executable: *executable,
+            }),
+        ));
     }
     Ok(out)
 }
@@ -253,7 +403,9 @@ struct StatusInput {}
 git_tool!(
     GitStatus,
     "git_status",
-    "Show the current branch and which files are staged, modified or untracked (like `git status --short`).",
+    "Show the current branch and which files are staged, modified or untracked (like `git status --short`). \
+     Renames are shown as `R old -> new`, untracked directories with a trailing `/`. When the workspace is a \
+     subdirectory of the repository only that directory is covered.",
     json!({"type": "object", "properties": {}, "additionalProperties": false}),
     run_status
 );
@@ -280,24 +432,41 @@ fn run_status(repo: &Repo, _input: StatusInput) -> Result<String, ToolError> {
         .repo
         .status(gix::progress::Discard)
         .map_err(|e| git_err("cannot compute status", e))?;
+    // like `git status .` from the workspace directory
+    let patterns: Vec<gix::bstr::BString> = (!repo.prefix.is_empty())
+        .then(|| gix::bstr::BString::from(repo.prefix.as_str()))
+        .into_iter()
+        .collect();
     let iter = platform
-        .into_iter(Vec::<gix::bstr::BString>::new())
+        .into_iter(patterns)
         .map_err(|e| git_err("cannot compute status", e))?;
     for item in iter {
         let item = item.map_err(|e| git_err("status failed", e))?;
         match item {
             gix::status::Item::TreeIndex(change) => {
                 use gix::diff::index::ChangeRef as C;
-                let code = match change {
-                    C::Addition { .. } => 'A',
-                    C::Deletion { .. } => 'D',
-                    C::Rewrite { .. } => 'R',
-                    C::Modification { .. } => 'M',
-                };
-                staged.insert((change.location().to_str_lossy().into_owned(), code));
+                let shown = change.location().to_str_lossy().into_owned();
+                staged.insert(match &change {
+                    C::Addition { .. } => (shown, 'A'),
+                    C::Deletion { .. } => (shown, 'D'),
+                    C::Modification { .. } => (shown, 'M'),
+                    C::Rewrite {
+                        source_location,
+                        copy,
+                        ..
+                    } => (
+                        format!("{} -> {shown}", source_location.to_str_lossy()),
+                        if *copy { 'C' } else { 'R' },
+                    ),
+                });
             }
             gix::status::Item::IndexWorktree(item) => {
-                let path = item.rela_path().to_str_lossy().into_owned();
+                let mut path = item.rela_path().to_str_lossy().into_owned();
+                if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = &item
+                    && entry.disk_kind == Some(gix::dir::entry::Kind::Directory)
+                {
+                    path.push('/'); // a collapsed untracked directory
+                }
                 match item.summary() {
                     Some(Summary::Added) => {
                         untracked.insert(path);
@@ -359,8 +528,9 @@ git_tool!(
     GitDiff,
     "git_diff",
     "Show a unified diff from git. By default: work tree vs index (unstaged changes). staged=true: index vs HEAD. \
-     from (and optional to, default HEAD): between two revisions. path limits the diff to a file or directory. \
-     Untracked files are not included.",
+     from (and optional to, default HEAD): between two revisions. path limits the diff to a file or directory (default: the workspace directory). \
+     Mode changes are shown as `old mode`/`new mode`; a file removed and added with identical content is shown \
+     as a rename (edited renames appear as a delete and an add). Untracked files are not included.",
     json!({
         "type": "object",
         "properties": {
@@ -383,10 +553,7 @@ fn run_diff(repo: &Repo, input: DiffInput) -> Result<String, ToolError> {
             "`staged` cannot be combined with `from`".into(),
         ));
     }
-    let scope = match &input.path {
-        Some(p) => repo.rel(p)?,
-        None => String::new(),
-    };
+    let scope = repo.scope(input.path.as_deref())?;
     let out = if let Some(from) = &input.from {
         let to = input.to.as_deref().unwrap_or("HEAD");
         diff_maps(
@@ -423,7 +590,7 @@ git_tool!(
     GitLog,
     "git_log",
     "Show commit history, newest first. n limits the count (default 20, max 200); path restricts to commits touching \
-     a file or directory; oneline gives `<id> <subject>` per commit; rev is the starting point (default HEAD).",
+     a file or directory (default: the workspace directory); oneline gives `<id> <subject>` per commit; rev is the starting point (default HEAD).",
     json!({
         "type": "object",
         "properties": {
@@ -437,13 +604,8 @@ git_tool!(
     run_log
 );
 
-fn entry_id(
-    repo: &Repo,
-    commit: &gix::Commit<'_>,
-    scope: &str,
-) -> Result<Option<gix::ObjectId>, ToolError> {
+fn entry_id(commit: &gix::Commit<'_>, scope: &str) -> Result<Option<gix::ObjectId>, ToolError> {
     let tree = commit.tree().map_err(|e| git_err("cannot read tree", e))?;
-    let _ = repo;
     Ok(tree
         .lookup_entry_by_path(scope)
         .map_err(|e| git_err("cannot look up path", e))?
@@ -452,10 +614,7 @@ fn entry_id(
 
 fn run_log(repo: &Repo, input: LogInput) -> Result<String, ToolError> {
     let n = input.n.unwrap_or(DEFAULT_LOG_COUNT).clamp(1, MAX_LOG_COUNT);
-    let scope = match &input.path {
-        Some(p) => repo.rel(p)?,
-        None => String::new(),
-    };
+    let scope = repo.scope(input.path.as_deref())?;
     let start = match input.rev.as_deref() {
         Some(rev) => repo
             .repo
@@ -484,7 +643,7 @@ fn run_log(repo: &Repo, input: LogInput) -> Result<String, ToolError> {
             .find_commit(info.id)
             .map_err(|e| git_err("cannot read commit", e))?;
         if !scope.is_empty() {
-            let here = entry_id(repo, &commit, &scope)?;
+            let here = entry_id(&commit, &scope)?;
             let mut touched = true;
             let mut has_parent = false;
             for pid in commit.parent_ids() {
@@ -493,7 +652,7 @@ fn run_log(repo: &Repo, input: LogInput) -> Result<String, ToolError> {
                     .repo
                     .find_commit(pid.detach())
                     .map_err(|e| git_err("cannot read parent", e))?;
-                if entry_id(repo, &parent, &scope)? == here {
+                if entry_id(&parent, &scope)? == here {
                     touched = false;
                     break;
                 }
@@ -692,6 +851,21 @@ mod tests {
             ed.write().unwrap().detach()
         }
 
+        /// HEAD's tree with `path` set to `content`, executable.
+        fn tree_with_exec(&self, path: &str, content: &str) -> gix::ObjectId {
+            let id = self.repo.write_blob(content.as_bytes()).unwrap();
+            let mut ed = self
+                .repo
+                .head_commit()
+                .unwrap()
+                .tree()
+                .unwrap()
+                .edit()
+                .unwrap();
+            ed.upsert(path, EntryKind::BlobExecutable, id).unwrap();
+            ed.write().unwrap().detach()
+        }
+
         fn write_index(&self, tree: gix::ObjectId) {
             let mut index = self.repo.index_from_tree(&tree).unwrap();
             index.write(Default::default(), Default::default()).unwrap();
@@ -854,6 +1028,181 @@ mod tests {
                 .to_string();
             assert!(e.contains(want), "{input}: {e}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_shows_renames_and_untracked_directories() {
+        let (t, _, _) = two_commit_repo();
+        // `git mv a.txt renamed.txt`: index and work tree agree
+        let staged = t.tree_with(&[("a.txt", None), ("renamed.txt", Some("one\nTWO\nthree\n"))]);
+        t.write_index(staged);
+        std::fs::remove_file(t.fx.root().join("a.txt")).unwrap();
+        t.fx.write("renamed.txt", b"one\nTWO\nthree\n");
+        t.fx.write("newdir/deep/x.txt", b"x\n");
+        t.fx.write("lone.txt", b"y\n");
+        let out = run(&t, GitStatus, json!({})).await.unwrap();
+        assert!(
+            out.ends_with(
+                "Staged:\n  R a.txt -> renamed.txt\nUntracked:\n  ? lone.txt\n  ? newdir/\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_shows_mode_changes() {
+        let (t, _, _) = two_commit_repo();
+        let mode_only = "diff --git a/a.txt b/a.txt\nold mode 100644\nnew mode 100755\n";
+        // staged: the index records a new mode for unchanged content
+        let idx = t.tree_with_exec("a.txt", "one\nTWO\nthree\n");
+        t.write_index(idx);
+        let out = run(&t, GitDiff, json!({"staged": true})).await.unwrap();
+        assert_eq!(out, mode_only);
+        // unstaged: chmod on disk
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (t, _, _) = two_commit_repo();
+            let p = t.fx.root().join("a.txt");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(run(&t, GitDiff, json!({})).await.unwrap(), mode_only);
+            // mode and content together
+            t.fx.write("a.txt", b"one\nchanged\nthree\n");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = run(&t, GitDiff, json!({})).await.unwrap();
+            assert!(
+                out.starts_with(
+                    "diff --git a/a.txt b/a.txt\nold mode 100644\nnew mode 100755\n--- a/a.txt\n"
+                ),
+                "{out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_diff_reports_exact_renames_only() {
+        let (t, _, _) = two_commit_repo();
+        let idx = t.tree_with(&[("a.txt", None), ("renamed.txt", Some("one\nTWO\nthree\n"))]);
+        t.write_index(idx);
+        let out = run(&t, GitDiff, json!({"staged": true})).await.unwrap();
+        assert_eq!(
+            out,
+            "diff --git a/a.txt b/renamed.txt\nsimilarity index 100%\nrename from a.txt\nrename to renamed.txt\n"
+        );
+        // the scope applies to both ends
+        let out = run(&t, GitDiff, json!({"staged": true, "path": "renamed.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            out.starts_with("diff --git a/renamed.txt b/renamed.txt\nnew file\n"),
+            "{out}"
+        );
+        // a rename that also edits the file is shown as delete plus add (no similarity scoring)
+        let idx = t.tree_with(&[
+            ("a.txt", None),
+            ("renamed.txt", Some("one\nTWO\nthree\nfour\n")),
+        ]);
+        t.write_index(idx);
+        let out = run(&t, GitDiff, json!({"staged": true})).await.unwrap();
+        assert!(
+            out.contains("deleted file\n") && out.contains("new file\n"),
+            "{out}"
+        );
+        assert!(!out.contains("rename from"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn path_arguments_stay_inside_the_workspace() {
+        let (t, _, _) = two_commit_repo();
+        for path in [
+            "../x.gitignore",
+            "../.git/config",
+            "sub/../../x.gitignore",
+            "/etc/passwd",
+        ] {
+            for tool in ["git_diff", "git_log"] {
+                let r = match tool {
+                    "git_diff" => run(&t, GitDiff, json!({"path": path})).await,
+                    _ => run(&t, GitLog, json!({"path": path})).await,
+                };
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("outside"), "{tool} {path}: {e}");
+            }
+            let e = run(&t, GitBlame, json!({"path": path})).await.unwrap_err();
+            assert!(e.to_string().contains("outside"), "{path}: {e}");
+        }
+        // .git may be named by a read-only query, and names that merely contain it are ordinary
+        for path in [".git", ".git/config", ".gitignore", "a.gitignore"] {
+            run(&t, GitDiff, json!({"path": path})).await.unwrap();
+        }
+    }
+
+    /// With the workspace in a subdirectory, queries without a path cover that directory,
+    /// not the whole repository.
+    #[tokio::test]
+    async fn queries_default_to_the_workspace_directory() {
+        let mut t = TestRepo::new();
+        let c1 = t.commit(
+            &[("top.txt", Some("t0\n")), ("sub/in.txt", Some("i0\n"))],
+            "both",
+        );
+        let c2 = t.commit(&[("top.txt", Some("t1\n"))], "only top");
+        let c3 = t.commit(&[("sub/in.txt", Some("i1\n"))], "only sub");
+        let sub = ToolContext::new(t.fx.root().join("sub"));
+        let short = |id: &gix::ObjectId| id.to_string()[..8].to_string();
+        // history
+        let out = GitLog
+            .call(json!({"oneline": true}), &sub)
+            .await
+            .unwrap()
+            .content;
+        assert_eq!(
+            out,
+            format!("{} only sub\n{} both\n", short(&c3), short(&c1))
+        );
+        assert!(!out.contains(&short(&c2)));
+        // work tree and index
+        t.fx.write("top.txt", b"t2\n");
+        t.fx.write("sub/in.txt", b"i2\n");
+        let out = GitDiff.call(json!({}), &sub).await.unwrap().content;
+        assert!(
+            out.contains("sub/in.txt") && !out.contains("top.txt"),
+            "{out}"
+        );
+        let idx = t.tree_with(&[("top.txt", Some("t3\n")), ("sub/in.txt", Some("i3\n"))]);
+        t.write_index(idx);
+        let out = GitDiff
+            .call(json!({"staged": true}), &sub)
+            .await
+            .unwrap()
+            .content;
+        assert!(
+            out.contains("sub/in.txt") && !out.contains("top.txt"),
+            "{out}"
+        );
+        // revisions
+        let out = GitDiff
+            .call(json!({"from": c1.to_string(), "to": c3.to_string()}), &sub)
+            .await
+            .unwrap()
+            .content;
+        assert!(
+            out.contains("sub/in.txt") && !out.contains("top.txt"),
+            "{out}"
+        );
+        // status
+        let out = GitStatus.call(json!({}), &sub).await.unwrap().content;
+        assert!(
+            out.contains("sub/in.txt") && !out.contains("top.txt"),
+            "{out}"
+        );
+        // an explicit path is still relative to the workspace
+        let out = GitDiff
+            .call(json!({"path": "in.txt"}), &sub)
+            .await
+            .unwrap()
+            .content;
+        assert!(out.contains("sub/in.txt"), "{out}");
     }
 
     #[tokio::test]

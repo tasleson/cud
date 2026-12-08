@@ -57,7 +57,7 @@ interrupted request, prints the summary and exits 130.
 | `write` | Create or overwrite a file (parents created); returns a summary only. |
 | `apply_patch` | Unified diff, multi-file, with create/delete/rename. Offset search, whitespace tolerance and GNU-style fuzz; validates every hunk before writing anything. |
 | `diff` | Unified diff of two files, or a file against given text (`similar`). |
-| `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). |
+| `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). Without a path they cover the workspace directory, which matters when it is a subdirectory of the repository. `git_diff` shows mode changes and exact renames; an edited rename appears as a delete and an add. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and

@@ -10,11 +10,10 @@ use std::path::{Component, Path, PathBuf};
 const NEW_FILE_MODE: u32 = 0o644;
 const GIT_DIR: &str = ".git";
 
-/// Like [`crate::resolve_in_workspace`], but the final path (and some of its parents)
-/// may not exist yet. The deepest existing ancestor is canonicalized and must lie inside
-/// the workspace; the rest must be plain names (no `..`). Writes into `.git` are refused
-/// even though they would be inside the workspace.
-pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+/// Canonical path of `requested` under `root` where the final path (and some of its
+/// parents) may not exist yet: the deepest existing ancestor is canonicalized and must lie
+/// inside the workspace; the rest must be plain names (no `..`).
+fn resolve_confined(root: &Path, requested: &str) -> Result<(PathBuf, PathBuf), ToolError> {
     let root = root.canonicalize().map_err(|e| {
         ToolError::Failed(format!(
             "workspace root {} is unavailable: {e}",
@@ -48,7 +47,19 @@ pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolEr
     }
     let mut full = base;
     full.extend(tail.iter().rev());
-    let rel = full.strip_prefix(&root).map_err(|_| outside())?;
+    if !full.starts_with(&root) {
+        return Err(outside());
+    }
+    Ok((root, full))
+}
+
+/// Like [`crate::resolve_in_workspace`], but the final path (and some of its parents)
+/// may not exist yet. The deepest existing ancestor is canonicalized and must lie inside
+/// the workspace; the rest must be plain names (no `..`). Writes into `.git` are refused
+/// even though they would be inside the workspace.
+pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+    let (root, full) = resolve_confined(root, requested)?;
+    let rel = full.strip_prefix(&root).expect("confined");
     if rel
         .components()
         .any(|c| matches!(c, Component::Normal(n) if n.eq_ignore_ascii_case(GIT_DIR)))
@@ -58,6 +69,13 @@ pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolEr
         )));
     }
     Ok(full)
+}
+
+/// [`resolve_for_write`] without the `.git` rule, for read-only queries about a path that
+/// may not exist (a deleted file, a path in an old revision). Still confined to the
+/// workspace.
+pub fn resolve_for_read(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+    resolve_confined(root, requested).map(|(_, full)| full)
 }
 
 /// Replace `path` with `bytes` atomically: write a temp file in the same directory, then
@@ -133,6 +151,30 @@ mod tests {
             if let Ok(p) = r {
                 assert!(p.starts_with(root.canonicalize().unwrap()), "{req}: {p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn read_resolution_is_confined_but_allows_dot_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(dir.path().join("x.gitignore"), "x").unwrap();
+        // (requested, ok)
+        for (req, ok) in [
+            (".git/config", true),
+            (".git", true),
+            (".GIT/HEAD", true),
+            ("gone/deleted.rs", true),
+            (".gitignore", true),
+            ("../x.gitignore", false),
+            ("../.git/config", false),
+            ("sub/../../x.gitignore", false),
+            ("/etc/passwd", false),
+            ("nope/../../x.gitignore", false),
+        ] {
+            let r = resolve_for_read(&root, req);
+            assert_eq!(r.is_ok(), ok, "{req}: {r:?}");
         }
     }
 
