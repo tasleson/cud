@@ -28,6 +28,7 @@ mod path;
 mod process;
 mod read_file;
 mod sandbox;
+mod scan;
 mod scan_secrets;
 mod scrub;
 mod secrets;

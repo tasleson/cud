@@ -13,12 +13,13 @@
 //! outside a repository get no author or age.
 
 use crate::git::{Blamer, LineAuthor};
-use crate::limits::cap_output;
-use crate::syntax::sources::{MAX_FILES, MAX_TOTAL_BYTES, TIME_BUDGET};
-use crate::syntax::{self, LangSpec, is_comment, lang_for_path};
-use crate::walk::{
-    Target, WalkOpts, check_budget, clamp_results, collect_files, is_scannable, shown,
+use crate::limits::{cap_output, format_age};
+use crate::scan::{
+    self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, check_budget, push_file_notes, push_timeout_note,
+    read_each,
 };
+use crate::syntax::{self, LangSpec, is_comment, lang_for_path};
+use crate::walk::{Target, WalkOpts, clamp_results, collect_files};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, clip, plural};
 use regex::Regex;
@@ -27,11 +28,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::Node;
 
-pub const DEFAULT_MAX_RESULTS: usize = 100;
-pub const MAX_MAX_RESULTS: usize = 1000;
 /// The markers searched for when none are given.
 const DEFAULT_MARKERS: [&str; 4] = ["TODO", "FIXME", "HACK", "XXX"];
 /// Longest comment text shown, in characters.
@@ -52,7 +51,6 @@ const PLAIN_NAMES: [&str; 3] = ["Makefile", "Dockerfile", "CMakeLists.txt"];
 const LEADERS: [&str; 5] = ["//", "#", "/*", "--", "<!--"];
 /// Characters that decorate the start of a comment line: `///`, `/**`, ` * `, `# `, `<!--`.
 const DECORATION: &[char] = &['/', '*', '#', '!', '-', '<', ' ', '\t'];
-const SECS_PER_DAY: i64 = 86_400;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,7 +123,7 @@ impl Tool for FindTodos {
         let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
         let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || {
+        scan::blocking("todo search", move || {
             let files = collect_files(
                 &base,
                 WalkOpts::default(),
@@ -136,29 +134,23 @@ impl Tool for FindTodos {
             .map_err(ToolError::InvalidInput)?;
             let (searchable, other): (Vec<_>, Vec<_>) =
                 files.into_iter().partition(|f| searchable(f));
-            check_budget(&searchable, MAX_FILES, MAX_TOTAL_BYTES)?;
+            let searchable: Vec<_> = searchable.into_iter().map(|f| (f, ())).collect();
+            check_budget(
+                &searchable
+                    .iter()
+                    .map(|(f, _)| f.clone())
+                    .collect::<Vec<_>>(),
+            )?;
             let mut scan = Scan {
                 other: other.len(),
                 ..Scan::default()
             };
-            let started = Instant::now();
-            for file in &searchable {
-                if started.elapsed() > TIME_BUDGET {
-                    scan.timed_out = true;
-                    break;
-                }
-                if !is_scannable(file) {
-                    scan.unreadable += 1;
-                    continue;
-                }
-                let Ok(source) = std::fs::read(file) else {
-                    scan.unreadable += 1;
-                    continue;
-                };
+            let pass = read_each(&searchable, &root, &ctx.cancel, |path, (), source, _| {
                 scan.files += 1;
-                scan.items
-                    .extend(todos_in(&shown(&root, file), file, &source, &markers));
-            }
+                scan.items.extend(todos_in(path, source, &markers));
+            })?;
+            scan.unreadable = pass.unreadable;
+            scan.timed_out = pass.timed_out;
             let blamed = if input.blame {
                 annotate(&ctx, &mut scan)
             } else {
@@ -171,7 +163,6 @@ impl Tool for FindTodos {
             ) + &vis.note())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("todo search task failed: {e}")))?
         .map(ToolOutput::text)
     }
 }
@@ -225,10 +216,10 @@ struct Scan {
 }
 
 /// The markers in one file's comments.
-fn todos_in(path: &str, file: &Path, source: &[u8], markers: &Regex) -> Vec<Item> {
+fn todos_in(path: &str, source: &[u8], markers: &Regex) -> Vec<Item> {
     let text = String::from_utf8_lossy(source);
     let lines: Vec<&str> = text.lines().collect();
-    let comments = match lang_for_path(file) {
+    let comments = match lang_for_path(Path::new(path)) {
         Some(spec) => syntax_comments(spec, source),
         None => leader_comments(&lines),
     };
@@ -380,21 +371,11 @@ fn sort(items: &mut [Item]) {
     });
 }
 
-/// `today`, `12d`, `5mo` or `3y`.
-fn age(seconds: i64, now: i64) -> String {
-    let days = (now - seconds).max(0) / SECS_PER_DAY;
-    match days {
-        0 => "today".into(),
-        1..=59 => format!("{days}d"),
-        60..=729 => format!("{}mo", days / 30),
-        _ => format!("{}y", days / 365),
-    }
-}
-
 fn render(scan: &Scan, blame: &BlameOutcome, limit: usize) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let age = |seconds: i64| format_age(Duration::from_secs((now - seconds).max(0).unsigned_abs()));
     let total = scan.items.len();
     let mut out = format!(
         "searched {} file{}; {total} marker{} found\n",
@@ -442,7 +423,7 @@ fn render(scan: &Scan, blame: &BlameOutcome, limit: usize) -> String {
             item.path, item.line, item.marker, item.text
         );
         if let Some(a) = &item.author {
-            let _ = write!(out, "  [{}, {}, {}]", a.name, a.date, age(a.seconds, now));
+            let _ = write!(out, "  [{}, {}, {}]", a.name, a.date, age(a.seconds));
         }
         out.push('\n');
     }
@@ -453,25 +434,14 @@ fn render(scan: &Scan, blame: &BlameOutcome, limit: usize) -> String {
             total - limit
         );
     }
-    let notes = [
-        (scan.other, "of other kinds not searched"),
-        (scan.unreadable, "too large, binary or unreadable"),
-    ];
-    let notes: Vec<String> = notes
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
-    if !notes.is_empty() {
-        let _ = writeln!(out, "files: {}", notes.join(", "));
-    }
-    if scan.timed_out {
-        let _ = writeln!(
-            out,
-            "[stopped after {}s; narrow path or use include/exclude]",
-            TIME_BUDGET.as_secs()
-        );
-    }
+    push_file_notes(
+        &mut out,
+        &[
+            (scan.other, "of other kinds not searched"),
+            (scan.unreadable, "too large, binary or unreadable"),
+        ],
+    );
+    push_timeout_note(&mut out, scan.timed_out);
     out
 }
 
@@ -706,21 +676,5 @@ mod tests {
             out.contains("1 marker found") && out.contains("hidden by permission rules"),
             "{out}"
         );
-    }
-
-    #[test]
-    fn ages_read_naturally() {
-        let now = 1_000 * SECS_PER_DAY;
-        for (days, want) in [
-            (0, "today"),
-            (1, "1d"),
-            (59, "59d"),
-            (60, "2mo"),
-            (729, "24mo"),
-            (730, "2y"),
-            (-5, "today"),
-        ] {
-            assert_eq!(age(now - days * SECS_PER_DAY, now), want, "{days}");
-        }
     }
 }

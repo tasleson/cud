@@ -27,11 +27,12 @@
 //! comprehension `for` clauses and Rust `?` are not counted.
 
 use crate::limits::cap_output;
-use crate::syntax::sources::{TIME_BUDGET, collect_sources};
+use crate::scan::{self, push_file_notes, push_timeout_note};
+use crate::syntax::sources::collect_sources;
 use crate::syntax::{self, Func, LangSpec, Role, children};
 use crate::walk::{Target, Visibility, clamp_results};
 use async_trait::async_trait;
-use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
+use codeforme_core::{CancellationToken, Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -141,11 +142,11 @@ impl Tool for CodeMetrics {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: Input = ToolError::parse_input(input)?;
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
-        tokio::task::spawn_blocking(move || {
-            measure_tree(&root, &base, &input, &vis).map(|out| out + &vis.note())
+        let cancel = ctx.cancel.clone();
+        scan::blocking("metrics", move || {
+            measure_tree(&root, &base, &input, &vis, &cancel).map(|out| out + &vis.note())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("metrics task failed: {e}")))?
         .map(ToolOutput::text)
     }
 }
@@ -452,6 +453,7 @@ fn measure_tree(
     base: &Path,
     input: &Input,
     vis: &Visibility,
+    cancel: &CancellationToken,
 ) -> Result<String, ToolError> {
     let limits = input.thresholds();
     let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
@@ -462,7 +464,7 @@ fn measure_tree(
     sources.check_budget()?;
 
     let mut entries = Vec::new();
-    let pass = sources.for_each(root, |path, spec, source, deadline| {
+    let pass = sources.for_each(root, cancel, |path, spec, source, deadline| {
         let Ok((funcs, syntax_error)) = analyze(spec, source, deadline) else {
             totals.failed += 1;
             return;
@@ -481,7 +483,7 @@ fn measure_tree(
                 func,
             });
         }
-    });
+    })?;
     totals.unreadable += pass.unreadable;
     totals.timed_out = pass.timed_out;
     entries.sort_by(|a, b| {
@@ -509,26 +511,16 @@ fn summary_line(totals: &Totals, over: usize, limits: &Thresholds) -> String {
         limits.nesting,
         limits.params,
     );
-    let notes = [
-        (totals.unsupported, "unsupported language"),
-        (totals.unreadable, "too large, binary or unreadable"),
-        (totals.failed, "not parsed or measured in time"),
-        (totals.syntax_errors, "with syntax errors, measured anyway"),
-    ];
-    let notes: Vec<String> = notes
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
-    if !notes.is_empty() {
-        out.push_str(&format!("files: {}\n", notes.join(", ")));
-    }
-    if totals.timed_out {
-        out.push_str(&format!(
-            "[stopped after {}s; narrow path or use include/exclude]\n",
-            TIME_BUDGET.as_secs()
-        ));
-    }
+    push_file_notes(
+        &mut out,
+        &[
+            (totals.unsupported, "unsupported language"),
+            (totals.unreadable, "too large, binary or unreadable"),
+            (totals.failed, "not parsed or measured in time"),
+            (totals.syntax_errors, "with syntax errors, measured anyway"),
+        ],
+    );
+    push_timeout_note(&mut out, totals.timed_out);
     out
 }
 

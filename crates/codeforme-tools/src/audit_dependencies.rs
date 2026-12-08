@@ -5,7 +5,7 @@
 //! GitHub archive of `rustsec/advisory-db`, downloaded with `reqwest`, unpacked into the
 //! user's cache directory and reused for [`CACHE_TTL`].
 
-use crate::limits::cap_output;
+use crate::limits::{cap_output, format_age};
 use crate::path::resolve_in_workspace;
 use crate::walk::{Target, shown};
 use async_trait::async_trait;
@@ -648,17 +648,6 @@ fn audit(db: &Database, lockfile: &Lockfile) -> Audit {
     }
 }
 
-/// `3 hours`, `2 days`: coarse, for how old the cache is.
-pub(crate) fn format_age(age: Duration) -> String {
-    let (n, unit) = match age.as_secs() {
-        s if s < 60 => return "under a minute".into(),
-        s if s < 3600 => (s / 60, "minute"),
-        s if s < 86_400 => (s / 3600, "hour"),
-        s => (s / 86_400, "day"),
-    };
-    format!("{n} {unit}{}", plural(n as usize))
-}
-
 fn patched(v: &Vulnerability) -> String {
     let reqs: Vec<String> = v.versions.patched().iter().map(|r| r.to_string()).collect();
     if reqs.is_empty() {
@@ -1259,21 +1248,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             err.contains("no cached copy") && err.contains("network unreachable"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn ages_read_naturally() {
-        for (secs, want) in [
-            (5, "under a minute"),
-            (60, "1 minute"),
-            (150, "2 minutes"),
-            (3600, "1 hour"),
-            (7200 + 60, "2 hours"),
-            (86_400, "1 day"),
-            (3 * 86_400 + 5, "3 days"),
-        ] {
-            assert_eq!(format_age(Duration::from_secs(secs)), want, "{secs}");
-        }
     }
 
     fn tool(cache: &Path, stub: &Arc<Stub>) -> AuditDependencies {

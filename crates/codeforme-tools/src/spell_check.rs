@@ -11,10 +11,11 @@
 //! `check-*` switches, `pyproject.toml` settings, configs in sub-directories) is not honored.
 
 use crate::limits::cap_output;
-use crate::syntax::sources::{MAX_FILES, MAX_TOTAL_BYTES, TIME_BUDGET};
-use crate::walk::{
-    Target, WalkOpts, check_budget, clamp_results, collect_files, is_scannable, shown,
+use crate::scan::{
+    self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, check_budget, push_file_notes, push_timeout_note,
+    read_each,
 };
+use crate::walk::{Target, WalkOpts, clamp_results, collect_files};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use regex::Regex;
@@ -24,13 +25,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::Instant;
 use typos::Status;
 use typos::tokens::{Case, Identifier, Tokenizer, Word};
 use unicase::UniCase;
 
-pub const DEFAULT_MAX_RESULTS: usize = 100;
-pub const MAX_MAX_RESULTS: usize = 1000;
 /// The config files typos looks for, first one wins.
 const CONFIG_NAMES: [&str; 3] = ["typos.toml", "_typos.toml", ".typos.toml"];
 /// Generated or machine-written files that are not worth proofreading.
@@ -240,7 +238,8 @@ impl Tool for SpellCheck {
         let input: Input = ToolError::parse_input(input)?;
         let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
-        tokio::task::spawn_blocking(move || {
+        let cancel = ctx.cancel.clone();
+        scan::blocking("spell check", move || {
             let (config_name, config, config_note) = load_config(&root);
             let dictionary = Dictionary::new(&config.default).map_err(ToolError::InvalidInput)?;
             let mut exclude = input.exclude.clone();
@@ -250,56 +249,32 @@ impl Tool for SpellCheck {
                 .map_err(ToolError::InvalidInput)?;
             let (files, generated): (Vec<_>, Vec<_>) =
                 files.into_iter().partition(|f| !is_generated(f));
-            check_budget(&files, MAX_FILES, MAX_TOTAL_BYTES)?;
+            check_budget(&files)?;
 
             let tokenizer = Tokenizer::new();
-            let started = Instant::now();
-            let (mut checked, mut unreadable, mut timed_out) = (0, 0, false);
-            let mut findings = Vec::new();
-            for file in &files {
-                if started.elapsed() > TIME_BUDGET {
-                    timed_out = true;
-                    break;
-                }
-                let Some(text) = is_scannable(file)
-                    .then(|| std::fs::read(file).ok())
-                    .flatten()
-                else {
-                    unreadable += 1;
-                    continue;
-                };
+            let files: Vec<_> = files.into_iter().map(|f| (f, ())).collect();
+            let (mut checked, mut findings) = (0, Vec::new());
+            let pass = read_each(&files, &root, &cancel, |path, (), bytes, _| {
                 checked += 1;
-                let text = String::from_utf8_lossy(&text);
-                findings.extend(check(&shown(&root, file), &text, &tokenizer, &dictionary));
-            }
+                let text = String::from_utf8_lossy(bytes);
+                findings.extend(check(path, &text, &tokenizer, &dictionary));
+            })?;
             let mut out = render(&findings, checked, limit);
-            let notes = [
-                (generated.len(), "generated or lock files skipped"),
-                (unreadable, "too large, binary or unreadable"),
-            ];
-            let notes: Vec<String> = notes
-                .iter()
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, w)| format!("{n} {w}"))
-                .collect();
-            if !notes.is_empty() {
-                let _ = writeln!(out, "files: {}", notes.join(", "));
-            }
+            push_file_notes(
+                &mut out,
+                &[
+                    (generated.len(), "generated or lock files skipped"),
+                    (pass.unreadable, "too large, binary or unreadable"),
+                ],
+            );
             if let (Some(name), None) = (config_name, &config_note) {
                 let _ = writeln!(out, "config: {name}");
             }
             out.extend(config_note.map(|n| format!("config: {n}\n")));
-            if timed_out {
-                let _ = writeln!(
-                    out,
-                    "[stopped after {}s; narrow path or use include/exclude]",
-                    TIME_BUDGET.as_secs()
-                );
-            }
+            push_timeout_note(&mut out, pass.timed_out);
             Ok(cap_output(out, "lower max_results or narrow path") + &vis.note())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("spell check task failed: {e}")))?
         .map(ToolOutput::text)
     }
 }

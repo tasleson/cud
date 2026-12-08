@@ -17,7 +17,8 @@
 //! not `Option::unwrap(x)`.
 
 use crate::limits::cap_output;
-use crate::syntax::sources::{TIME_BUDGET, collect_sources};
+use crate::scan::{self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, push_timeout_note};
+use crate::syntax::sources::collect_sources;
 use crate::syntax::{self, LangSpec, risk_kinds};
 use crate::walk::{Target, clamp_results};
 use async_trait::async_trait;
@@ -28,8 +29,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tree_sitter::{Node, Query, QueryCursor, StreamingIterator};
 
-pub const DEFAULT_MAX_RESULTS: usize = 100;
-pub const MAX_MAX_RESULTS: usize = 1000;
 /// Longest source line shown, in characters.
 const LINE_CHARS: usize = 120;
 /// The capture every risk pattern names the node to report with.
@@ -115,13 +114,14 @@ impl Tool for FindRiskyCode {
         }
         let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
-        tokio::task::spawn_blocking(move || {
+        let cancel = ctx.cancel.clone();
+        scan::blocking("risk scan", move || {
             let sources = collect_sources(&base, &input.include, &input.exclude, &vis)?;
             sources.check_budget()?;
             let mut totals = Totals::default();
             let mut queries: BTreeMap<&str, Option<(Query, Vec<&'static str>)>> = BTreeMap::new();
             let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
-            let pass = sources.for_each(&root, |path, spec, source, _| {
+            let pass = sources.for_each(&root, &cancel, |path, spec, source, _| {
                 if !input.include_tests && is_test_path(path) {
                     totals.test_files += 1;
                     return;
@@ -152,19 +152,12 @@ impl Tool for FindRiskyCode {
                 if !found.is_empty() {
                     by_file.insert(path.to_string(), found);
                 }
-            });
+            })?;
             let mut out = render(&by_file, &totals, input.include_tests, limit);
-            if pass.timed_out {
-                let _ = writeln!(
-                    out,
-                    "[stopped after {}s; narrow path or use include/exclude]",
-                    TIME_BUDGET.as_secs()
-                );
-            }
+            push_timeout_note(&mut out, pass.timed_out);
             Ok(cap_output(out, "lower max_results or narrow path") + &vis.note())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("risk scan task failed: {e}")))?
         .map(ToolOutput::text)
     }
 }

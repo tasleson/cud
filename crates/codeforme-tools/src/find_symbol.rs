@@ -3,7 +3,8 @@
 //! files and parses those that mention the name.
 
 use crate::limits::cap_output;
-use crate::syntax::sources::{TIME_BUDGET, collect_sources};
+use crate::scan::{self, push_timeout_note};
+use crate::syntax::sources::collect_sources;
 use crate::syntax::{self, DefKind, Definition};
 use crate::walk::{Target, clamp_results};
 use async_trait::async_trait;
@@ -166,11 +167,12 @@ impl Tool for FindSymbol {
         let query = Query::new(&input)?;
         let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
-        tokio::task::spawn_blocking(move || {
+        let cancel = ctx.cancel.clone();
+        scan::blocking("symbol search", move || {
             let sources = collect_sources(&base, &input.include, &input.exclude, &vis)?;
             sources.check_budget()?;
             let mut hits = Vec::new();
-            let pass = sources.for_each(&root, |path, spec, source, _| {
+            let pass = sources.for_each(&root, &cancel, |path, spec, source, _| {
                 if !query.mentioned_in(source) {
                     return;
                 }
@@ -186,7 +188,7 @@ impl Tool for FindSymbol {
                         });
                     }
                 }
-            });
+            })?;
             hits.sort_by(|a, b| (a.rank, &a.path, a.def.line).cmp(&(b.rank, &b.path, b.def.line)));
             let mut out = render(&hits, sources.files.len(), limit);
             if sources.unsupported > 0 {
@@ -197,17 +199,10 @@ impl Tool for FindSymbol {
                     plural(sources.unsupported)
                 );
             }
-            if pass.timed_out {
-                let _ = writeln!(
-                    out,
-                    "[stopped after {}s; narrow path or use include/exclude]",
-                    TIME_BUDGET.as_secs()
-                );
-            }
+            push_timeout_note(&mut out, pass.timed_out);
             Ok(cap_output(out, "lower max_results or narrow path") + &vis.note())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("symbol search task failed: {e}")))?
         .map(ToolOutput::text)
     }
 }
