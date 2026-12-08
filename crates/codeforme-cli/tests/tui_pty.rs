@@ -181,6 +181,83 @@ fn ctrl_c_on_an_empty_prompt_quits() {
     let _ = tui.child.wait();
 }
 
+const WRITE_SCRIPT: &str = r#"[
+  {"tools": [["w1", "write", "{\"path\": \"made.txt\", \"content\": \"hi\\n\"}"]]},
+  {"text": "all done"}
+]"#;
+
+fn start_with_script(dir: &Path, script: &str) -> (Tui, std::path::PathBuf) {
+    let workspace = dir.join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let file = dir.join("script.json");
+    std::fs::write(&file, script).unwrap();
+    let tui = Tui::start(
+        &["chat", "--mock-script", file.to_str().unwrap()],
+        None,
+        &workspace,
+        dir,
+    );
+    (tui, workspace)
+}
+
+#[test]
+#[ignore = "needs a pty"]
+fn permission_modal_is_answered_with_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"make a file\r");
+    let screen = tui.wait_for("Allow write?", Duration::from_secs(10));
+    assert!(
+        screen.contains("made.txt") && screen.contains("[a]lways"),
+        "{screen}"
+    );
+    assert!(
+        !ws.join("made.txt").exists(),
+        "nothing is written before the answer"
+    );
+    tui.send(b"y");
+    tui.wait_for("all done", Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("made.txt")).unwrap(),
+        "hi\n"
+    );
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
+#[test]
+#[ignore = "needs a pty"]
+fn esc_denies_and_ctrl_c_closes_the_modal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"make a file\r");
+    tui.wait_for("Allow write?", Duration::from_secs(10));
+    // Esc alone is also the start of escape sequences; give the terminal a moment to tell
+    tui.send(b"\x1b");
+    tui.wait_for("all done", Duration::from_secs(10));
+    assert!(!ws.join("made.txt").exists(), "denied");
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+
+    // Ctrl-C while the question is open cancels the turn and closes the modal
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"make a file\r");
+    tui.wait_for("Allow write?", Duration::from_secs(10));
+    tui.send(&[0x03]);
+    let screen = tui.wait_for("interrupted", Duration::from_secs(10));
+    assert!(!screen.contains("Allow write?"), "{screen}");
+    assert!(!ws.join("made.txt").exists());
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
 /// One short prompt against a real OpenAI-compatible server.
 #[test]
 #[ignore = "needs a pty and a live server"]

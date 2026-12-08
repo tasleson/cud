@@ -10,7 +10,7 @@ use codeforme_core::{
 };
 use codeforme_perm::{Mode, Prompter};
 use codeforme_providers::anthropic::Effort;
-use codeforme_tools::{ConversationWriter, SessionMeta, SessionStore, user_turn};
+use codeforme_tools::{ConversationWriter, NoticeSink, SessionMeta, SessionStore, user_turn};
 use codeforme_usage::{Cost, Ledger, UsageTracker};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -139,6 +139,8 @@ pub struct SessionOptions {
     pub max_tokens: Option<u32>,
     pub mode: Mode,
     pub prompter: Arc<dyn Prompter>,
+    /// Where tools send warnings for the user (stderr when `None`).
+    pub notices: Option<NoticeSink>,
 }
 
 /// A started or resumed conversation, ready for turns.
@@ -152,6 +154,8 @@ pub struct Session {
     conversation: Arc<ConversationWriter>,
     /// Messages the conversation already had when it was opened.
     pub resumed_messages: usize,
+    /// Problems found while starting that the user should see (the caller decides where).
+    pub warnings: Vec<String>,
 }
 
 fn new_session_id() -> String {
@@ -241,11 +245,12 @@ impl Prepared {
         if let Some(l) = ledger.clone() {
             tracker = tracker.with_ledger(l);
         }
+        let mut warnings = Vec::new();
         if budget.is_some() && !tracker.has_price(&choice.model) {
-            eprintln!(
-                "warning: no pricing for `{}`, so the budget cannot be enforced (add pricing to config)",
+            warnings.push(format!(
+                "no pricing for `{}`, so the budget cannot be enforced (add pricing to config)",
                 choice.model
-            );
+            ));
         }
         let mut agent_config = AgentConfig::new(&choice.model, SYSTEM_PROMPT);
         if let Some(n) = config.max_iterations {
@@ -286,6 +291,7 @@ impl Prepared {
             sandbox: config.sandbox,
             sandbox_write_paths: config.sandbox_write_paths.clone(),
             prompter: options.prompter.clone(),
+            notices: options.notices.clone(),
         })?;
         let sink_writer = wiring.conversation.clone();
         let agent = Agent::new(
@@ -306,6 +312,7 @@ impl Prepared {
             ledger,
             store: SessionStore::new(sessions),
             conversation: wiring.conversation,
+            warnings,
         })
     }
 }
@@ -424,6 +431,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             prompter: Arc::new(UnavailablePrompter),
+            notices: None,
         })
         .unwrap();
         let sink = w.conversation.clone();
@@ -522,6 +530,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             prompter: Arc::new(UnavailablePrompter),
+            notices: None,
         })
         .unwrap();
         w.registry.specs()

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
 use codeforme_tools::{
-    Checkpoints, ConversationWriter, SandboxConfig, SandboxMode, SessionMeta, ToolEnv,
+    Checkpoints, ConversationWriter, NoticeSink, SandboxConfig, SandboxMode, SessionMeta, ToolEnv,
     registry_with_env,
 };
 use serde_json::Value;
@@ -33,6 +33,8 @@ pub struct WiringOptions<'a> {
     pub sandbox: SandboxMode,
     pub sandbox_write_paths: Vec<PathBuf>,
     pub prompter: Arc<dyn Prompter>,
+    /// Where warnings for the user go (stderr when `None`).
+    pub notices: Option<NoticeSink>,
 }
 
 /// Permission checks plus the turn signal for checkpoints.
@@ -75,7 +77,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         ConversationWriter::open(checkpoints.session_dir())
             .context("cannot set up the conversation file")?,
     );
-    let env = ToolEnv::new(checkpoints.clone());
+    let env = ToolEnv::with_notices(checkpoints.clone(), opts.notices);
     let registry = registry_with_env(
         env,
         SandboxConfig {
@@ -384,6 +386,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             prompter: switch.clone(),
+            notices: None,
         })
         .unwrap();
 

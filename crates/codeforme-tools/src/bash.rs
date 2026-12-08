@@ -346,7 +346,7 @@ impl Tool for Bash {
         let git_changes = git_before.changes();
         for w in warnings(&root, &git_changes) {
             // the human sees it even without --verbose
-            eprintln!("{w}");
+            self.env.notice(&w);
             text.push_str(&w);
             text.push('\n');
         }
@@ -674,6 +674,42 @@ mod tests {
         assert!(out.contains("exit code: 0"), "{out}");
         assert!(f.exists(".git/hooks/pre-commit"));
         assert!(off().description().contains(".git"));
+    }
+
+    /// A full-screen UI must not have a stray line written to stderr in the middle of
+    /// its screen: the warning goes to the sink the environment was given.
+    #[tokio::test]
+    async fn git_warnings_go_to_the_notice_sink() {
+        let f = Fixture::new(&[(".git/HEAD", "ref: refs/heads/main\n")]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let env = ToolEnv::with_notices(
+            Arc::new(crate::env::NoRecorder),
+            Some(Arc::new(move |t: &str| {
+                sink.lock().unwrap().push(t.to_string())
+            })),
+        );
+        let bash = Bash::new(
+            env,
+            SandboxConfig {
+                mode: SandboxMode::Off,
+                extra_write_paths: Vec::new(),
+            },
+        );
+        let out = f
+            .run(
+                &bash,
+                json!({"command": "mkdir -p .git/hooks && echo hook > .git/hooks/pre-commit"}),
+            )
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].contains("created .git/hooks/pre-commit"),
+            "{seen:?}"
+        );
+        assert!(out.contains(seen[0].as_str()), "{out}");
     }
 
     #[tokio::test]

@@ -9,8 +9,9 @@ use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, prepare
 use crate::terminal::{Terminal, TerminalGuard};
 use anyhow::{Result, bail};
 use codeforme_core::{CancellationToken, FinishReason, plural};
-use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
-use codeforme_tui::app::{App, Effect, Event, NoticeLevel};
+use codeforme_perm::Mode;
+use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel};
+use codeforme_tui::prompter::{Emit, Replies, TuiPrompter};
 use codeforme_tui::ratatui::crossterm::event::{self, Event as TermEvent};
 use codeforme_tui::render;
 use codeforme_tui::status::Status;
@@ -54,6 +55,7 @@ struct Chat {
     slot: Slot,
     tx: UnboundedSender<Msg>,
     cancel: Option<CancellationToken>,
+    replies: Arc<Replies>,
 }
 
 pub fn is_interactive() -> bool {
@@ -98,12 +100,24 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         Mode::Normal
     };
     let (tx, rx) = unbounded_channel::<Msg>();
-    let prompter: Arc<dyn Prompter> = Arc::new(UnavailablePrompter);
+    // Everything that wants the user's attention goes through the event channel, never to
+    // stderr: the screen belongs to the TUI.
+    let emit: Emit = {
+        let tx = tx.clone();
+        Arc::new(move |event| {
+            let _ = tx.send(Msg::Ui(event));
+        })
+    };
+    let prompter = Arc::new(TuiPrompter::new(emit.clone()));
+    let replies = prompter.replies();
     let options = SessionOptions {
         budget: args.budget,
         max_tokens: args.max_tokens,
         mode,
         prompter,
+        notices: Some(Arc::new(move |text: &str| {
+            emit(Event::Notice(Notice::new(NoticeLevel::Warning, text)));
+        })),
     };
 
     let workspace = std::env::current_dir()?;
@@ -139,6 +153,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         slot: Slot::Prepared(Box::new(prepared)),
         tx: tx.clone(),
         cancel: None,
+        replies,
     };
     let (guard, mut terminal) = TerminalGuard::enter()?;
     spawn_input_thread(tx.clone());
@@ -269,7 +284,7 @@ impl Chat {
                     c.cancel();
                 }
             }
-            Effect::AnswerPermission { .. } => {}
+            Effect::AnswerPermission { id, answer } => self.replies.answer(id, answer),
             Effect::Quit => *quit = true,
         }
     }
@@ -293,6 +308,9 @@ impl Chat {
                 return;
             }
         };
+        for w in std::mem::take(&mut session.warnings) {
+            app.push_notice(NoticeLevel::Warning, w);
+        }
         let cancel = CancellationToken::new();
         session.set_cancel(cancel.clone());
         self.cancel = Some(cancel);

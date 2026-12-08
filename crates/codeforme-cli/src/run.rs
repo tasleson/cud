@@ -59,8 +59,12 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         max_tokens: args.max_tokens,
         mode,
         prompter,
+        notices: None,
     };
     let mut session = prepared.open(&config, &options, &args.prompt)?;
+    for w in &session.warnings {
+        eprintln!("warning: {w}");
+    }
     let session_id = session.id.clone();
     if session.resumed_messages > 0 && !args.json {
         eprintln!(

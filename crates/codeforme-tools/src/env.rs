@@ -76,21 +76,40 @@ pub struct PathGuard {
     _guards: Vec<OwnedMutexGuard<()>>,
 }
 
+/// Receives warnings meant for the person at the keyboard (e.g. that a shell command changed
+/// `.git`). Without one they go to stderr; a full-screen UI supplies its own.
+pub type NoticeSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct ToolEnv {
     reads: Mutex<HashMap<PathBuf, FileStamp>>,
     /// Weak, so a path's lock disappears once nobody holds or awaits it and the map
     /// cannot grow with every path ever touched.
     locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     recorder: Arc<dyn Recorder>,
+    notices: Option<NoticeSink>,
 }
 
 impl ToolEnv {
     pub fn new(recorder: Arc<dyn Recorder>) -> Arc<ToolEnv> {
+        Self::with_notices(recorder, None)
+    }
+
+    /// Like [`ToolEnv::new`], with warnings for the user going to `notices` (stderr when `None`).
+    pub fn with_notices(recorder: Arc<dyn Recorder>, notices: Option<NoticeSink>) -> Arc<ToolEnv> {
         Arc::new(ToolEnv {
             reads: Mutex::default(),
             locks: Mutex::default(),
             recorder,
+            notices,
         })
+    }
+
+    /// Tell the user something that should not wait for the model to relay it.
+    pub fn notice(&self, text: &str) {
+        match &self.notices {
+            Some(sink) => sink(text),
+            None => eprintln!("{text}"),
+        }
     }
 
     /// An environment with no checkpointing.
