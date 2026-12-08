@@ -10,11 +10,19 @@ use std::sync::LazyLock;
 pub(crate) const ALLOW_MARKER: &str = "codeforme:allow-secret";
 /// Lines longer than this (minified bundles, data blobs) are only scanned up to here.
 const MAX_LINE_BYTES: usize = 10_000;
-/// Minimum Shannon entropy (bits per character) for the generic assignment rule. Words and
-/// repeated patterns score lower; random tokens score above 3.5.
-const GENERIC_MIN_ENTROPY: f64 = 3.0;
-/// Entropy floor for formats whose prefix is short enough to occur in ordinary words.
-const PREFIX_MIN_ENTROPY: f64 = 3.0;
+/// Shannon entropy (bits per character) a value of [`ENTROPY_BASE_LEN`] characters needs.
+/// Repeated patterns score near zero; random tokens score 3.5 and up. Short values get a
+/// low bar because a weak password has little entropy by nature.
+const ENTROPY_FLOOR: f64 = 2.0;
+/// Extra bits per character required for every character beyond [`ENTROPY_BASE_LEN`]: a
+/// long value that is not random is more likely prose or an identifier.
+const ENTROPY_PER_EXTRA_CHAR: f64 = 0.05;
+/// The most entropy ever required.
+const ENTROPY_CEILING: f64 = 3.5;
+/// The length the generic rule's regex accepts at least.
+const ENTROPY_BASE_LEN: usize = 8;
+/// Rule id whose previews show no characters of the value (it has no fixed prefix).
+const GENERIC_RULE_ID: &str = "generic-secret";
 /// A value whose last this many characters are all the same is a placeholder.
 const REPEAT_TAIL_CHARS: usize = 12;
 /// Characters of a secret shown at most in the preview.
@@ -34,10 +42,6 @@ const PLACEHOLDERS: &[&str] = &[
     "todo",
     "xxxx",
     "****",
-    "<",
-    ">",
-    "${",
-    "{{",
     "%s",
     "%(",
     "$(",
@@ -48,7 +52,10 @@ struct Rule {
     pattern: &'static str,
     /// Capture group holding the secret (0 is the whole match).
     group: usize,
-    min_entropy: Option<f64>,
+    /// Drop values that are too regular to be random; see [`min_entropy`].
+    check_entropy: bool,
+    /// Also drop values that read as names, or (for key formats) lack a character mix.
+    check_shape: bool,
 }
 
 const fn rule(id: &'static str, pattern: &'static str) -> Rule {
@@ -56,7 +63,8 @@ const fn rule(id: &'static str, pattern: &'static str) -> Rule {
         id,
         pattern,
         group: 0,
-        min_entropy: None,
+        check_entropy: false,
+        check_shape: false,
     }
 }
 
@@ -78,7 +86,8 @@ const RULES: &[Rule] = &[
     rule("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     rule("anthropic-api-key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
     Rule {
-        min_entropy: Some(PREFIX_MIN_ENTROPY),
+        check_entropy: true,
+        check_shape: true,
         ..rule(
             "openai-api-key",
             r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}",
@@ -94,10 +103,24 @@ const RULES: &[Rule] = &[
     ),
     Rule {
         group: 1,
-        min_entropy: Some(GENERIC_MIN_ENTROPY),
+        check_entropy: true,
+        check_shape: true,
         ..rule(
-            "generic-secret",
-            r#"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key)[\w.-]*["']?\s*[:=]>?\s*["']([^"'\s]{8,})["']"#,
+            GENERIC_RULE_ID,
+            // quoted value: `password = "..."`, `"token": "..."`, Go's `:=`, Ruby's `=>`
+            r#"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key)[\w.-]*["']?\s*(?::=|=>|[:=])\s*["']([^"'\s]{8,})["']"#,
+        )
+    },
+    Rule {
+        group: 1,
+        check_entropy: true,
+        check_shape: true,
+        ..rule(
+            GENERIC_RULE_ID,
+            // unquoted value, YAML/INI/dotenv style: the whole line is `key: value` or
+            // `KEY=value`, optionally with a trailing comment. Anchoring to the line start
+            // keeps code such as `let password = other;` or `password: String,` out.
+            r#"(?i)^\s*(?:-\s+)?(?:export\s+)?[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key)[\w.-]*\s*[:=]\s*([^\s"'`(){}\[\]<>;,#]{8,})\s*(?:#.*)?$"#,
         )
     },
 ];
@@ -143,22 +166,54 @@ pub(crate) fn entropy(s: &str) -> f64 {
         .sum()
 }
 
+/// Entropy a value of `len` characters must reach to count as random.
+fn min_entropy(len: usize) -> f64 {
+    let extra = len.saturating_sub(ENTROPY_BASE_LEN) as f64;
+    (ENTROPY_FLOOR + extra * ENTROPY_PER_EXTRA_CHAR).min(ENTROPY_CEILING)
+}
+
+/// Does the value read as a name (`database_connection_string`, `my-super-key.name`)
+/// rather than a credential? Letters of one case joined by separators, with no digit.
+fn looks_like_name(value: &str) -> bool {
+    let letters = || value.chars().filter(|c| c.is_alphabetic());
+    value
+        .chars()
+        .all(|c| c.is_alphabetic() || matches!(c, '_' | '-' | '.' | '/'))
+        && (letters().all(char::is_lowercase) || letters().all(char::is_uppercase))
+}
+
+/// API keys of the `sk-` family are base62: a lowercase-only, digit-poor or kebab-case
+/// string after the prefix is a slug such as `sk-learn-...`, not a key.
+fn has_key_charset(value: &str) -> bool {
+    let has = |f: fn(&char) -> bool| value.chars().any(|c| f(&c));
+    has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase) && has(char::is_ascii_digit)
+}
+
 /// Obvious stand-ins: template variables, "changeme", "xxxx", one repeated character.
 fn is_placeholder(value: &str) -> bool {
     let lower = value.to_lowercase();
+    let wrapped = |open: &str, close: &str| value.starts_with(open) && value.ends_with(close);
     // Formats keep their prefix, so judge the tail: `ghp_aaaa...` is as fake as `aaaa...`.
     let tail: Vec<char> = value.chars().rev().take(REPEAT_TAIL_CHARS).collect();
     let repeated = tail.windows(2).all(|w| w[0] == w[1]);
-    repeated || value.starts_with('$') || PLACEHOLDERS.iter().any(|p| lower.contains(p))
+    repeated
+        || value.starts_with('$')
+        || wrapped("<", ">")
+        || wrapped("{{", "}}")
+        || PLACEHOLDERS.iter().any(|p| lower.contains(p))
 }
 
-/// `AKIA…` plus the length: enough to recognise the value, not to use it.
-fn redact(secret: &str) -> String {
+/// `AKIA…` plus the length: enough to recognise the value, not to use it. Values without a
+/// fixed prefix (the generic rule) show no characters at all, since any of them could be
+/// the secret's own.
+fn redact(secret: &str, show_prefix: bool) -> String {
     let len = secret.chars().count();
-    let prefix: String = secret
-        .chars()
-        .take((len / 4).min(PREVIEW_MAX_PREFIX))
-        .collect();
+    let shown = if show_prefix {
+        (len / 4).min(PREVIEW_MAX_PREFIX)
+    } else {
+        0
+    };
+    let prefix: String = secret.chars().take(shown).collect();
     format!("{prefix}… ({len} chars)")
 }
 
@@ -189,8 +244,8 @@ fn scan_line(line: &str) -> Vec<Finding> {
             let span = m.range();
             if overlaps(&taken, &span)
                 || is_placeholder(secret)
-                || rule.min_entropy.is_some_and(|min| entropy(secret) < min)
-                || (rule.id == "generic-secret" && is_url_without_credentials(secret))
+                || (rule.check_entropy && entropy(secret) < min_entropy(secret.chars().count()))
+                || (rule.check_shape && !plausible_secret(rule.id, secret))
             {
                 continue;
             }
@@ -198,11 +253,21 @@ fn scan_line(line: &str) -> Vec<Finding> {
             found.push(Finding {
                 rule: rule.id,
                 line: 0,
-                preview: redact(secret),
+                preview: redact(secret, rule.id != GENERIC_RULE_ID),
             });
         }
     }
     found
+}
+
+/// Shape checks that depend on the rule: generic values must not read as names or plain
+/// endpoints, `sk-` keys must have the base62 character mix.
+fn plausible_secret(rule_id: &str, secret: &str) -> bool {
+    if rule_id == GENERIC_RULE_ID {
+        !looks_like_name(secret) && !is_url_without_credentials(secret)
+    } else {
+        has_key_charset(secret)
+    }
 }
 
 /// Endpoints such as `token_url = "https://..."` are configuration, not credentials.
@@ -357,7 +422,9 @@ mod tests {
             join(&["pass", "word = \"********\""]),
             join(&["to", "ken = \"${API_TOKEN}\""]),
             join(&["to", "ken = \"$API_TOKEN_VALUE\""]),
-            join(&["se", "cret = \"<your secret here>\""]),
+            join(&["se", "cret = \"<aZ3kQ9xLm2PvR8sT>\""]),
+            join(&["se", "cret = \"{{aZ3kQ9xLm2PvR8sT}}\""]),
+            join(&["se", "cret: ${{aZ3kQ9xLm2PvR8sT}}"]),
             join(&["api", "_key = \"your_api_key_here\""]),
             join(&["pass", "word = \"password\""]),
             join(&["pass", "word = \"", &long_word, "\""]),
@@ -401,9 +468,10 @@ mod tests {
         let key = join(&["AK", "IA", "QWERTYUIOPASDFGH"]);
         let f = &scan_text(&key)[0];
         assert_eq!(f.preview, "AKIA… (20 chars)");
+        // no fixed prefix: not even the first characters
         let short = join(&["pass", "word = \"aZ3kQ9xL\""]);
         let f = &scan_text(&short)[0];
-        assert_eq!(f.preview, "aZ… (8 chars)");
+        assert_eq!(f.preview, "… (8 chars)");
         for f in scan_text(&key) {
             assert!(!f.preview.contains("QWERTY"));
         }
@@ -412,8 +480,92 @@ mod tests {
     #[test]
     fn entropy_orders_random_above_repetitive() {
         assert_eq!(entropy("aaaaaaaa"), 0.0);
-        assert!(entropy("abababab") < GENERIC_MIN_ENTROPY);
+        assert!(entropy("abababab") < min_entropy(8));
         assert!(entropy(BODY36) > 4.0);
+    }
+
+    #[test]
+    fn entropy_bar_rises_with_length_up_to_a_ceiling() {
+        assert_eq!(min_entropy(8), ENTROPY_FLOOR);
+        assert!(min_entropy(16) > min_entropy(8));
+        assert_eq!(min_entropy(500), ENTROPY_CEILING);
+    }
+
+    /// `(value, reported)` for a password-like key. Anything token-like is assembled from
+    /// fragments so this file holds no literal credential.
+    #[test]
+    fn generic_rule_tells_names_from_secrets() {
+        let cases: Vec<(&str, String, bool)> = vec![
+            ("token", "database_connection_string".into(), false),
+            ("secret", "my-super-secret-key-name".into(), false),
+            ("secret", "SOME_CONSTANT_NAME".into(), false),
+            ("secret", "path/to/key.file".into(), false),
+            ("password", "password".into(), false),
+            ("password", join(&["Passw", "0rd!"]), true),
+            ("password", join(&["hunter", "2hunter", "2"]), true),
+            (
+                "password",
+                join(&["correct-horse", "-battery-", "staple9"]),
+                true,
+            ),
+            ("password", "aZ3kQ9xLm2PvR8sT".into(), true),
+            ("api_key", join(&["abc", "<d>", "efghijk1"]), true),
+            ("password", "a".repeat(40), false),
+            ("password", "ab".repeat(10), false),
+        ];
+        for (key, value, reported) in cases {
+            let line = format!("{key}{} = \"{value}\"", "");
+            let found = rules_found(&line);
+            let want: &[&str] = if reported { &["generic-secret"] } else { &[] };
+            assert_eq!(found, want, "{line}");
+        }
+    }
+
+    #[test]
+    fn sk_prefix_needs_a_key_like_character_mix() {
+        let slug = join(&["s", "k-learn-gradient-boosting-classifier-v2-final"]);
+        assert_eq!(rules_found(&slug), Vec::<&str>::new(), "{slug}");
+        let key = join(&["s", "k-", BODY36, "aZ3kQ9xLm2PvR8sTb5Nc"]);
+        assert_eq!(rules_found(&key), ["openai-api-key"], "{key}");
+    }
+
+    #[test]
+    fn generic_rule_matches_go_ruby_and_unquoted_forms() {
+        let v = "aZ3kQ9xLm2PvR8sT";
+        let hit = [
+            join(&["pass", "word := \"", v, "\""]),
+            join(&["{ \"api_", "key\" => \"", v, "\" }"]),
+            join(&["DB_PASS", "WORD=", v]),
+            join(&["export API_TO", "KEN=", v]),
+            join(&["  pass", "word: ", v]),
+            join(&["- client_sec", "ret: ", v, "  # prod"]),
+            join(&["db.pass", "word = ", v]),
+        ];
+        for line in hit {
+            assert_eq!(rules_found(&line), ["generic-secret"], "{line}");
+        }
+        let miss = [
+            join(&["let pass", "word = ", v, ";"]),
+            join(&["pass", "word: String,"]),
+            join(&["pass", "word = load_password(path)"]),
+            join(&["pass", "word: ${DB_PASSWORD_VALUE}"]),
+            join(&["se", "cret = self.secret_value"]),
+            join(&["to", "ken: required_when_enabled"]),
+            join(&["pass", "word=changeme123"]),
+            join(&["to", "ken_url: https://example.org/oauth/token"]),
+            join(&["call(pass", "word=", v, ")"]),
+        ];
+        for line in miss {
+            assert_eq!(rules_found(&line), Vec::<&str>::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn angle_brackets_inside_a_value_are_not_placeholders() {
+        assert!(is_placeholder("<your-token>"));
+        assert!(is_placeholder("{{ token }}"));
+        assert!(!is_placeholder("ab<cd>ef"));
+        assert!(!is_placeholder("a>b<c"));
     }
 
     #[test]

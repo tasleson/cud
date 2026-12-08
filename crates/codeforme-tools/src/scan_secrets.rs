@@ -54,7 +54,8 @@ impl Tool for ScanSecrets {
          OpenAI, Anthropic), private key headers, JWTs and `password = \"...\"` style assignments. \
          By default scans files in the workspace (respecting .gitignore); with diff=true scans only \
          the lines added by the uncommitted changes (staged, unstaged and new files). Reports rule, \
-         path:line and a redacted preview; secret values are never shown. Heuristic: expect rare \
+         path:line and a redacted preview: known formats show their first few characters and the \
+         length, `password = \"...\"` style findings only the length; the whole value is never shown. Heuristic: expect rare \
          false positives and misses. Add the comment `codeforme:allow-secret` to a line to accept it."
     }
 
@@ -232,7 +233,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("generic-secret src/db.py:1 aZ3k… (16 chars)"),
+            out.contains("generic-secret src/db.py:1 … (16 chars)"),
             "{out}"
         );
         assert!(
