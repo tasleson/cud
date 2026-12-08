@@ -2,6 +2,7 @@
 //! then add one line to [`register_builtin`].
 
 mod apply_patch;
+mod bash;
 mod diff;
 mod edit;
 mod env;
@@ -13,6 +14,7 @@ mod limits;
 mod list_dir;
 mod path;
 mod read_file;
+mod sandbox;
 mod session;
 #[cfg(test)]
 mod testutil;
@@ -21,6 +23,7 @@ mod walk;
 mod write;
 
 pub use apply_patch::ApplyPatch;
+pub use bash::Bash;
 pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
@@ -31,6 +34,7 @@ pub use grep::Grep;
 pub use list_dir::ListDir;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
+pub use sandbox::{SandboxConfig, SandboxMode, supported as landlock_supported};
 pub use session::{
     Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
     UndoPlan, UndoReport,
@@ -40,19 +44,19 @@ pub use write::Write;
 use codeforme_core::ToolRegistry;
 use std::sync::Arc;
 
-/// Registry with every built-in tool and no checkpointing.
+/// Registry with every built-in tool, no checkpointing and the default sandbox.
 pub fn builtin_registry() -> ToolRegistry {
-    registry_with_env(ToolEnv::detached())
+    registry_with_env(ToolEnv::detached(), SandboxConfig::default())
 }
 
 /// Registry whose tools share `env` (read tracking, locks, checkpoint recorder).
-pub fn registry_with_env(env: Arc<ToolEnv>) -> ToolRegistry {
+pub fn registry_with_env(env: Arc<ToolEnv>, sandbox: SandboxConfig) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    register_builtin(&mut registry, &env);
+    register_builtin(&mut registry, &env, sandbox);
     registry
 }
 
-pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
+pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox: SandboxConfig) {
     registry
         .register(ReadFile::new(env.clone()))
         .register(ListDir)
@@ -62,6 +66,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
         .register(ApplyPatch::new(env.clone()))
+        .register(Bash::new(env.clone(), sandbox))
         .register(Diff)
         .register(GitStatus)
         .register(GitDiff)
@@ -84,6 +89,7 @@ mod tests {
             names,
             [
                 "apply_patch",
+                "bash",
                 "diff",
                 "edit",
                 "git_blame",

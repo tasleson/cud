@@ -21,3 +21,5 @@ similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+landlock.workspace = true
+libc.workspace = true
