@@ -4,15 +4,13 @@
 
 use crate::git::added_lines;
 use crate::limits::cap_output;
-use crate::path::resolve_in_workspace;
 use crate::secrets::{ALLOW_MARKER, Finding, scan_lines};
-use crate::walk::{SCAN_WALK, Visibility, collect_files, is_scannable};
+use crate::walk::{SCAN_WALK, Target, clamp_results, collect_files, is_scannable, shown};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
 pub const MAX_MAX_RESULTS: usize = 1000;
@@ -75,10 +73,7 @@ impl Tool for ScanSecrets {
                 "include and exclude cannot be combined with diff; narrow it with path".into(),
             ));
         }
-        let limit = input
-            .max_results
-            .unwrap_or(DEFAULT_MAX_RESULTS)
-            .clamp(1, MAX_MAX_RESULTS);
+        let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let (scan, note) = if input.diff {
@@ -120,14 +115,7 @@ fn scan_diff(ctx: &ToolContext, input: &Input) -> Result<(Scan, String), ToolErr
 }
 
 fn scan_files(ctx: &ToolContext, input: &Input) -> Result<(Scan, String), ToolError> {
-    let root = ctx
-        .workspace_root
-        .canonicalize()
-        .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
-    let requested = input.path.as_deref().unwrap_or(".");
-    let base = resolve_in_workspace(&root, requested)?;
-    let vis = Visibility::new(&root, ctx);
-    vis.check_request(requested, &base)?;
+    let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
     let files = collect_files(&base, SCAN_WALK, &input.include, &input.exclude, &vis)
         .map_err(ToolError::InvalidInput)?;
     let mut scan = Scan {
@@ -147,13 +135,6 @@ fn scan_files(ctx: &ToolContext, input: &Input) -> Result<(Scan, String), ToolEr
         }
     }
     Ok((scan, vis.note()))
-}
-
-fn shown(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }
 
 fn render(scan: &Scan, limit: usize, diff: bool) -> String {

@@ -2,8 +2,9 @@
 //! `duplihere` library. Files come from the shared gitignore-aware walker.
 
 use crate::limits::cap_output;
-use crate::path::resolve_in_workspace;
-use crate::walk::{Visibility, WalkOpts, collect_files, is_scannable};
+use crate::walk::{
+    Target, Visibility, WalkOpts, clamp_results, collect_files, is_scannable, shown,
+};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use duplihere::{Config, DEFAULT_MIN_LINES, Duplicate, Report};
@@ -66,14 +67,7 @@ impl Tool for FindDuplicates {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: Input = ToolError::parse_input(input)?;
-        let root = ctx
-            .workspace_root
-            .canonicalize()
-            .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
-        let requested = input.path.as_deref().unwrap_or(".");
-        let base = resolve_in_workspace(&root, requested)?;
-        let vis = Visibility::new(&root, ctx);
-        vis.check_request(requested, &base)?;
+        let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
         tokio::task::spawn_blocking(move || {
             scan(&root, &base, &input, &vis).map(|out| out + &vis.note())
         })
@@ -93,10 +87,7 @@ fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<Str
         }
         cfg.min_lines = n;
     }
-    let limit = input
-        .max_results
-        .unwrap_or(DEFAULT_MAX_RESULTS)
-        .clamp(1, MAX_MAX_RESULTS);
+    let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
     let files: Vec<_> = collect_files(
         base,
         WalkOpts::default(),
@@ -122,13 +113,6 @@ fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<Str
 /// Lines that would disappear if every group were reduced to one copy.
 fn removable_lines(d: &Duplicate) -> usize {
     d.num_lines * (d.locations.len().saturating_sub(1))
-}
-
-fn shown(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }
 
 fn render(report: &Report, root: &Path, limit: usize, snippets: bool) -> String {

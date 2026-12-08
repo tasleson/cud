@@ -1,8 +1,7 @@
 //! `grep`: gitignore-aware regex search, built on the ripgrep library crates.
 
 use crate::limits::MAX_OUTPUT_BYTES;
-use crate::path::resolve_in_workspace;
-use crate::walk::{Visibility, WalkOpts, builder};
+use crate::walk::{Target, Visibility, WalkOpts, builder, clamp_results};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -116,14 +115,7 @@ impl Tool for Grep {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: Input = ToolError::parse_input(input)?;
-        let root = ctx
-            .workspace_root
-            .canonicalize()
-            .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
-        let requested = input.path.as_deref().unwrap_or(".");
-        let base = resolve_in_workspace(&root, requested)?;
-        let vis = Visibility::new(&root, ctx);
-        vis.check_request(requested, &base)?;
+        let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
         tokio::task::spawn_blocking(move || {
             search(&root, &base, &input, &vis).map(|out| out + &vis.note())
         })
@@ -232,10 +224,7 @@ fn search_file(
 
 fn search(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<String, ToolError> {
     let mode = input.output_mode;
-    let limit = input
-        .max_results
-        .unwrap_or(DEFAULT_MAX_RESULTS)
-        .clamp(1, MAX_MAX_RESULTS);
+    let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
     let matcher = build_matcher(input)?;
     let mut globs: Vec<String> = input.include.clone();
     globs.extend(input.exclude.iter().map(|g| format!("!{g}")));

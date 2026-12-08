@@ -1,6 +1,7 @@
 //! Shared directory walking for the search tools.
 
 use crate::fsutil::TEMP_PREFIX;
+use crate::path::resolve_in_workspace;
 use codeforme_core::{PathFilter, ToolContext, ToolError};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
@@ -33,6 +34,43 @@ pub(crate) struct Visibility {
     filter: Arc<dyn PathFilter>,
     /// Distinct paths hidden so far.
     hidden: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Where a directory-walking tool looks: the canonical workspace root, the resolved
+/// start path and what the permission rules hide.
+pub(crate) struct Target {
+    pub root: PathBuf,
+    pub base: PathBuf,
+    pub vis: Visibility,
+}
+
+impl Target {
+    /// Resolve `requested` (default: the root) inside the workspace and refuse it when a
+    /// permission rule denies it, as written or after symlink resolution.
+    pub(crate) fn resolve(ctx: &ToolContext, requested: Option<&str>) -> Result<Target, ToolError> {
+        let root = ctx
+            .workspace_root
+            .canonicalize()
+            .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
+        let requested = requested.unwrap_or(".");
+        let base = resolve_in_workspace(&root, requested)?;
+        let vis = Visibility::new(&root, ctx);
+        vis.check_request(requested, &base)?;
+        Ok(Target { root, base, vis })
+    }
+}
+
+/// The caller's `max_results`, or `default`, kept within `1..=max`.
+pub(crate) fn clamp_results(requested: Option<usize>, default: usize, max: usize) -> usize {
+    requested.unwrap_or(default).clamp(1, max)
+}
+
+/// `path` relative to `root` for display, or as is when it is elsewhere.
+pub(crate) fn shown(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 /// `requested` as a workspace-relative `/`-separated path, with `.` and `..` resolved
