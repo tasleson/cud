@@ -66,7 +66,7 @@ was not read in this session or that changed on disk since (re-read it first);
 creating a new file needs no read. Mutations of one path are serialized, so
 concurrent edits in the same turn compose; files are replaced atomically (temp
 file and rename) and keep their permissions. `.git/` is never writable by the
-agent's file tools.
+agent's file tools; the shell can write it (see "Shell sandbox").
 
 `apply_patch` tries each hunk at its stated line first (exactly, then ignoring
 whitespace). Only if the context is not there does it search within 200 lines,
@@ -183,14 +183,25 @@ Changes made by `bash` cannot be checkpointed. They are only noted in
 On Linux the shell runs under Landlock: it can read everywhere but write only in
 the workspace, `/tmp`, `/dev` device nodes and `sandbox_write_paths`. If the
 kernel does not support Landlock the command runs unsandboxed and the tool output
-says so. Set `sandbox = "off"` to disable it.
+says so; if the restriction cannot be applied the shell is not started and the
+error says to set `sandbox = "off"`. Set `sandbox = "off"` to disable it.
+
+The sandbox does not protect `.git`. Landlock rights apply to everything beneath a
+directory and cannot be taken away for one subdirectory, and granting each
+top-level entry except `.git` instead would stop the shell from creating new
+top-level files and directories (`target/`). So `bash` can modify the workspace's
+`.git` (for example write a hook), even though the file tools cannot. Treat shell
+commands that way when you approve them.
 
 This is not a security boundary. A model with network access can still exfiltrate
 anything it can read, `/tmp` is shared, and the restriction only covers file
 writes on supported kernels. Toolchains that write elsewhere (for example a cargo
 registry in `~/.cargo`) need `sandbox_write_paths = ["/home/you/.cargo"]`. The
-shell's process group is killed on timeout (default 120 s, max 600 s) and on
-Ctrl-C, which also ends background jobs the command started.
+shell's process group is killed when the command ends, on timeout (default 120 s,
+max 600 s) and on Ctrl-C, which also ends background jobs the command started. A
+process that starts its own session (`setsid`) escapes the group and keeps
+running; if it holds the output pipes open the tool waits at most 2 s, returns
+what was captured, and says so.
 
 The budget (`--budget` / `budget_usd`) is per run (session) and is checked before
 each model request, so the request that crosses the cap still completes and may

@@ -2,6 +2,10 @@
 //!
 //! The sandboxed command may read the whole file system but may only write inside the
 //! workspace, `/tmp` and the device nodes in `/dev` (plus any configured extra paths).
+//! The workspace's `.git` directory is inside the workspace, so it is writable too:
+//! Landlock rights are inherited by everything beneath a directory and cannot be taken
+//! away for a subdirectory, and granting each top-level entry except `.git` instead would
+//! stop the command from creating new top-level files and directories (`target/`).
 //!
 //! This is NOT a security boundary. It stops accidents (a stray `> ~/.bashrc`, a build
 //! script scribbling outside the project), not an adversary: the network is not
@@ -105,18 +109,27 @@ fn build(
     Ok(ruleset)
 }
 
+/// The errno [`apply_in_child`] reports when the restriction could not be applied.
+pub const RESTRICT_FAILED_ERRNO: i32 = libc::EPERM;
+
 /// Restrict the calling process. Meant for `pre_exec`: it runs between `fork` and `exec`
 /// in a possibly multi-threaded parent, where only async-signal-safe calls are allowed.
-/// `restrict_self` performs `prctl(PR_SET_NO_NEW_PRIVS)` and `landlock_restrict_self` and
-/// does not allocate on its success path; on any failure we return a static errno so no
-/// formatting or allocation happens here either.
-pub fn apply_in_child(ruleset: &mut Option<Box<RulesetCreated>>) -> std::io::Result<()> {
+///
+/// The ruleset is held by value (not boxed) so that nothing is freed here: on success
+/// `restrict_self` makes the `prctl(PR_SET_NO_NEW_PRIVS)` and `landlock_restrict_self`
+/// system calls and then closes the ruleset's file descriptor, which neither allocates
+/// nor frees. A failure returns the static errno [`RESTRICT_FAILED_ERRNO`], and the
+/// error value (which may own heap memory) is deliberately leaked instead of dropped.
+pub fn apply_in_child(ruleset: &mut Option<RulesetCreated>) -> std::io::Result<()> {
     let Some(r) = ruleset.take() else {
         return Ok(());
     };
     match r.restrict_self() {
         Ok(status) if status.ruleset != landlock::RulesetStatus::NotEnforced => Ok(()),
-        _ => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+        other => {
+            std::mem::forget(other);
+            Err(std::io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO))
+        }
     }
 }
 
