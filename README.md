@@ -3,7 +3,7 @@
 An agentic coding CLI in Rust with multi-provider support and exact token and
 cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
 providers, a usage ledger, in-process search, edit, diff and git tools, a
-permission engine, undo, and a sandboxed shell tool. Common tools run
+permission engine, undo, a sandboxed shell tool, and an interactive terminal UI. Common tools run
 in-process (ripgrep's library crates, `ignore`, `gix`, `similar`, `diffy`);
 the only tool that spawns a process is the explicit `bash` tool.
 
@@ -19,8 +19,9 @@ cargo test --workspace     # offline; no API keys needed
 Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agent
 loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
-checkpoints, sandbox), `codeforme-perm` (permission engine), `codeforme-cli` (the
-`codeforme` binary).
+checkpoints, conversation storage, sandbox), `codeforme-perm` (permission engine),
+`codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
+`codeforme-cli` (the `codeforme` binary).
 
 ## Run
 
@@ -32,6 +33,10 @@ codeforme run -p "..." --effort max --budget 0.50 --max-tokens 8000 --verbose
 codeforme run -p "..." --json        # JSON lines on stdout
 codeforme run -p "..." --yes         # approve every "ask" (hard denies still apply)
 codeforme run -p "..." --read-only   # no write tools, no shell
+codeforme run --continue -p "..."    # add to the latest session of this directory
+codeforme run --resume ID -p "..."   # add to a given session
+codeforme                            # interactive TUI (same as `codeforme chat`)
+codeforme chat [--continue | --resume ID]
 codeforme usage [--today | --all]
 codeforme sessions [--limit N]       # recent sessions and the files they changed
 codeforme undo [--session ID] [--steps N] [--yes]
@@ -184,6 +189,71 @@ tricks such as `rm${IFS}x` or `X=rm; $X x`, a command assembled at run time and 
 shell (`echo cm0geA== | base64 -d | sh`), scripts and programs that run the command
 themselves (`make`, `python -c`), and wrappers not listed above.
 
+## Interactive TUI
+
+`codeforme` (or `codeforme chat`) opens a terminal UI when stdin and stdout are a
+terminal. Without one it prints the help and suggests `run -p`. `--continue` and
+`--resume ID` reopen an earlier session and show its history. The chat accepts the
+same options as `run` (`--provider`, `--model`, `--effort`, `--budget`, `--yes`,
+`--read-only`, ...).
+
+The screen has the transcript (assistant text rendered as Markdown, including
+tables; thinking collapsed to one dim line; one line per tool call that expands to
+its result, with a colored diff for edits), a multi-line input, and a status bar:
+
+- provider/model and effort;
+- tokens: input, cache write, cache read, output and cache hit rate;
+- cost of this session and of today. A `~` means an estimate, with the same rules
+  as the `run` summary; `unknown` means the model has no price;
+- context use as `N/M` and a percentage, shown in the warning color above 80%. The
+  window size comes from the built-in table or `[models."name"] context_window = N`
+  in the config file;
+- the budget remaining when `--budget` is set, and a spinner with what the agent is
+  doing.
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| Enter | send |
+| Alt+Enter, Shift+Enter | new line (Shift+Enter needs a terminal that reports it) |
+| Esc | clear the input |
+| Up / Down at the first / last line | earlier / later prompts |
+| Tab | complete a slash command |
+| PageUp / PageDown, mouse wheel | scroll; scrolling back keeps the view in place |
+| Ctrl-T | show or hide thinking |
+| Ctrl-O | expand or collapse tool results |
+| Ctrl-C | cancel the running turn; on an empty prompt, quit |
+| Ctrl-D | quit |
+
+Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions`,
+`/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/clear` (new session)
+and `/quit`. Model, effort and provider can be changed between turns; the
+conversation is kept. A permission question opens a modal: `y` yes, `n` no, `a`
+always (the exact rule it would add is shown), Esc deny, arrows scroll. Cancelling
+the turn closes it. Warnings that `run` prints to stderr (for example that a shell
+command changed `.git/hooks`) appear in the transcript. The terminal is restored on
+every exit path, including panics and SIGTERM.
+
+## Conversation storage
+
+Each session also keeps its whole conversation in `conversation.jsonl`, one message
+per line, appended as the turn goes: user text, assistant text, signed thinking
+blocks exactly as the provider sent them, `tool_use` and `tool_result`. Messages are
+stored and re-read without change, so a resumed request starts with exactly the
+bytes of the earlier one and the provider's prompt cache keeps hitting. A test
+checks this for both providers. `meta.json` also records provider, model and
+effort. A turn that was cancelled or crashed in the middle of tool calls is
+repaired on load (a `tool_result` that says the call was interrupted).
+
+Resuming with another provider or model works. Thinking that is signed by one
+provider is dropped when it cannot be replayed, and reasoning that is not signed
+is never sent back. `undo` does not rewrite history. The next request gets a short
+note before the user's text saying which files were restored, and the note is
+marked in `log.jsonl` so it is sent once. Sessions from before this change have no
+`conversation.jsonl`; `sessions` shows them without a message count and they cannot
+be resumed.
+
 ## Undo and sessions
 
 Before a tool first changes a file in a turn (one model message), the previous
@@ -191,14 +261,15 @@ content, or a marker that the file did not exist, is saved under
 `$XDG_DATA_HOME/codeforme/sessions/<session-id>/`:
 
 ```
-meta.json                      workspace root, start time, prompt, model
+meta.json                      workspace root, start time, prompt, provider, model, effort
+conversation.jsonl             the messages (see above)
 log.jsonl                      turns, checkpoints, shell commands run, undo events
 checkpoints/turn-0001/index.json   files changed that turn and their old state
 checkpoints/turn-0001/blobs/N      old content
 ```
 
-`codeforme sessions` lists recent sessions (time, directory, prompt, files
-changed). `codeforme undo` restores the files of the most recent session's last
+`codeforme sessions` lists recent sessions (time, directory, turns and messages,
+files changed, prompt). `codeforme undo` restores the files of the most recent session's last
 turn after listing them; `--steps N` goes back N turns, `--session ID` picks a
 session, `--yes` skips the confirmation. Files the agent created are deleted, and
 directories it created are removed again when they are empty. The workspace root
@@ -349,8 +420,10 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    git status/diff/log/blame via `gix`. A sandboxed shell tool for builds and
    tests. An allow/ask/deny permission engine per tool and path, and checkpoints
    so every edit can be undone.
-3. **Interactive TUI.** A ratatui interface with a live token, cost and
-   context status bar, session persistence and resume.
+3. **Interactive TUI** (done). A ratatui interface with a live token, cost and
+   context status bar, Markdown transcript, permission modal and slash commands.
+   Sessions keep their whole conversation and resume with `--continue` and
+   `--resume`, also across providers.
 4. **Code quality.** Duplicate detection through the `duplihere` library, and a
    built-in guidelines pass (DRY, KISS, YAGNI, Rust API guidelines, OWASP) used
    both in the system prompt and as a review step.
