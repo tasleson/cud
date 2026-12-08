@@ -283,6 +283,7 @@ dependencies = [
  "codeforme-tools",
  "codeforme-usage",
  "directories",
+ "jiff",
  "serde",
  "serde_json",
  "tempfile",
@@ -361,6 +362,7 @@ dependencies = [
  "serde_json",
  "similar",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

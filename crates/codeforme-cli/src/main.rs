@@ -3,6 +3,7 @@
 mod config;
 mod report;
 mod run;
+mod sessions_cmd;
 mod usage_cmd;
 
 use anyhow::Result;
@@ -35,6 +36,31 @@ enum Command {
     Run(RunArgs),
     /// Show recorded token usage and cost.
     Usage(UsageArgs),
+    /// List recent sessions with the files they changed.
+    Sessions(SessionsArgs),
+    /// Restore files to their state before the agent's last turns.
+    Undo(UndoArgs),
+}
+
+#[derive(clap::Args)]
+pub struct SessionsArgs {
+    /// Show at most this many sessions (default 20).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+#[derive(clap::Args)]
+pub struct UndoArgs {
+    /// Session id (default: the most recent session with changes).
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// How many turns to undo, newest first (default 1). A turn is one model
+    /// message and all the file changes made in response to it.
+    #[arg(long, value_name = "N")]
+    pub steps: Option<usize>,
+    /// Do not ask for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 #[derive(clap::Args)]
@@ -103,6 +129,8 @@ async fn main() -> ExitCode {
         match cli.command {
             Command::Run(args) => run::run(config, args).await,
             Command::Usage(args) => usage_cmd::usage(&args).map(|()| ExitCode::SUCCESS),
+            Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),
+            Command::Undo(args) => sessions_cmd::undo(&args).map(|()| ExitCode::SUCCESS),
         }
     }
     .await;

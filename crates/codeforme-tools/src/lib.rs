@@ -13,6 +13,7 @@ mod limits;
 mod list_dir;
 mod path;
 mod read_file;
+mod session;
 #[cfg(test)]
 mod testutil;
 mod textfile;
@@ -30,6 +31,10 @@ pub use grep::Grep;
 pub use list_dir::ListDir;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
+pub use session::{
+    Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
+    UndoPlan, UndoReport,
+};
 pub use write::Write;
 
 use codeforme_core::ToolRegistry;

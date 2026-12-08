@@ -17,6 +17,7 @@ codeforme-usage.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
