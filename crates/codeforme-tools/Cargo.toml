@@ -2,6 +2,7 @@
 name = "codeforme-tools"
 description = "Built-in agent tools for codeforme"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

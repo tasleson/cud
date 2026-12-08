@@ -2,6 +2,7 @@
 name = "codeforme-providers"
 description = "LLM provider implementations (Anthropic, OpenAI-compatible, mock)"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

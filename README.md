@@ -11,6 +11,8 @@ Licensed under GPL-3.0-only (it will link `duplihere`, which is GPL-3.0-only).
 
 ## Build
 
+Needs Rust 1.96 or newer (the grep and gix dependencies require it).
+
 ```
 cargo build --release      # binary: target/release/codeforme
 cargo test --workspace     # offline; no API keys needed

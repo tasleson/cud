@@ -2,6 +2,7 @@
 name = "codeforme-core"
 description = "Provider-neutral conversation model, tool abstraction and agent loop"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

@@ -2,6 +2,7 @@
 name = "codeforme-tui"
 description = "Terminal UI for codeforme: state machine, rendering and Markdown"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

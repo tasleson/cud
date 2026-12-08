@@ -2,6 +2,7 @@
 name = "codeforme-usage"
 description = "Token and cost accounting for codeforme"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
