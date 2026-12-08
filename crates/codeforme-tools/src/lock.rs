@@ -85,7 +85,17 @@ mod tests {
             std::process::id().to_string()
         );
         drop(first);
-        SessionLock::acquire(dir.path(), "s1").unwrap();
+        // The other test forks a child: for the instant between fork and exec the child
+        // still holds a copy of our open file, and with it the lock. Give it a moment.
+        let mut result = SessionLock::acquire(dir.path(), "s1");
+        for _ in 0..100 {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            result = SessionLock::acquire(dir.path(), "s1");
+        }
+        result.unwrap();
     }
 
     #[test]
