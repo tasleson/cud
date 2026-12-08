@@ -3,6 +3,7 @@
 
 mod apply_patch;
 mod bash;
+mod code_metrics;
 mod conversation;
 mod diff;
 mod edit;
@@ -22,6 +23,7 @@ mod sandbox;
 mod scan_secrets;
 mod secrets;
 mod session;
+mod syntax;
 #[cfg(test)]
 mod testutil;
 mod textfile;
@@ -30,6 +32,7 @@ mod write;
 
 pub use apply_patch::ApplyPatch;
 pub use bash::Bash;
+pub use code_metrics::CodeMetrics;
 pub use conversation::{
     CONVERSATION_FILE, ConversationStats, ConversationWriter, LoadedConversation, UndoNote,
     user_turn,
@@ -77,6 +80,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(Glob)
         .register(FindDuplicates)
         .register(ScanSecrets)
+        .register(CodeMetrics)
         .register(Edit::new(env.clone()))
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
@@ -105,6 +109,7 @@ mod tests {
             [
                 "apply_patch",
                 "bash",
+                "code_metrics",
                 "diff",
                 "edit",
                 "find_duplicates",

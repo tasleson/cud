@@ -1,0 +1,180 @@
+//! The per-language table. Supporting another language means adding one [`LangSpec`]
+//! entry to [`LANGS`] (and its grammar crate): node kinds are looked up by name, so no
+//! code changes are needed. Use `tree-sitter parse` or the grammar's `node-types.json`
+//! to find the kind names.
+
+use super::{LangSpec, Role};
+
+use Role::{Arm, Catch, Closure, Elif, Else, Function, If, Loop, Switch, Ternary};
+
+const RUST: &[(&str, Role)] = &[
+    ("function_item", Function),
+    ("closure_expression", Closure),
+    ("if_expression", If),
+    ("else_clause", Else),
+    ("for_expression", Loop),
+    ("while_expression", Loop),
+    ("loop_expression", Loop),
+    ("match_expression", Switch),
+    ("match_arm", Arm),
+];
+
+const PYTHON: &[(&str, Role)] = &[
+    ("function_definition", Function),
+    ("lambda", Closure),
+    ("if_statement", If),
+    ("elif_clause", Elif),
+    ("else_clause", Else),
+    ("for_statement", Loop),
+    ("while_statement", Loop),
+    ("except_clause", Catch),
+    ("except_group_clause", Catch),
+    ("conditional_expression", Ternary),
+    ("match_statement", Switch),
+    ("case_clause", Arm),
+];
+
+/// JavaScript, and TypeScript which only adds types.
+const JAVASCRIPT: &[(&str, Role)] = &[
+    ("function_declaration", Function),
+    ("generator_function_declaration", Function),
+    ("method_definition", Function),
+    ("function_expression", Closure),
+    ("generator_function", Closure),
+    ("arrow_function", Closure),
+    ("if_statement", If),
+    ("else_clause", Else),
+    ("for_statement", Loop),
+    ("for_in_statement", Loop),
+    ("while_statement", Loop),
+    ("do_statement", Loop),
+    ("catch_clause", Catch),
+    ("ternary_expression", Ternary),
+    ("switch_statement", Switch),
+    ("switch_case", Arm),
+];
+
+const GO: &[(&str, Role)] = &[
+    ("function_declaration", Function),
+    ("method_declaration", Function),
+    ("func_literal", Closure),
+    ("if_statement", If),
+    ("for_statement", Loop),
+    ("expression_switch_statement", Switch),
+    ("type_switch_statement", Switch),
+    ("select_statement", Switch),
+    ("expression_case", Arm),
+    ("type_case", Arm),
+    ("communication_case", Arm),
+];
+
+const C: &[(&str, Role)] = &[
+    ("function_definition", Function),
+    ("if_statement", If),
+    ("else_clause", Else),
+    ("for_statement", Loop),
+    ("while_statement", Loop),
+    ("do_statement", Loop),
+    ("conditional_expression", Ternary),
+    ("switch_statement", Switch),
+    ("case_statement", Arm),
+];
+
+/// What C++ adds to C.
+const CPP_EXTRA: &[(&str, Role)] = &[
+    ("lambda_expression", Closure),
+    ("for_range_loop", Loop),
+    ("catch_clause", Catch),
+];
+
+const COMMENTS: &[&str] = &["comment", "line_comment", "block_comment"];
+
+pub(crate) static LANGS: &[LangSpec] = &[
+    LangSpec {
+        name: "Rust",
+        extensions: &["rs"],
+        language: || tree_sitter_rust::LANGUAGE.into(),
+        roles: &[RUST],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||"],
+        ignored_params: &[
+            "comment",
+            "line_comment",
+            "block_comment",
+            "self_parameter",
+            "attribute_item",
+        ],
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "Python",
+        extensions: &["py", "pyi"],
+        language: || tree_sitter_python::LANGUAGE.into(),
+        roles: &[PYTHON],
+        binary_kinds: &["boolean_operator"],
+        bool_ops: &["and", "or"],
+        ignored_params: &["comment", "keyword_separator", "positional_separator"],
+        receiver_names: &["self", "cls"],
+    },
+    LangSpec {
+        name: "JavaScript",
+        extensions: &["js", "mjs", "cjs", "jsx"],
+        language: || tree_sitter_javascript::LANGUAGE.into(),
+        roles: &[JAVASCRIPT],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||", "??"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "TypeScript",
+        extensions: &["ts", "mts", "cts"],
+        language: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        roles: &[JAVASCRIPT],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||", "??"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "TSX",
+        extensions: &["tsx"],
+        language: || tree_sitter_typescript::LANGUAGE_TSX.into(),
+        roles: &[JAVASCRIPT],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||", "??"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "Go",
+        extensions: &["go"],
+        language: || tree_sitter_go::LANGUAGE.into(),
+        roles: &[GO],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "C",
+        extensions: &["c"],
+        language: || tree_sitter_c::LANGUAGE.into(),
+        roles: &[C],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+    LangSpec {
+        name: "C++",
+        // `.h` is C++: its grammar reads nearly all C, while C code cannot read C++ headers.
+        extensions: &["cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx"],
+        language: || tree_sitter_cpp::LANGUAGE.into(),
+        roles: &[C, CPP_EXTRA],
+        binary_kinds: &["binary_expression"],
+        bool_ops: &["&&", "||"],
+        ignored_params: COMMENTS,
+        receiver_names: &[],
+    },
+];
