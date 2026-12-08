@@ -438,6 +438,9 @@ fn expand(
             expand(nested, depth + 1, out, fuzzy)?;
         }
     }
+    if let Some(plain) = strip_git_globals(&stripped) {
+        expand(plain, depth + 1, out, fuzzy)?;
+    }
     if !stripped.is_empty() {
         if stdin_args {
             let mut with_args = stripped.clone();
@@ -477,6 +480,100 @@ pub fn parse(cmd: &str) -> Result<Parsed, ParseError> {
     let mut seen = HashSet::new();
     segments.retain(|s| seen.insert(s.clone()));
     Ok(Parsed { segments, fuzzy })
+}
+
+/// Characters after which a command may start inside a line.
+const BOUNDARY: &str = ";&|()`'\"${";
+
+fn is_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| c.is_whitespace() || BOUNDARY.contains(c))
+}
+
+/// Byte offsets in `cmd` where a command could start: the start of the line, or just after
+/// whitespace or one of `; & | ( ) ` ' " $ {`, and not inside a quoted string. When the
+/// quoting cannot be followed (an unterminated quote) quoted text counts as well, since
+/// the lexer is then not to be trusted (`include_quoted` asks for the same on purpose,
+/// for lines with a substitution inside double quotes). Used for the whole-line fallback of deny rules:
+/// a pattern found mid-word (`terraform` for `rm *`) or inside a quoted argument
+/// (`git commit -m 'git push'`) is not a command.
+pub fn command_starts(cmd: &str, include_quoted: bool) -> Vec<usize> {
+    let mut quoted_ok = Vec::new();
+    let mut all = Vec::new();
+    let (mut quote, mut ansi, mut ok) = (Quote::None, false, true);
+    let mut prev: Option<char> = None;
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if is_boundary(prev) {
+            all.push(i);
+            if quote == Quote::None {
+                quoted_ok.push(i);
+            }
+        }
+        match (quote, c) {
+            (Quote::None, '\\') => {
+                chars.next();
+            }
+            (Quote::None, '\'') => {
+                quote = Quote::Single;
+                ansi = prev == Some('$');
+            }
+            (Quote::None, '"') => quote = Quote::Double,
+            (Quote::Single, '\\') if ansi => {
+                chars.next();
+            }
+            (Quote::Single, '\'') | (Quote::Double, '"') => quote = Quote::None,
+            (Quote::Double, '\\') => {
+                chars.next();
+            }
+            _ => {}
+        }
+        prev = Some(c);
+    }
+    if quote != Quote::None {
+        ok = false;
+    }
+    if ok && !include_quoted {
+        quoted_ok
+    } else {
+        all
+    }
+}
+
+/// Words of `git ...` without git's global options (`-C dir`, `-c k=v`, `--git-dir`, ...),
+/// so that `git -C . push` reads as `git push`. `None` when there is nothing to strip.
+/// Only for deny and ask matching; it must never widen an allow.
+fn strip_git_globals(words: &[String]) -> Option<Vec<String>> {
+    if words.first().map(String::as_str) != Some("git") {
+        return None;
+    }
+    let mut i = 1;
+    while let Some(w) = words.get(i) {
+        let w = w.as_str();
+        if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+        } else if matches!(
+            w,
+            "-P" | "-p"
+                | "--no-pager"
+                | "--paginate"
+                | "--no-replace-objects"
+                | "--literal-pathspecs"
+                | "--bare"
+                | "--no-optional-locks"
+        ) || ["--git-dir=", "--work-tree=", "--namespace="]
+            .iter()
+            .any(|p| w.starts_with(p))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (i > 1).then(|| {
+        let mut out = vec!["git".to_string()];
+        out.extend(words.iter().skip(i).cloned());
+        out
+    })
 }
 
 /// The words of `cmd` if it is one simple command, `None` otherwise.

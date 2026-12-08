@@ -119,14 +119,21 @@ How rules match:
   `timeout [opts] DURATION`, `setsid`, `stdbuf -oL`, `nohup`, `time`, `command`, `exec`,
   `busybox`, `watch`, `ionice` and `xargs`. The command after `xargs` and after
   `find -exec`/`-execdir`/`-ok`/`-okdir` is checked as a command of its own, so `rm *`
-  denies `xargs rm` and `find . -exec rm {} +`. `$'...'` (with backslash escapes) and
-  `$"..."` are decoded like the shell does. Finally the pattern is also tried against the
-  whole string with a leading `*`, so a deny pattern that merely appears as text
-  (`echo git push`) is denied as well; that is deliberate, and it is also the fallback
-  when the line cannot be parsed.
+  denies `xargs rm` and `find . -exec rm {} +`. git's global options (`-C dir`,
+  `-c k=v`, `--git-dir`, `--work-tree`, `--namespace`, `-P`/`--no-pager`, `--bare`, ...) are
+  stripped too, so `git push*` denies `git -C . push`; this applies to `deny` and `ask`
+  rules only and never widens an `allow`. `$'...'` (with backslash escapes) and `$"..."`
+  are decoded like the shell does. Finally the pattern is also tried against the rest of
+  the line from every place a command could start (the beginning, or after whitespace or
+  one of `; & | ( ) \` ' " $ {`), outside quotes. So a deny pattern that merely appears as
+  plain words (`echo git push`) is denied as well, and so is `git rm x` for `rm *` because
+  `rm` is a separate word there. A match in the middle of a word (`terraform plan`) or
+  inside a quoted argument (`git commit -m 'document git push'`, `grep -r 'rm -rf' docs`)
+  is not a match. When the line cannot be parsed, or has a substitution inside double
+  quotes, quoted text is searched as well. The denial message quotes what matched.
 - File tools: an `allow` rule needs every path of the call to match; a `deny` or
   `ask` rule applies when any path matches. Paths are matched both as written and
-  with symlinks resolved, so a link into a denied directory does not get around a
+  with symlinks resolved (and, on macOS, ignoring case, like its default file system), so a link into a denied directory does not get around a
   deny rule, and an allow rule does not cover a link that leaves its directory.
 - A `deny` rule with a pattern also applies inside the tools that walk directories or
   read history. `grep`, `glob` and `list_dir` leave matching entries out (a link is
@@ -134,7 +141,8 @@ How rules match:
   a denied directory. `git_status` and `git_diff` leave matching files out, `git_log`
   and `git_blame` refuse a denied `path`. Output that hid something ends with
   `(3 paths hidden by permission rules)`, so the model is not misled by the gap. A
-  `deny` rule for `*` applies to every tool, one for `grep` only to `grep`. Commit
+  `deny` rule applies per tool: one for `grep` only hides paths from `grep`, so to hide a
+  directory from every tool give it `tool = "*"`. Commit
   messages shown by `git_log` are not filtered.
 
 `ask` prompts on the terminal (stderr) when stdin and stderr are TTYs, showing the

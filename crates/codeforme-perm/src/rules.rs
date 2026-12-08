@@ -115,27 +115,52 @@ pub struct Policy {
     session: Mutex<Vec<Grant>>,
 }
 
+/// Glob for rules. Matching ignores case on macOS, whose default file system does, so a
+/// deny rule for `secrets/**` also covers `Secrets/k`.
+fn glob_builder(pattern: &str, case_insensitive: bool) -> GlobBuilder<'_> {
+    let mut b = GlobBuilder::new(pattern);
+    b.literal_separator(false)
+        .case_insensitive(case_insensitive);
+    b
+}
+
+const FS_CASE_INSENSITIVE: bool = cfg!(target_os = "macos");
+
 fn glob_matches(pattern: &str, subject: &str) -> bool {
-    GlobBuilder::new(pattern)
-        .literal_separator(false)
+    glob_builder(pattern, FS_CASE_INSENSITIVE)
         .build()
         .is_ok_and(|g| g.compile_matcher().is_match(subject))
 }
 
-/// Does a pattern for the shell match any command `cmd` would run? Used by deny and ask
-/// rules, which must see through `;`, `&&`, pipes, substitutions, `sh -c` and wrappers
-/// such as `sudo` or `env`. The pattern is also tried, with a leading `*`, against the whole
-/// string: a seatbelt for whatever the lexer misreads, at the price of also matching a
-/// pattern that merely appears as text (`echo git push`).
-fn bash_any_segment_matches(pattern: &str, cmd: &str) -> bool {
-    glob_matches(&format!("*{pattern}"), cmd)
-        || shell::parse(cmd).is_ok_and(|parsed| {
-            parsed
-                .segments
-                .iter()
-                .any(|words| glob_matches(pattern, &words.join(" ")))
-        })
+/// The command (or text) in `cmd` that a deny or ask pattern for the shell matches, if
+/// any. Rules must see through `;`, `&&`, pipes, substitutions, `sh -c`, wrappers such as
+/// `sudo` or `env`, git's global options and `xargs`/`find -exec`. As a seatbelt for
+/// whatever the lexer misreads, the pattern is also tried against the rest of the line
+/// from every place a command could start (the beginning, or after whitespace or a
+/// shell metacharacter, outside quotes). That also matches a pattern that merely appears
+/// as plain words: `echo git push`, and `git rm x` for `rm *`. It does not match in the
+/// middle of a word (`terraform plan`) or inside a quoted argument.
+fn bash_match(pattern: &str, cmd: &str) -> Option<String> {
+    let mut live_inside_quotes = false;
+    if let Ok(parsed) = shell::parse(cmd) {
+        if let Some(words) = parsed
+            .segments
+            .iter()
+            .find(|words| glob_matches(pattern, &words.join(" ")))
+        {
+            return Some(words.join(" "));
+        }
+        live_inside_quotes = parsed.fuzzy;
+    }
+    shell::command_starts(cmd, live_inside_quotes)
+        .into_iter()
+        .map(|i| &cmd[i..])
+        .find(|rest| glob_matches(pattern, rest))
+        .map(|rest| codeforme_core::clip(rest, MATCH_SHOWN_CHARS))
 }
+
+/// How much of a matched command a denial message quotes.
+const MATCH_SHOWN_CHARS: usize = 80;
 
 /// Does a pattern for the shell allow `cmd`? Only a simple command qualifies, matched
 /// on its normalized words, so `cargo *` cannot be stretched over `cargo build; rm x`.
@@ -149,21 +174,27 @@ fn same_tool(rule: &Rule, req: &Request) -> bool {
 
 /// Rule match for DENY and ASK rules: errs towards matching. Any path of the call, in
 /// either its lexical or its symlink-resolved form, or any command in a shell line.
-fn rule_hits(rule: &Rule, req: &Request) -> bool {
+/// What matched (a command, a path, or the tool itself) when it does.
+fn rule_match(rule: &Rule, req: &Request) -> Option<String> {
     if !same_tool(rule, req) {
-        return false;
+        return None;
     }
     let Some(pattern) = &rule.pattern else {
-        return true;
+        return Some(format!("every `{}` call", req.tool));
     };
     match (req.class, &req.command) {
-        (ToolClass::Shell, Some(cmd)) => bash_any_segment_matches(pattern, cmd),
+        (ToolClass::Shell, Some(cmd)) => bash_match(pattern, cmd),
         _ => req
             .paths
             .iter()
             .chain(&req.canonical_paths)
-            .any(|p| glob_matches(pattern, p)),
+            .find(|p| glob_matches(pattern, p))
+            .cloned(),
     }
+}
+
+fn rule_hits(rule: &Rule, req: &Request) -> bool {
+    rule_match(rule, req).is_some()
 }
 
 /// Rule match for ALLOW rules: errs towards not matching. Every path in both forms must
@@ -418,7 +449,7 @@ impl Policy {
     pub fn new(config: PermissionsConfig, mode: Mode) -> Result<Policy, PolicyError> {
         for (i, r) in config.rules.iter().enumerate() {
             if let Some(p) = &r.pattern
-                && let Err(e) = GlobBuilder::new(p).build()
+                && let Err(e) = glob_builder(p, FS_CASE_INSENSITIVE).build()
             {
                 return Err(PolicyError::BadPattern {
                     index: i + 1,
@@ -453,11 +484,16 @@ impl Policy {
         let rules = &self.config.rules;
         // Deny rules come before every kind of allow, so no grant or earlier allow rule
         // can unlock what the configuration forbids.
-        if rules
+        if let Some(hit) = rules
             .iter()
-            .any(|r| r.action == Action::Deny && rule_hits(r, req))
+            .filter(|r| r.action == Action::Deny)
+            .find_map(|r| rule_match(r, req))
         {
-            return Decision::Deny(format!("denied by a permissions rule for `{}`", req.tool));
+            return Decision::Deny(format!(
+                "denied by a permissions rule for `{}` (matched `{}`)",
+                req.tool,
+                crate::request::escape_control(&hit, false)
+            ));
         }
         {
             let session = self.session.lock().unwrap();
@@ -497,8 +533,7 @@ impl Policy {
             .filter(|r| r.action == Action::Deny && (r.tool == "*" || r.tool == tool))
             .filter_map(|r| r.pattern.as_deref())
             .filter_map(|p| {
-                GlobBuilder::new(p)
-                    .literal_separator(false)
+                glob_builder(p, FS_CASE_INSENSITIVE)
                     .build()
                     .ok()
                     .map(|g| g.compile_matcher())
@@ -599,14 +634,18 @@ mod tests {
             (bash("ls -la"), Decision::Ask),
             (
                 bash("git push origin"),
-                Decision::Deny("denied by a permissions rule for `bash`".into()),
+                Decision::Deny(
+                    "denied by a permissions rule for `bash` (matched `git push origin`)".into(),
+                ),
             ),
             (edit("src/a.rs"), Decision::Allow),
             (edit("src/deep/a.rs"), Decision::Allow),
             (edit("lib/a.rs"), Decision::Ask),
             (
                 edit("secrets/key"),
-                Decision::Deny("denied by a permissions rule for `edit`".into()),
+                Decision::Deny(
+                    "denied by a permissions rule for `edit` (matched `secrets/key`)".into(),
+                ),
             ),
             (
                 req("write", json!({"path": "docs/x.md", "content": ""})),
@@ -618,7 +657,9 @@ mod tests {
             ),
             (
                 req("read_file", json!({"path": "secrets/key"})),
-                Decision::Deny("denied by a permissions rule for `read_file`".into()),
+                Decision::Deny(
+                    "denied by a permissions rule for `read_file` (matched `secrets/key`)".into(),
+                ),
             ),
         ] {
             assert_eq!(p.decide(&r), want, "{}", r.summary);
@@ -713,11 +754,19 @@ mod tests {
         ] {
             assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
         }
-        for cmd in ["git pull", "git status; ls", "ls 'pull'"] {
+        for cmd in [
+            "git pull",
+            "git status; ls",
+            "ls 'pull'",
+            // quoted text is an argument, not a command
+            "ls 'git push'",
+            "git commit -m 'document git push'",
+            "git commit -m \"git push later\"",
+        ] {
             assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
         }
-        // the whole-string match is deliberately broad: the pattern as plain text counts
-        for cmd in ["echo git push", "ls 'git push'"] {
+        // the whole-line match is deliberately broad: the pattern as plain words counts
+        for cmd in ["echo git push", "echo hi && echo git push"] {
             assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
         }
     }
@@ -1097,7 +1146,7 @@ mod tests {
             "find . -ok rm {} ;",
             "sudo env nice -n 1 timeout 5 /bin/rm x",
             "echo $'\\'';rm x;echo $'y'",
-            "echo $'\\'; rm x; echo '",
+            "echo $'\\''; rm x; echo '",
             "bash -c $'rm x'",
             "bash -c $\"rm x\"",
             "sh -c 'xargs rm'",
@@ -1254,6 +1303,104 @@ mod tests {
             for c in *covered {
                 assert_eq!(p.decide(&bash(c)), Decision::Allow, "{approved} -> {c}");
             }
+        }
+    }
+
+    /// The whole-line fallback must not fire in the middle of a word or in a quoted
+    /// argument, and the denial names what matched.
+    #[test]
+    fn whole_line_fallback_needs_a_word_boundary() {
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("bash", Some("rm *"), Action::Deny),
+                    ("bash", Some("git push*"), Action::Deny),
+                ],
+                Action::Allow,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        for cmd in [
+            "terraform plan",
+            "echo form x",
+            "cat firm x",
+            "grep -r 'rm -rf' docs",
+            "grep -r \"rm x\" docs",
+            "git commit -m 'document git push'",
+            "echo hi; echo xgit push",
+            "echo $'rm x'",
+        ] {
+            assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // (command, text the denial must quote)
+        for (cmd, shown) in [
+            ("rm x", "rm x"),
+            ("echo git push", "git push"),
+            ("git rm x", "rm x"), // `rm` is a separate word here: denied, deliberately
+            ("echo hi;rm x", "rm x"),
+            ("(rm x)", "rm x"),
+            ("echo \"$(rm x)\"", "rm x"),
+            ("echo 'unterminated; rm x", "rm x"),
+        ] {
+            match p.decide(&bash(cmd)) {
+                Decision::Deny(m) => {
+                    assert!(m.contains(&format!("(matched `{shown}")), "{cmd:?}: {m}")
+                }
+                other => panic!("{cmd:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// git's global options sit between `git` and the subcommand.
+    #[test]
+    fn deny_rules_see_past_git_global_options() {
+        let p = Policy::new(
+            cfg(&[("bash", Some("git push*"), Action::Deny)], Action::Allow),
+            Mode::Normal,
+        )
+        .unwrap();
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        for cmd in [
+            "git -C . push origin",
+            "git -c x=y push",
+            "git -C a -c b=c --no-pager push",
+            "git --git-dir=.git push",
+            "git --git-dir .git --work-tree . push",
+            "git --namespace=x -P push",
+            "git --no-replace-objects --literal-pathspecs --bare push -u",
+            "sudo git -C . push",
+            "env A=1 git -c x=y push",
+            "xargs git -C . push",
+        ] {
+            assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
+        }
+        for cmd in ["git -C . status", "git -c x=y log", "git -C push status"] {
+            assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // stripping never widens an allow rule
+        let p = Policy::new(
+            cfg(&[("bash", Some("git status*"), Action::Allow)], Action::Ask),
+            Mode::Normal,
+        )
+        .unwrap();
+        assert_eq!(p.decide(&bash("git status")), Decision::Allow);
+        assert_eq!(p.decide(&bash("git -c core.pager=x status")), Decision::Ask);
+    }
+
+    #[test]
+    fn rule_globs_can_ignore_case() {
+        for (ci, subject, want) in [
+            (true, "Secrets/K", true),
+            (false, "Secrets/K", false),
+            (false, "secrets/k", true),
+        ] {
+            let m = glob_builder("secrets/**", ci)
+                .build()
+                .unwrap()
+                .compile_matcher();
+            assert_eq!(m.is_match(subject), want, "{ci} {subject}");
         }
     }
 }
