@@ -30,6 +30,40 @@ const FAILURE_LINES: usize = 12;
 const UNKNOWN_FLAG: &str = "unknown flag";
 /// Keeps a linter's output free of escape sequences.
 const ENV: &[(&str, &str)] = &[("NO_COLOR", "1"), ("CARGO_TERM_COLOR", "never")];
+/// Credentials kept from the linters: they run the project's own code (build scripts,
+/// plugins), which has no business with the keys codeforme itself or a CI job holds. Names
+/// that vary (a provider's `api_key_env`) come from the configuration, see
+/// `SandboxConfig::scrub_env`. `bash` keeps the whole environment: its commands are chosen
+/// by the model, shown to the user and asked about, and a person may well want `gh` or
+/// `aws` to work there.
+const SECRET_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "CI_JOB_TOKEN",
+    "BITBUCKET_TOKEN",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "PYPI_TOKEN",
+    "TWINE_PASSWORD",
+    "DOCKER_PASSWORD",
+    "SSH_AUTH_SOCK",
+];
+/// Every variable with one of these prefixes is removed too.
+const SECRET_ENV_PREFIXES: &[&str] = &["CODEFORME_"];
+/// `CARGO_REGISTRIES_<NAME>_TOKEN`
+const CARGO_REGISTRIES_PREFIX: &str = "CARGO_REGISTRIES_";
+const TOKEN_SUFFIX: &str = "_TOKEN";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +98,23 @@ impl Lint {
         self.programs.insert(linter, (program.to_string(), leading));
         self
     }
+}
+
+fn is_secret_name(name: &str, configured: &[String]) -> bool {
+    SECRET_ENV.contains(&name)
+        || configured.iter().any(|c| c == name)
+        || SECRET_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || (name.starts_with(CARGO_REGISTRIES_PREFIX) && name.ends_with(TOKEN_SUFFIX))
+}
+
+/// The variables of `environment` that a linter must not inherit.
+fn secret_vars(
+    environment: impl Iterator<Item = OsString>,
+    configured: &[String],
+) -> Vec<OsString> {
+    environment
+        .filter(|k| k.to_str().is_some_and(|k| is_secret_name(k, configured)))
+        .collect()
 }
 
 /// What came of one linter.
@@ -181,6 +232,7 @@ impl Lint {
         };
         let mut args = [leading.as_slice(), run.args.as_slice()].concat();
         let mut retried = false;
+        let scrubbed = secret_vars(std::env::vars_os().map(|(k, _)| k), &self.sandbox.scrub_env);
         loop {
             let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let spec = Spec {
@@ -188,6 +240,7 @@ impl Lint {
                 args: &os_args,
                 cwd: &run.cwd,
                 env: ENV,
+                env_remove: &scrubbed,
                 timeout,
                 stdout: Limits {
                     head: MAX_REPORT_BYTES,
@@ -386,6 +439,7 @@ mod tests {
         SandboxConfig {
             mode,
             extra_write_paths: Vec::new(),
+            scrub_env: Vec::new(),
         }
     }
 
@@ -442,6 +496,61 @@ exit 1
         assert!(out.contains("1 finding ") && !out.contains("b.py"), "{out}");
         let out = run(&f, &tool, json!({"max_results": 1})).await;
         assert!(out.contains("... 2 more not shown"), "{out}");
+    }
+
+    #[test]
+    fn secrets_are_recognized_by_name() {
+        let configured = vec!["MY_PROVIDER_KEY".to_string()];
+        for (name, want) in [
+            ("ANTHROPIC_API_KEY", true),
+            ("OPENAI_API_KEY", true),
+            ("AWS_SECRET_ACCESS_KEY", true),
+            ("GITHUB_TOKEN", true),
+            ("GH_TOKEN", true),
+            ("MY_PROVIDER_KEY", true),
+            ("CODEFORME_TEST_GROQ_KEY", true),
+            ("CODEFORME_ANYTHING", true),
+            ("CARGO_REGISTRIES_PRIVATE_TOKEN", true),
+            ("CARGO_REGISTRIES_PRIVATE_INDEX", false),
+            ("PATH", false),
+            ("HOME", false),
+            ("CARGO_HOME", false),
+            ("RUSTUP_HOME", false),
+        ] {
+            assert_eq!(is_secret_name(name, &configured), want, "{name}");
+        }
+        let vars = ["PATH", "GH_TOKEN", "MY_PROVIDER_KEY", "HOME"].map(OsString::from);
+        assert_eq!(
+            secret_vars(vars.into_iter(), &configured),
+            ["GH_TOKEN", "MY_PROVIDER_KEY"].map(OsString::from)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_secret_is_not_in_the_linters_environment() {
+        let f = ruff_fixture();
+        let path = script(
+            &f,
+            "fake-ruff.sh",
+            "echo \"home=${HOME-unset} path=${PATH:+set}\" > env.txt; echo '[]'",
+        );
+        let run_with = |scrub: Vec<String>| {
+            Lint::new(SandboxConfig {
+                mode: SandboxMode::Off,
+                extra_write_paths: Vec::new(),
+                scrub_env: scrub,
+            })
+            .with_program("ruff", "sh", &[&path])
+        };
+        // HOME stands in for a configured api_key_env that is set in this process
+        run(&f, &run_with(vec![]), json!({})).await;
+        assert!(
+            !f.read("env.txt").contains("home=unset"),
+            "{}",
+            f.read("env.txt")
+        );
+        run(&f, &run_with(vec!["HOME".into()]), json!({})).await;
+        assert_eq!(f.read("env.txt").trim(), "home=unset path=set");
     }
 
     #[tokio::test]

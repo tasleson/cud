@@ -42,6 +42,10 @@ pub struct SandboxConfig {
     pub mode: SandboxMode,
     /// Extra writable directories (e.g. a cargo home).
     pub extra_write_paths: Vec<PathBuf>,
+    /// Names of environment variables that hold secrets of the configuration (the
+    /// `api_key_env` of each provider), which `lint` removes from the environment of the
+    /// linters it starts, on top of its built-in list.
+    pub scrub_env: Vec<String>,
 }
 
 /// A sandbox ready to be applied in a child process.

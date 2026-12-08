@@ -413,6 +413,7 @@ impl Prepared {
             permissions: config.permissions.clone(),
             sandbox: config.sandbox,
             sandbox_write_paths: config.sandbox_write_paths.clone(),
+            scrub_env: config.secret_env_names(),
             prompter: options.prompter.clone(),
             notices: options.notices.clone(),
         })?;
@@ -565,6 +566,7 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            scrub_env: vec![],
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         })
@@ -733,6 +735,7 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            scrub_env: vec![],
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         })
@@ -935,6 +938,7 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            scrub_env: vec![],
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         };

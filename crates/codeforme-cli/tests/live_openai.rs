@@ -131,6 +131,7 @@ async fn grep_then_edit_then_undo() {
         SandboxConfig {
             mode: SandboxMode::Off,
             extra_write_paths: vec![],
+            scrub_env: vec![],
         },
     );
 

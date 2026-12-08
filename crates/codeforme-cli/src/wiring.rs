@@ -41,6 +41,8 @@ pub struct WiringOptions<'a> {
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxMode,
     pub sandbox_write_paths: Vec<PathBuf>,
+    /// Secret environment variables `lint` keeps from the linters it starts.
+    pub scrub_env: Vec<String>,
     pub prompter: Arc<dyn Prompter>,
     /// Where warnings for the user go (stderr when `None`).
     pub notices: Option<NoticeSink>,
@@ -104,6 +106,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         SandboxConfig {
             mode: opts.sandbox,
             extra_write_paths: opts.sandbox_write_paths,
+            scrub_env: opts.scrub_env,
         },
     );
     let policy = Policy::new(opts.permissions, opts.mode)?;
@@ -409,6 +412,7 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            scrub_env: vec![],
             prompter: switch.clone(),
             notices: None,
         })

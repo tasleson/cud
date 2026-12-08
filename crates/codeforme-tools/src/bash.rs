@@ -110,6 +110,7 @@ impl Tool for Bash {
                 args: &args,
                 cwd: &dir,
                 env: &[],
+                env_remove: &[],
                 timeout,
                 stdout: Limits::default(),
                 stderr: Limits::default(),
@@ -228,6 +229,7 @@ mod tests {
             SandboxConfig {
                 mode,
                 extra_write_paths: Vec::new(),
+                scrub_env: Vec::new(),
             },
         )
     }
@@ -545,6 +547,7 @@ mod tests {
             SandboxConfig {
                 mode: SandboxMode::Off,
                 extra_write_paths: Vec::new(),
+                scrub_env: Vec::new(),
             },
         );
         let out = f

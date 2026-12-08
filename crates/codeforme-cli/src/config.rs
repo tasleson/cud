@@ -80,6 +80,14 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// The environment variables the configured providers read their API keys from.
+    pub fn secret_env_names(&self) -> Vec<String> {
+        self.providers
+            .values()
+            .filter_map(|p| p.api_key_env.clone())
+            .collect()
+    }
+
     /// Load from `path` (or the default location); a missing default file is fine,
     /// a missing explicit one is an error.
     pub fn load(explicit: Option<&Path>) -> Result<Config> {

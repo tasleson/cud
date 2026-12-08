@@ -187,6 +187,8 @@ pub(crate) struct Spec<'a> {
     pub cwd: &'a Path,
     /// Set in addition to the defaults every process gets.
     pub env: &'a [(&'a str, &'a str)],
+    /// Removed in addition to the variables every process loses.
+    pub env_remove: &'a [OsString],
     pub timeout: Duration,
     pub stdout: Limits,
     pub stderr: Limits,
@@ -227,6 +229,9 @@ pub(crate) fn spawn(
         cmd.env(k, v);
     }
     for k in ENV_REMOVED {
+        cmd.env_remove(k);
+    }
+    for k in spec.env_remove {
         cmd.env_remove(k);
     }
     // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
@@ -380,6 +385,7 @@ mod tests {
             args: &args,
             cwd: Path::new("/"),
             env: &[],
+            env_remove: &[],
             timeout: Duration::from_secs(5),
             stdout: Limits::default(),
             stderr: Limits::default(),
