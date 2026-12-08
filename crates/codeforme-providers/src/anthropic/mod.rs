@@ -182,6 +182,27 @@ fn message_json(m: &Message) -> Option<Value> {
     (!content.is_empty()).then(|| json!({"role": role, "content": content}))
 }
 
+/// Join adjacent messages of one role into a single message, keeping the order of their
+/// blocks (so tool results that lead a user message still do). The API wants alternating
+/// roles, and the history can hold two user messages in a row after a crash or a cancel.
+/// This only shapes the request; the stored history is not touched, and the result depends
+/// on nothing but the messages, so the cached prefix stays byte-stable.
+fn merge_same_role(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for m in messages {
+        match out.last_mut() {
+            Some(last) if last["role"] == m["role"] => {
+                let more = m["content"].as_array().cloned().unwrap_or_default();
+                if let Some(content) = last["content"].as_array_mut() {
+                    content.extend(more);
+                }
+            }
+            _ => out.push(m),
+        }
+    }
+    out
+}
+
 /// Build the request body. Deliberately never sets temperature/top_p/top_k or
 /// `tool_choice` (both rejected by current models); tools are sent in the order given,
 /// which the caller keeps sorted so the cached prefix is byte-stable.
@@ -194,7 +215,7 @@ pub fn build_request_body(req: &ChatRequest, config: &AnthropicConfig) -> Value 
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": config.effort.as_str()},
         "cache_control": {"type": "ephemeral"},
-        "messages": req.messages.iter().filter_map(message_json).collect::<Vec<_>>(),
+        "messages": merge_same_role(req.messages.iter().filter_map(message_json).collect()),
     });
     if !req.tools.is_empty() {
         body["tools"] = req
@@ -316,6 +337,126 @@ mod tests {
         assert_eq!(body["max_tokens"], 123);
         // The unsigned-thinking-only message is dropped: user, assistant, user remain.
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+    }
+
+    /// (role, blocks as text or `result:id`) per message in, the same out after merging.
+    type Shape = Vec<(Role, Vec<&'static str>)>;
+
+    /// The same as (role name, blocks) after merging.
+    type Expected = Vec<(&'static str, Vec<&'static str>)>;
+
+    fn shaped(shape: &Shape) -> Vec<Message> {
+        shape
+            .iter()
+            .map(|(role, blocks)| Message {
+                role: *role,
+                content: blocks
+                    .iter()
+                    .map(|b| match b.strip_prefix("result:") {
+                        Some(id) => ContentBlock::ToolResult {
+                            tool_use_id: id.into(),
+                            content: "r".into(),
+                            is_error: false,
+                        },
+                        None => ContentBlock::Text { text: (*b).into() },
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn body_shape(messages: Vec<Message>) -> Vec<(String, Vec<String>)> {
+        let r = ChatRequest { messages, ..req() };
+        let body = build_request_body(&r, &AnthropicConfig::default());
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let blocks = m["content"].as_array().unwrap().iter().map(|b| {
+                    match b["type"].as_str().unwrap() {
+                        "tool_result" => format!("result:{}", b["tool_use_id"].as_str().unwrap()),
+                        _ => b["text"].as_str().unwrap().to_string(),
+                    }
+                });
+                (m["role"].as_str().unwrap().to_string(), blocks.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adjacent_messages_of_one_role_are_merged_in_block_order() {
+        use Role::{Assistant as A, User as U};
+        let cases: Vec<(Shape, Expected)> = vec![
+            // nothing adjacent: unchanged
+            (
+                vec![(U, vec!["a"]), (A, vec!["b"]), (U, vec!["c"])],
+                vec![
+                    ("user", vec!["a"]),
+                    ("assistant", vec!["b"]),
+                    ("user", vec!["c"]),
+                ],
+            ),
+            // two users in a row (a cancelled turn, then a new prompt)
+            (
+                vec![(U, vec!["a"]), (U, vec!["b"]), (A, vec!["c"])],
+                vec![("user", vec!["a", "b"]), ("assistant", vec!["c"])],
+            ),
+            // tool results stay ahead of the text that follows them
+            (
+                vec![(A, vec!["x"]), (U, vec!["result:t1"]), (U, vec!["note"])],
+                vec![
+                    ("assistant", vec!["x"]),
+                    ("user", vec!["result:t1", "note"]),
+                ],
+            ),
+            // a message dropped for being empty leaves its neighbours adjacent
+            (
+                vec![(U, vec!["a"]), (A, vec![]), (U, vec!["b"])],
+                vec![("user", vec!["a", "b"])],
+            ),
+            (
+                vec![(U, vec!["a"]), (U, vec!["b"]), (U, vec!["c"])],
+                vec![("user", vec!["a", "b", "c"])],
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = body_shape(shaped(&input));
+            let want: Vec<(String, Vec<String>)> = expected
+                .into_iter()
+                .map(|(r, b)| (r.to_string(), b.into_iter().map(String::from).collect()))
+                .collect();
+            assert_eq!(got, want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn merged_history_is_a_stable_prefix_of_the_next_request() {
+        let mut history = shaped(&vec![
+            (Role::User, vec!["first"]),
+            (Role::User, vec!["after a cancel"]),
+            (Role::Assistant, vec!["answer"]),
+            (Role::User, vec!["more"]),
+        ]);
+        let render = |h: &[Message]| {
+            let r = ChatRequest {
+                messages: h.to_vec(),
+                ..req()
+            };
+            let body = build_request_body(&r, &AnthropicConfig::default());
+            body["messages"].as_array().unwrap().clone()
+        };
+        let before = render(&history);
+        history.push(Message::assistant(vec![ContentBlock::Text {
+            text: "again".into(),
+        }]));
+        history.push(Message::user_text("next"));
+        let after = render(&history);
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            serde_json::to_string(&before).unwrap(),
+            serde_json::to_string(&after[..3]).unwrap()
+        );
     }
 
     #[test]

@@ -541,6 +541,57 @@ mod tests {
         (a.to_string(), o.to_string())
     }
 
+    /// Consecutive user messages (after a crash or a cancel) are merged only in the request:
+    /// the saved history keeps them, the bodies match after a reload, and the earlier
+    /// messages serialize the same once the conversation grows.
+    #[tokio::test]
+    async fn consecutive_user_messages_merge_stably_in_requests() {
+        let r = rig();
+        let provider = Arc::new(MockProvider::new(vec![]));
+        let (_agent, writer) = agent_for(&r, "s2", false, provider, "mock");
+        let mut messages = vec![
+            Message::user_text("first"),
+            Message::user_text("after a cancel"),
+            Message::assistant(vec![ContentBlock::Text { text: "ok".into() }]),
+            Message::user_text("more"),
+        ];
+        for m in &messages {
+            writer.append(m);
+        }
+        assert!(writer.take_error().is_none());
+        let loaded = r.store.load_conversation("s2").unwrap();
+        assert_eq!(loaded, messages, "the stored history is not rewritten");
+        let request = |messages: Vec<Message>| ChatRequest {
+            model: "claude-opus-5-5".into(),
+            system: SYSTEM_PROMPT.into(),
+            messages,
+            tools: agent_tools(&r),
+            max_tokens: None,
+        };
+        let before = bodies(&request(messages.clone()));
+        assert_eq!(before, bodies(&request(loaded)));
+        for body in [&before.0, &before.1] {
+            assert!(body.contains("first") && body.contains("after a cancel"));
+        }
+        let messages_of = |body: &str| {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            v["messages"].as_array().unwrap().clone()
+        };
+        assert_eq!(messages_of(&before.0).len(), 3);
+        messages.push(Message::assistant(vec![ContentBlock::Text {
+            text: "yes".into(),
+        }]));
+        messages.push(Message::user_text("next"));
+        let after = bodies(&request(messages));
+        // (before, after, how many messages the first request sent) per provider; the
+        // OpenAI-style list also holds the system prompt
+        for (b, a, sent) in [(&before.0, &after.0, 3), (&before.1, &after.1, 4)] {
+            let (b, a) = (messages_of(b), messages_of(a));
+            assert_eq!(b.len(), sent);
+            assert_eq!(b[..], a[..sent]);
+        }
+    }
+
     /// Saving and reloading must not change a single byte of what the providers are sent,
     /// or prompt caching would miss after every resume. The model may even change.
     #[tokio::test]

@@ -106,6 +106,52 @@ impl OpenAiCompatProvider {
     }
 }
 
+/// Separates the texts of messages merged by [`merge_same_role`].
+const MERGE_SEPARATOR: &str = "\n\n";
+
+fn text_of(m: &Value) -> &str {
+    m["content"].as_str().unwrap_or("")
+}
+
+/// Join adjacent plain `user` messages, and an assistant message without tool calls with
+/// the assistant message after it. Strict chat templates on local servers reject two
+/// messages of one role in a row, and the history can hold them after a crash or a cancel.
+/// `tool` messages are never merged, and an assistant message with tool calls must keep
+/// its results right behind it. Only the request is shaped; the result depends on nothing
+/// but the messages, so the cached prefix stays byte-stable.
+fn merge_same_role(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = m["role"].as_str().unwrap_or("");
+        if let Some(last) = out.last_mut() {
+            let joins = last["role"] == m["role"]
+                && match role {
+                    "user" => true,
+                    "assistant" => last.get("tool_calls").is_none(),
+                    _ => false,
+                };
+            if joins {
+                let text = match (text_of(last), text_of(&m)) {
+                    ("", b) => b.to_string(),
+                    (a, "") => a.to_string(),
+                    (a, b) => format!("{a}{MERGE_SEPARATOR}{b}"),
+                };
+                last["content"] = if text.is_empty() {
+                    Value::Null
+                } else {
+                    text.into()
+                };
+                if let Some(calls) = m.get("tool_calls") {
+                    last["tool_calls"] = calls.clone();
+                }
+                continue;
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
 fn messages_json(system: &str, messages: &[Message]) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     for m in messages {
@@ -159,7 +205,7 @@ fn messages_json(system: &str, messages: &[Message]) -> Vec<Value> {
             }
         }
     }
-    out
+    merge_same_role(out)
 }
 
 pub fn build_request_body(req: &ChatRequest, config: &OpenAiCompatConfig) -> Value {
@@ -307,7 +353,130 @@ mod tests {
             .iter()
             .map(|m| m["role"].as_str().unwrap())
             .collect();
-        assert_eq!(roles, ["system", "user", "user"]);
+        // the dropped message leaves the two users adjacent, which are then merged
+        assert_eq!(roles, ["system", "user"]);
+    }
+
+    /// One message in the history: (role, text, tool call ids it makes, tool result ids).
+    type Turn = (Role, &'static str, Vec<&'static str>, Vec<&'static str>);
+
+    /// The role and content expected to be sent for each message after the system prompt.
+    type Expected = Vec<(&'static str, &'static str)>;
+
+    fn history(turns: &[Turn]) -> Vec<Message> {
+        turns
+            .iter()
+            .map(|(role, text, calls, results)| {
+                let mut content = Vec::new();
+                for id in results {
+                    content.push(ContentBlock::ToolResult {
+                        tool_use_id: (*id).into(),
+                        content: "r".into(),
+                        is_error: false,
+                    });
+                }
+                if !text.is_empty() {
+                    content.push(ContentBlock::Text {
+                        text: (*text).into(),
+                    });
+                }
+                for id in calls {
+                    content.push(ContentBlock::ToolUse {
+                        id: (*id).into(),
+                        name: "n".into(),
+                        input: json!({}),
+                    });
+                }
+                Message {
+                    role: *role,
+                    content,
+                }
+            })
+            .collect()
+    }
+
+    fn render(h: &[Message]) -> Vec<Value> {
+        messages_json("sys", h)
+    }
+
+    #[test]
+    fn adjacent_same_role_messages_merge_but_never_across_tool_messages() {
+        use Role::{Assistant as A, User as U};
+        // (history, (role, content) of the messages sent after the system one)
+        let cases: Vec<(Vec<Turn>, Expected)> = vec![
+            (
+                vec![(U, "a", vec![], vec![]), (U, "b", vec![], vec![])],
+                vec![("user", "a\n\nb")],
+            ),
+            (
+                vec![
+                    (U, "a", vec![], vec![]),
+                    (A, "x", vec![], vec![]),
+                    (A, "y", vec![], vec![]),
+                    (U, "b", vec![], vec![]),
+                ],
+                vec![("user", "a"), ("assistant", "x\n\ny"), ("user", "b")],
+            ),
+            // a user message made of a tool result and text: the result stays its own
+            // message, and the user message after it is not folded into the one before
+            (
+                vec![
+                    (U, "go", vec![], vec![]),
+                    (A, "", vec!["c1"], vec![]),
+                    (U, "note", vec![], vec!["c1"]),
+                    (U, "again", vec![], vec![]),
+                ],
+                vec![
+                    ("user", "go"),
+                    ("assistant", ""),
+                    ("tool", "r"),
+                    ("user", "note\n\nagain"),
+                ],
+            ),
+            // an assistant message with tool calls keeps its results right behind it
+            (
+                vec![
+                    (A, "", vec!["c1"], vec![]),
+                    (A, "late", vec![], vec![]),
+                    (U, "", vec![], vec!["c1"]),
+                ],
+                vec![("assistant", ""), ("assistant", "late"), ("tool", "r")],
+            ),
+        ];
+        for (turns, expected) in cases {
+            let got: Vec<(String, String)> = render(&history(&turns))
+                .iter()
+                .skip(1)
+                .map(|m| (m["role"].as_str().unwrap().into(), text_of(m).into()))
+                .collect();
+            let want: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(r, c)| (r.into(), c.into()))
+                .collect();
+            assert_eq!(got, want, "{turns:?}");
+        }
+    }
+
+    #[test]
+    fn merged_history_is_a_stable_prefix_of_the_next_request() {
+        let mut h = history(&[
+            (Role::User, "first", vec![], vec![]),
+            (Role::User, "after a cancel", vec![], vec![]),
+            (Role::Assistant, "answer", vec![], vec![]),
+            (Role::User, "more", vec![], vec![]),
+        ]);
+        let before = render(&h);
+        h.extend(history(&[
+            (Role::Assistant, "again", vec![], vec![]),
+            (Role::User, "next", vec![], vec![]),
+        ]));
+        let after = render(&h);
+        // system, merged user, assistant, user
+        assert_eq!(before.len(), 4);
+        assert_eq!(
+            serde_json::to_string(&before).unwrap(),
+            serde_json::to_string(&after[..4]).unwrap()
+        );
     }
 
     #[test]
