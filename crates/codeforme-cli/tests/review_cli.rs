@@ -171,6 +171,25 @@ fn the_review_turn_cannot_edit_even_with_yes() {
 }
 
 #[test]
+fn language_server_tools_need_the_lint_flag_even_with_yes() {
+    let rig = Rig::new(&[("a.rs", "fn a() {}\n")]);
+    let call = serde_json::json!({"tools": [
+        ["t1", "lsp_hover", r#"{"path":"a.rs","line":1,"symbol":"a"}"#],
+        ["t2", "lsp_diagnostics", "{}"]
+    ]});
+    let script = rig.script(&[call, review_text(r#"{"blocker":0,"important":0,"nit":0}"#)]);
+    let out = rig.review(Some(&script), &["--yes", "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    for tool in ["lsp_hover", "lsp_diagnostics"] {
+        assert!(
+            stdout.contains(&format!("{tool} is not available in this review")),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn lint_needs_the_lint_flag_even_with_yes() {
     let rig = Rig::new(&[("a.txt", "x\n")]);
     let call = serde_json::json!({"tools": [["t1", "lint", "{}"]]});

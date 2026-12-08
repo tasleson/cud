@@ -201,6 +201,7 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         }
     };
     let outcome = session.run_turn(prompt, &mut on_event).await;
+    session.shutdown_servers().await;
     if let Some(e) = session.take_save_error() {
         eprintln!("warning: {e}");
     }

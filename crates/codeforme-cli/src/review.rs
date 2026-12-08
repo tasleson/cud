@@ -276,7 +276,8 @@ pub fn build_prompt(
     if !lint_allowed {
         p.push_str(
             "- lint: not available in this review (it runs the project's own code and the review was not started with --lint). \
-             Do not call it; say in the report that lint was not run.\n",
+             Do not call it; say in the report that lint was not run.\n\
+             - lsp_definition, lsp_references, lsp_hover, lsp_diagnostics: not available either, for the same reason; do not call them.\n",
         );
     } else if alive.is_empty() {
         p.push_str("- lint: skip it, no file remains.\n");

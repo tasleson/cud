@@ -222,6 +222,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
     let last = chat.run_loop(&mut terminal, &mut app, rx).await;
     drop(terminal);
     drop(guard);
+    chat.shutdown_servers().await;
     // The terminal is back to normal: now it is fine to print.
     if let Some(line) = last? {
         eprintln!("{line}");
@@ -345,6 +346,8 @@ impl SignalWatcher {
                 while stream.recv().await.is_some() {
                     if escalation.is_repeat() {
                         restore();
+                        // exiting runs no destructors, which would kill the language servers
+                        codeforme_tools::kill_language_servers();
                         std::process::exit(i32::from(signal_exit_code(number)));
                     }
                     let _ = tx.send(Msg::Terminated(number));
@@ -396,6 +399,14 @@ fn switch_warnings(f: &SwitchFacts) -> Vec<String> {
 }
 
 impl Chat {
+    /// End the language servers of the session at rest. One whose turn is still running is
+    /// killed when its task is dropped at exit.
+    async fn shutdown_servers(&self) {
+        if let Slot::Ready(s) = &self.slot {
+            s.shutdown_servers().await;
+        }
+    }
+
     /// Returns the closing summary to print once the terminal is restored.
     async fn run_loop(
         &mut self,

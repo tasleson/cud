@@ -12,7 +12,7 @@ use codeforme_core::{
 use codeforme_perm::{Mode, Prompter, ReviewLock};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tools::{
-    ConversationWriter, NoticeSink, SessionLock, SessionMeta, SessionStore, user_turn,
+    ConversationWriter, Lsp, NoticeSink, SessionLock, SessionMeta, SessionStore, user_turn,
 };
 use codeforme_usage::{Cost, Ledger, UsageTracker};
 use std::path::PathBuf;
@@ -179,6 +179,7 @@ pub struct Session {
     pub ledger: Option<Ledger>,
     pub store: SessionStore,
     conversation: Arc<ConversationWriter>,
+    lsp: Lsp,
     /// Held while the session is in use; dropping the session releases it.
     _lock: SessionLock,
     /// Messages the conversation already had when it was opened.
@@ -420,6 +421,7 @@ impl Prepared {
             sandbox: config.sandbox,
             sandbox_write_paths: config.sandbox_write_paths.clone(),
             scrub_env: config.secret_env_names(),
+            lsp: config.lsp_config()?,
             prompter: options.prompter.clone(),
             notices: options.notices.clone(),
         })?;
@@ -446,6 +448,7 @@ impl Prepared {
             ledger,
             store: SessionStore::new(sessions),
             conversation: wiring.conversation,
+            lsp: wiring.lsp,
             _lock: wiring.lock,
             warnings,
         })
@@ -453,6 +456,12 @@ impl Prepared {
 }
 
 impl Session {
+    /// End the language servers this session started: politely, then by force. They are
+    /// killed anyway when the session is dropped; this gives them a moment to exit.
+    pub async fn shutdown_servers(&self) {
+        self.lsp.shutdown().await;
+    }
+
     pub fn set_cancel(&mut self, cancel: CancellationToken) {
         self.agent.set_cancel(cancel);
     }
@@ -599,6 +608,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             scrub_env: vec![],
+            lsp: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         })
@@ -897,6 +907,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             scrub_env: vec![],
+            lsp: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         })
@@ -1100,6 +1111,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             scrub_env: vec![],
+            lsp: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
         };

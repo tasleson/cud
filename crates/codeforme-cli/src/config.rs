@@ -5,7 +5,7 @@ use codeforme_core::{CompactionConfig, DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_KE
 use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
-use codeforme_tools::SandboxMode;
+use codeforme_tools::{LspConfig, LspServerEntry, SandboxMode};
 use codeforme_usage::{ModelPrice, PricingTable};
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -72,6 +72,14 @@ pub struct Config {
     /// Extra directories the sandboxed shell may write to (e.g. `~/.cargo`).
     #[serde(default)]
     pub sandbox_write_paths: Vec<PathBuf>,
+    /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
+    /// pylsp, typescript-language-server, gopls, clangd) and new ones.
+    #[serde(default)]
+    pub lsp: BTreeMap<String, LspServerEntry>,
+    /// Timeout of each language server request in seconds (default 30).
+    pub lsp_timeout_secs: Option<u64>,
+    /// How long a language server query waits for indexing to finish, in seconds (default 15).
+    pub lsp_index_wait_secs: Option<u64>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
     /// Price overrides, USD per MTok, keyed by model id.
@@ -116,7 +124,28 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config> {
-        Ok(toml::from_str(text)?)
+        let config: Config = toml::from_str(text)?;
+        config.lsp_config()?;
+        Ok(config)
+    }
+
+    /// The language server settings, checked: a new server needs a command and extensions.
+    pub fn lsp_config(&self) -> Result<LspConfig> {
+        for (name, v) in [
+            ("lsp_timeout_secs", self.lsp_timeout_secs),
+            ("lsp_index_wait_secs", self.lsp_index_wait_secs),
+        ] {
+            if v == Some(0) {
+                bail!("{name} must be at least 1");
+            }
+        }
+        let config = LspConfig {
+            servers: self.lsp.clone(),
+            timeout_secs: self.lsp_timeout_secs,
+            index_wait_secs: self.lsp_index_wait_secs,
+        };
+        config.specs().map_err(anyhow::Error::msg)?;
+        Ok(config)
     }
 
     /// The built-in prices and context windows with this config's overrides applied.
@@ -422,5 +451,58 @@ cache_read = 0.0
     #[test]
     fn missing_explicit_config_is_an_error_but_default_is_not() {
         assert!(Config::load(Some(Path::new("/nonexistent/codeforme.toml"))).is_err());
+    }
+
+    #[test]
+    fn language_servers_are_configured_per_name_and_checked_when_loaded() {
+        let c = Config::parse(
+            r#"
+            lsp_timeout_secs = 45
+            lsp_index_wait_secs = 5
+            [lsp.rust-analyzer]
+            command = "/opt/ra/bin/rust-analyzer"
+            enabled = true
+            [lsp.gopls]
+            enabled = false
+            [lsp.zls]
+            command = "zls"
+            extensions = ["zig"]
+            root_markers = ["build.zig"]
+            [lsp.zls.settings.zls]
+            enable_snippets = false
+            "#,
+        )
+        .unwrap();
+        let l = c.lsp_config().unwrap();
+        assert_eq!((l.timeout_secs, l.index_wait_secs), (Some(45), Some(5)));
+        let specs = l.specs().unwrap();
+        let find = |n: &str| specs.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(find("rust-analyzer").command, "/opt/ra/bin/rust-analyzer");
+        assert!(!find("gopls").enabled);
+        assert_eq!(find("zls").root_markers, ["build.zig"]);
+        assert_eq!(
+            find("zls").settings.as_ref().unwrap()["zls"]["enable_snippets"],
+            false
+        );
+        assert_eq!(
+            Config::default()
+                .lsp_config()
+                .unwrap()
+                .specs()
+                .unwrap()
+                .len(),
+            6
+        );
+        for (text, want) in [
+            ("[lsp.zls]\ncommand = \"zls\"\n", "[lsp.zls]"),
+            ("[lsp.rust-analyzer]\ncmd = \"x\"\n", "unknown field"),
+            (
+                "lsp_timeout_secs = 0\n",
+                "lsp_timeout_secs must be at least 1",
+            ),
+        ] {
+            let err = format!("{:#}", Config::parse(text).unwrap_err());
+            assert!(err.contains(want), "{text}: {err}");
+        }
     }
 }

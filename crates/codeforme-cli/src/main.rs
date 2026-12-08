@@ -146,10 +146,11 @@ pub struct ReviewArgs {
     /// with status 4 if it ends without a usable `review-summary` block.
     #[arg(long, value_name = "SEVERITY", value_enum)]
     pub fail_on: Option<review::Severity>,
-    /// Let the review run `lint`. Linters run the project's own code (cargo build scripts
-    /// and proc macros, local eslint plugins), so `--yes` alone does not allow it: without
-    /// this flag `lint` is refused in the review, which then notes that it was skipped.
-    /// With it, `lint` is approved like any tool (by `--yes`, an allow rule, or a prompt).
+    /// Let the review run `lint` and the language server tools (`lsp_*`). Linters and
+    /// language servers run the project's own code (cargo build scripts and proc macros,
+    /// local eslint plugins), so `--yes` alone does not allow them: without this flag they
+    /// are refused in the review, which then notes that `lint` was skipped. With it, they
+    /// are approved like any tool (by `--yes`, an allow rule, or a prompt).
     #[arg(long)]
     pub lint: bool,
 }

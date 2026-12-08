@@ -7,8 +7,8 @@ use codeforme_perm::{
     Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request, ReviewLock,
 };
 use codeforme_tools::{
-    Checkpoints, ConversationWriter, NoticeSink, SandboxConfig, SandboxMode, SessionLock,
-    SessionMeta, ToolEnv, registry_with_env,
+    Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig, SandboxMode,
+    SessionLock, SessionMeta, ToolEnv, registry_with_lsp,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 /// Everything the agent needs from this module.
 pub struct Wiring {
     pub registry: ToolRegistry,
+    /// The language servers of the session; end them with [`Lsp::shutdown`].
+    pub lsp: Lsp,
     pub gate: Arc<dyn ToolGate>,
     /// Turns the review restrictions (no edits, no shell) on for a turn.
     pub review_lock: ReviewLock,
@@ -43,6 +45,7 @@ pub struct WiringOptions<'a> {
     pub sandbox_write_paths: Vec<PathBuf>,
     /// Secret environment variables `lint` keeps from the linters it starts.
     pub scrub_env: Vec<String>,
+    pub lsp: LspConfig,
     pub prompter: Arc<dyn Prompter>,
     /// Where warnings for the user go (stderr when `None`).
     pub notices: Option<NoticeSink>,
@@ -101,14 +104,13 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
             .context("cannot set up the conversation file")?,
     );
     let env = ToolEnv::with_notices(checkpoints.clone(), opts.notices);
-    let registry = registry_with_env(
-        env,
-        SandboxConfig {
-            mode: opts.sandbox,
-            extra_write_paths: opts.sandbox_write_paths,
-            scrub_env: opts.scrub_env,
-        },
-    );
+    let sandbox = SandboxConfig {
+        mode: opts.sandbox,
+        extra_write_paths: opts.sandbox_write_paths,
+        scrub_env: opts.scrub_env,
+    };
+    let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
+    let registry = registry_with_lsp(env, sandbox, &lsp);
     let policy = Policy::new(opts.permissions, opts.mode)?;
     let permissions = PermissionGate::new(policy, opts.prompter);
     let review_lock = permissions.review_lock();
@@ -118,6 +120,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
     });
     Ok(Wiring {
         registry,
+        lsp,
         gate,
         review_lock,
         conversation,
@@ -334,6 +337,58 @@ mod tests {
         }
     }
 
+    /// The language server tools are in the registry, under the gate's rules: they ask like
+    /// `lint`, and a session's servers can be shut down through the wiring.
+    #[tokio::test]
+    async fn the_language_server_tools_are_wired_and_gated() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("a.rs"), "fn a() {}\n").unwrap();
+        let w = wire(WiringOptions {
+            workspace_root: &ws,
+            sessions_dir: dir.path().join("sessions"),
+            meta: SessionMeta {
+                id: "sess".into(),
+                started_at: 1,
+                ..SessionMeta::default()
+            },
+            resume: false,
+            lock: None,
+            mode: Mode::Normal,
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxMode::Off,
+            sandbox_write_paths: vec![],
+            scrub_env: vec![],
+            lsp: Default::default(),
+            prompter: Arc::new(Switch(AtomicBool::new(false))),
+            notices: None,
+        })
+        .unwrap();
+        let names: Vec<String> = w.registry.specs().into_iter().map(|s| s.name).collect();
+        for t in [
+            "lsp_definition",
+            "lsp_references",
+            "lsp_hover",
+            "lsp_diagnostics",
+        ] {
+            assert!(names.iter().any(|n| n == t), "{t} missing from {names:?}");
+            // nobody to ask: refused, never silently started
+            let err = w
+                .gate
+                .authorize(
+                    t,
+                    &json!({"path": "a.rs", "line": 1, "column": 1}),
+                    &ToolContext::new(&ws),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("needs the user's approval"), "{t}: {err}");
+        }
+        // nothing was started, and shutting down is harmless
+        w.lsp.shutdown().await;
+    }
+
     fn usage() -> TokenUsage {
         TokenUsage {
             input: 1,
@@ -413,6 +468,7 @@ mod tests {
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             scrub_env: vec![],
+            lsp: Default::default(),
             prompter: switch.clone(),
             notices: None,
         })
