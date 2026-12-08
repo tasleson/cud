@@ -1769,6 +1769,44 @@ mod tests {
         assert_eq!(app.status.model_text(), "local/qwen | low");
     }
 
+    /// `/clear` starts a new session but the budget is for the whole process.
+    #[test]
+    fn clear_does_not_refill_the_budget() {
+        let mut app = app();
+        let spend = |app: &mut App| {
+            let usage = TokenUsage {
+                output: 10_000,
+                ..Default::default()
+            };
+            let cost = app.status.pricing().cost("claude-opus-5-5", &usage);
+            app.update(Event::Agent(AgentEvent::Request {
+                record: codeforme_usage::RequestRecord {
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    usage,
+                    cost,
+                },
+            }));
+        };
+        // 10k output tokens on opus at $20/MTok is $0.20 of the $1 budget
+        spend(&mut app);
+        assert_eq!(app.status.budget_text().unwrap(), "budget $0.8000 left");
+        app.set_input("/clear");
+        assert_eq!(app.update(key(KeyCode::Enter)), vec![Effect::NewSession]);
+        assert_eq!(app.status.run.requests, 0);
+        assert_eq!(app.status.carried(), Cost::from_usd(0.2));
+        assert_eq!(app.status.budget_text().unwrap(), "budget $0.8000 left");
+        spend(&mut app);
+        assert_eq!(app.status.budget_text().unwrap(), "budget $0.6000 left");
+        // a switch of model changes nothing either
+        app.update(Event::Settings {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            effort: "low".into(),
+        });
+        assert_eq!(app.status.budget_text().unwrap(), "budget $0.6000 left");
+    }
+
     #[test]
     fn undo_is_confirmed_in_a_modal() {
         let preview = |force| UndoPreview {

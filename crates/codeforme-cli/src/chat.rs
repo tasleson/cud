@@ -118,6 +118,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
     let replies = prompter.replies();
     let options = SessionOptions {
         budget: args.budget,
+        carried_spend: Cost::ZERO,
         max_tokens: args.max_tokens,
         mode,
         prompter,
@@ -137,7 +138,14 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         config.pricing_table(),
         budget,
         today,
-    );
+    )
+    .with_carried(Cost(
+        prepared
+            .previous
+            .as_ref()
+            .and_then(|(m, _)| m.spent_pico)
+            .unwrap_or(0),
+    ));
     let mut app = App::new(status, workspace);
     for w in std::mem::take(&mut prepared.warnings) {
         app.push_notice(NoticeLevel::Warning, w);
@@ -584,6 +592,8 @@ impl Chat {
             effort: st.effort.parse::<Effort>().ok(),
             provider_override: self.requested.provider_override.clone(),
         };
+        // what this process has spent stays counted against the budget
+        self.options.carried_spend = st.carried();
         self.slot = Slot::Empty;
     }
 

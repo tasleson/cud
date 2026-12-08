@@ -9,6 +9,7 @@ use crate::wiring::TtyPrompter;
 use anyhow::Result;
 use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
 use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
+use codeforme_usage::Cost;
 use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
@@ -56,6 +57,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     };
     let options = SessionOptions {
         budget: args.budget,
+        carried_spend: Cost::ZERO,
         max_tokens: args.max_tokens,
         mode,
         prompter,

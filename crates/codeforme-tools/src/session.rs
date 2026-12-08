@@ -87,6 +87,10 @@ pub struct SessionMeta {
     /// Prompts typed by the user (see `conversation_messages`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_turns: Option<usize>,
+    /// What the session has cost so far over all the processes that ran it, in
+    /// picodollars (priced requests only). A resume counts it against the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_pico: Option<u64>,
 }
 
 /// Held around every read-modify-write of a `meta.json`, so that two threads (the
@@ -1078,6 +1082,21 @@ mod tests {
     use codeforme_core::{Tool, ToolContext};
     use serde_json::{Value, json};
     use std::sync::Arc;
+
+    #[test]
+    fn spent_pico_is_optional_in_the_metadata_file() {
+        let old = r#"{"id":"a","workspace_root":"/w","started_at":1,"prompt":"p"}"#;
+        let meta: SessionMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(meta.spent_pico, None);
+        assert!(!serde_json::to_string(&meta).unwrap().contains("spent_pico"));
+        let spent = SessionMeta {
+            spent_pico: Some(42),
+            ..meta
+        };
+        let back: SessionMeta =
+            serde_json::from_str(&serde_json::to_string(&spent).unwrap()).unwrap();
+        assert_eq!(back.spent_pico, Some(42));
+    }
 
     struct Rig {
         _dir: tempfile::TempDir,

@@ -20,6 +20,9 @@ pub struct Status {
     /// Today's total over all sessions; `None` without a ledger.
     pub today: Option<Totals>,
     pub budget: Option<Cost>,
+    /// Spend that counts against the budget but is not in `run`: what a resumed session
+    /// had cost before, and the sessions this process ran before a `/clear`.
+    carried: Cost,
     /// Usage of the latest request and the context window of the model it went to, for the
     /// context meter. The window is kept with the request: after `/model` the figure
     /// still describes what was sent, to the model that got it.
@@ -50,9 +53,21 @@ impl Status {
             run: ModelTotals::default(),
             today,
             budget,
+            carried: Cost::ZERO,
             last_request: None,
             pricing,
         }
+    }
+
+    /// Count `spend` already made (by a session being resumed) against the budget.
+    pub fn with_carried(mut self, spend: Cost) -> Status {
+        self.carried = spend;
+        self
+    }
+
+    /// Everything that counts against the budget so far.
+    pub fn carried(&self) -> Cost {
+        self.carried
     }
 
     pub fn pricing(&self) -> &PricingTable {
@@ -73,8 +88,10 @@ impl Status {
         self.last_request = Some((r.usage, self.pricing.context_window(&r.model)));
     }
 
-    /// Start counting a fresh session (`/clear`); today's total keeps running.
+    /// Start counting a fresh session (`/clear`); today's total keeps running. What was
+    /// spent stays counted against the budget.
     pub fn reset_session(&mut self) {
+        self.carried = Cost(self.carried.0.saturating_add(self.run.cost.0));
         self.run = ModelTotals::default();
         self.last_request = None;
     }
@@ -140,7 +157,8 @@ impl Status {
         if self.run.requests > 0 && self.run.unpriced_requests >= self.run.requests {
             return Some("budget unenforced: no price for this model".into());
         }
-        let left = Cost(b.0.saturating_sub(self.run.cost.0));
+        let spent = self.carried.0.saturating_add(self.run.cost.0);
+        let left = Cost(b.0.saturating_sub(spent));
         let tilde = if self.run.usage.estimated { "~" } else { "" };
         Some(format!("budget {tilde}{left} left"))
     }
@@ -299,6 +317,20 @@ mod tests {
         s.reset_session();
         assert_eq!(s.run.requests, 0);
         assert_eq!(s.context_text(), None);
+    }
+
+    #[test]
+    fn a_resumed_session_starts_with_its_earlier_spend() {
+        let mut s = status(OPUS, Some(1.0)).with_carried(Cost::from_usd(0.75));
+        assert_eq!(s.budget_text().as_deref(), Some("budget $0.2500 left"));
+        // the run figures are only this process's
+        assert_eq!(s.cost_text(), "$0.0000");
+        // 5,000 output tokens on opus at $20/MTok is $0.10
+        let r = record(OPUS, usage(0, 0, 0, 5_000), &s);
+        s.record(&r);
+        assert_eq!(s.budget_text().as_deref(), Some("budget $0.1500 left"));
+        s.reset_session();
+        assert_eq!(s.budget_text().as_deref(), Some("budget $0.1500 left"));
     }
 
     #[test]

@@ -143,6 +143,9 @@ pub fn choose(
 /// Settings shared by every session of a process.
 pub struct SessionOptions {
     pub budget: Option<f64>,
+    /// Spend of sessions this process already ran (before a `/clear`), which still counts
+    /// against the budget. A resumed session's own earlier spend is added on top.
+    pub carried_spend: Cost,
     pub max_tokens: Option<u32>,
     pub mode: Mode,
     pub prompter: Arc<dyn Prompter>,
@@ -163,8 +166,28 @@ pub struct Session {
     _lock: SessionLock,
     /// Messages the conversation already had when it was opened.
     pub resumed_messages: usize,
+    /// What this session had cost before this process opened it.
+    earlier_spend: Cost,
     /// Problems found while starting that the user should see (the caller decides where).
     pub warnings: Vec<String>,
+}
+
+/// What the session being resumed had cost before this process.
+fn earlier_spend(previous: Option<&SessionMeta>) -> Cost {
+    Cost(previous.and_then(|m| m.spent_pico).unwrap_or(0))
+}
+
+/// Record the session's total cost so far in its metadata, so a later resume counts it
+/// against the budget.
+fn save_spend(
+    store: &SessionStore,
+    id: &str,
+    earlier: Cost,
+    tracker: &UsageTracker,
+) -> Result<(), codeforme_tools::SessionError> {
+    let spent = earlier.0.saturating_add(tracker.total().cost.0);
+    store.update_meta(id, |m| m.spent_pico = Some(spent))?;
+    Ok(())
 }
 
 fn new_session_id() -> String {
@@ -285,8 +308,14 @@ impl Prepared {
         let session_id = previous
             .as_ref()
             .map_or_else(new_session_id, |(m, _)| m.id.clone());
-        let mut tracker =
-            UsageTracker::new(&session_id, pricing).with_budget(budget.map(Cost::from_usd));
+        // A resume starts with what the session already cost; `/clear` keeps what the
+        // process spent. Neither refills the budget.
+        let earlier_spend = earlier_spend(previous.as_ref().map(|(m, _)| m));
+        let mut tracker = UsageTracker::new(&session_id, pricing)
+            .with_budget(budget.map(Cost::from_usd))
+            .with_prior_spend(Cost(
+                earlier_spend.0.saturating_add(options.carried_spend.0),
+            ));
         if let Some(l) = ledger.clone() {
             tracker = tracker.with_ledger(l);
         }
@@ -352,6 +381,7 @@ impl Prepared {
         Ok(Session {
             agent,
             resumed_messages: messages.len(),
+            earlier_spend,
             messages,
             id: session_id,
             workspace,
@@ -389,7 +419,17 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<RunOutcome, codeforme_core::AgentError> {
         self.push_user_turn(prompt);
-        self.agent.run(&mut self.messages, on_event).await
+        let outcome = self.agent.run(&mut self.messages, on_event).await;
+        // Saved even when the turn failed or was cancelled: the requests were billed.
+        if let Err(e) = save_spend(
+            &self.store,
+            &self.id,
+            self.earlier_spend,
+            self.agent.usage(),
+        ) {
+            tracing::warn!("could not save the session's spend: {e}");
+        }
+        outcome
     }
 
     /// A problem saving the conversation, if there was one since the last call.
@@ -649,6 +689,50 @@ mod tests {
 
     /// A session is used by one process at a time: while one holds it, resuming it again
     /// (by id or as the latest) is refused with the pid, and it is free again afterwards.
+    /// A resumed session starts with what it already cost; the budget is not refilled.
+    #[test]
+    fn a_resume_counts_the_sessions_earlier_spend() {
+        let r = rig();
+        let cp = Checkpoints::create(&r.sessions, &meta("paid", &r.ws, 1)).unwrap();
+        ConversationWriter::open(cp.session_dir())
+            .unwrap()
+            .append(&Message::user_text("hi"));
+        let turn_usage = TokenUsage {
+            output: 100_000,
+            ..Default::default()
+        };
+        let budget = Cost::from_usd(3.0);
+        // first process: one request costing $2.00 (100k output tokens on opus at $20/MTok)
+        let mut first =
+            UsageTracker::new("paid", PricingTable::builtin()).with_budget(Some(budget));
+        first.record("anthropic", "claude-opus-5-5", turn_usage);
+        assert!(!first.budget_exceeded());
+        save_spend(&r.store, "paid", Cost::ZERO, &first).unwrap();
+        let saved = r.store.meta("paid").unwrap();
+        assert_eq!(saved.spent_pico, Some(first.total().cost.0));
+        assert_eq!(saved.spent_pico, Some(Cost::from_usd(2.0).0));
+
+        // second process: a fresh tracker, which would be far under budget on its own
+        let previous = r.store.meta("paid").unwrap();
+        let earlier = earlier_spend(Some(&previous));
+        assert_eq!(earlier, Cost::from_usd(2.0));
+        let mut second = UsageTracker::new("paid", PricingTable::builtin())
+            .with_budget(Some(budget))
+            .with_prior_spend(earlier);
+        assert!(!second.budget_exceeded());
+        second.record("anthropic", "claude-opus-5-5", turn_usage);
+        assert!(second.budget_exceeded(), "$2 earlier + $2 now is over $3");
+        // and what is saved is the whole session's cost, not just this process's
+        save_spend(&r.store, "paid", earlier, &second).unwrap();
+        assert_eq!(
+            r.store.meta("paid").unwrap().spent_pico,
+            Some(Cost::from_usd(4.0).0)
+        );
+        // a session that never recorded spend (older, or new) counts as nothing
+        assert_eq!(earlier_spend(None), Cost::ZERO);
+        assert_eq!(earlier_spend(Some(&meta("x", &r.ws, 1))), Cost::ZERO);
+    }
+
     #[test]
     fn a_session_in_use_cannot_be_resumed_a_second_time() {
         let r = rig();

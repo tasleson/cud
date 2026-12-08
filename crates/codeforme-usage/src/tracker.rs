@@ -43,6 +43,8 @@ pub struct UsageTracker {
     session_id: String,
     pricing: PricingTable,
     budget: Option<Cost>,
+    /// Spend from before this tracker started that still counts against the budget.
+    prior_spend: Cost,
     ledger: Option<Ledger>,
     requests: Vec<RequestRecord>,
     by_model: BTreeMap<String, ModelTotals>,
@@ -55,6 +57,7 @@ impl UsageTracker {
             session_id: session_id.into(),
             pricing,
             budget: None,
+            prior_spend: Cost::ZERO,
             ledger: None,
             requests: Vec::new(),
             by_model: BTreeMap::new(),
@@ -64,6 +67,13 @@ impl UsageTracker {
 
     pub fn with_budget(mut self, budget: Option<Cost>) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Count `spend` made before this tracker existed (a resumed session's earlier cost,
+    /// sessions already run by this process) against the budget.
+    pub fn with_prior_spend(mut self, spend: Cost) -> Self {
+        self.prior_spend = spend;
         self
     }
 
@@ -125,9 +135,14 @@ impl UsageTracker {
         &self.total
     }
 
+    /// What counts against the budget: the prior spend and this tracker's priced requests.
+    pub fn budgeted_spend(&self) -> Cost {
+        Cost(self.prior_spend.0.saturating_add(self.total.cost.0))
+    }
+
     /// True once priced spend has reached the budget cap.
     pub fn budget_exceeded(&self) -> bool {
-        self.budget.is_some_and(|b| self.total.cost >= b)
+        self.budget.is_some_and(|b| self.budgeted_spend() >= b)
     }
 }
 
@@ -157,6 +172,24 @@ mod tests {
         assert_eq!(t.by_model()["claude-opus-5-5"].cost, Cost::from_usd(30.0));
         assert_eq!(t.by_model()["mystery"].unpriced_requests, 1);
         assert_eq!(t.total().usage.output, 1_500_007);
+    }
+
+    #[test]
+    fn prior_spend_counts_against_the_budget() {
+        // (budget, prior spend, output tokens on opus at $20/MTok, exceeded?)
+        for (budget, prior, tokens, exceeded) in [
+            (Some(1.0), 0.0, 10_000, false),
+            (Some(1.0), 0.9, 0, false),
+            (Some(1.0), 0.9, 10_000, true),
+            (Some(1.0), 1.0, 0, true),
+            (None, 50.0, 10_000, false),
+        ] {
+            let mut t = tracker(budget).with_prior_spend(Cost::from_usd(prior));
+            t.record("a", "claude-opus-5-5", out(tokens));
+            assert_eq!(t.budget_exceeded(), exceeded, "{budget:?} {prior} {tokens}");
+            // the totals are this tracker's own
+            assert_eq!(t.total().requests, 1);
+        }
     }
 
     #[test]
