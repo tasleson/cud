@@ -1,7 +1,7 @@
 //! State shared by the tools of one session: what the agent has read, per-path locks
 //! that serialize mutations, and the hook that checkpoints files before they change.
 
-use crate::fsutil::atomic_write;
+use crate::fsutil::atomic_write_with_mode;
 use codeforme_core::ToolError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -161,10 +161,21 @@ impl ToolEnv {
 
     /// Checkpoint, atomically write and mark as read: the agent knows what it wrote.
     pub fn commit(&self, path: &Path, bytes: &[u8], shown: &str) -> Result<(), ToolError> {
+        self.commit_with_mode(path, bytes, shown, None)
+    }
+
+    /// [`Self::commit`] giving a file that does not exist yet the permission bits `mode`.
+    pub fn commit_with_mode(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        shown: &str,
+        mode: Option<u32>,
+    ) -> Result<(), ToolError> {
         self.recorder
             .before_write(path)
             .map_err(|e| ToolError::Failed(format!("cannot checkpoint {shown}: {e}")))?;
-        atomic_write(path, bytes)
+        atomic_write_with_mode(path, bytes, mode)
             .map_err(|e| ToolError::Failed(format!("cannot write {shown}: {e}")))?;
         self.recorder.after_write(path, bytes);
         let stamp = FileStamp::of(path)

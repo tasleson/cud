@@ -60,11 +60,20 @@ interrupted request, prints the summary and exits 130.
 | `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
-Edits are safe by construction: `edit`, `multi_edit` and overwriting `write`
-refuse a file that was not read in this session or that changed on disk since
-(re-read it first); mutations of one path are serialized, so concurrent edits
-in the same turn compose; files are replaced atomically (temp file and rename)
-and keep their permissions. `.git/` is never writable by the agent.
+Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
+`apply_patch` (for the files it modifies, deletes or renames) refuse a file that
+was not read in this session or that changed on disk since (re-read it first);
+creating a new file needs no read. Mutations of one path are serialized, so
+concurrent edits in the same turn compose; files are replaced atomically (temp
+file and rename) and keep their permissions. `.git/` is never writable by the
+agent's file tools.
+
+`apply_patch` tries each hunk at its stated line first (exactly, then ignoring
+whitespace). Only if the context is not there does it search within 200 lines,
+and then the hunk must fit in exactly one place: otherwise the patch fails with
+`hunk N is ambiguous: matches at lines X, Y; add more context`. The offset and
+fuzz used are reported. CRLF patches, CRLF files and `\ No newline at end of
+file` markers are handled, and a renamed file keeps its permissions.
 
 ## Permissions
 

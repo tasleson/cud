@@ -64,6 +64,16 @@ pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, ToolEr
 /// rename it over the target. An existing file keeps its permissions. Parent directories
 /// must exist.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_mode(path, bytes, None)
+}
+
+/// Like [`atomic_write`], but a file that does not exist yet gets the permission bits
+/// `new_mode` (default 0644), e.g. to keep a renamed script executable.
+pub fn atomic_write_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    new_mode: Option<u32>,
+) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::Builder::new()
         .prefix(".codeforme-tmp-")
@@ -75,7 +85,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         #[cfg(unix)]
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(NEW_FILE_MODE))?;
+            let mode = new_mode.map_or(NEW_FILE_MODE, |m| m & 0o777);
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
