@@ -21,9 +21,9 @@ async-trait = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 diffy = "0.5"
+directories = "6"
 # Library only: the default `cli` feature pulls in the command line front end.
 duplihere = { git = "https://github.com/tasleson/duplihere.git", rev = "b2c30d4b9c56bc2981df4e73a6fe363679fa34fc", default-features = false }
-directories = "6"
 fastrand = "2"
 futures = "0.3"
 # Minimal gix: no network, no default features. `blame` for git_blame, `status` for git_status.
