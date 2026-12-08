@@ -85,8 +85,10 @@ enum Grant {
         program: String,
         arg: Option<String>,
     },
-    /// Exactly this simple command (normalized words).
-    Command(String),
+    /// Exactly this simple command (normalized words). `narrow` is set when a wider grant
+    /// would have been the norm but the program can run other programs or take dangerous
+    /// flags.
+    Command { command: String, narrow: bool },
     /// A file tool on files under `dir`; `""` is the workspace root itself, which
     /// covers the files directly in it but not its subdirectories.
     Dir { tool: String, dir: String },
@@ -210,6 +212,92 @@ fn safe_word(word: &str) -> bool {
             .all(|c| c.is_alphanumeric() || "-_./".contains(c))
 }
 
+/// Programs for which "always" never covers more than the exact command, because they run
+/// other programs (wrappers, shells, interpreters, build tools that run scripts) or a later
+/// argument can turn a harmless-looking command into an arbitrary one (`find -exec`).
+const EXACT_ONLY_PROGRAMS: &[&str] = &[
+    "find", "xargs", "env", "sudo", "doas", "nice", "timeout", "nohup", "setsid", "stdbuf", "time",
+    "watch", "parallel", "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "eval",
+    "exec", "command", "builtin", "busybox", "make", "gmake", "npm", "npx", "pnpm", "yarn", "awk",
+    "gawk", "mawk", "sed", "ssh", "su", "pkexec", "ionice", "chroot", "strace", "ltrace", "gdb",
+    "flock", "unshare", "nsenter", "script", "expect",
+];
+
+/// Arguments that make a command of that program too powerful for a prefix grant: it takes
+/// the exact-command route instead, and a prefix grant given earlier does not cover a
+/// command that has one. A short two-letter flag also matches when its value is attached
+/// (`-Zunstable-options`), a long one with `=`.
+const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
+    ("cargo", &["--config", "-Z"]),
+    (
+        "git",
+        &[
+            "-c",
+            "-C",
+            "--exec-path",
+            "--config-env",
+            "--upload-pack",
+            "--receive-pack",
+            "--exec",
+        ],
+    ),
+    (
+        "tar",
+        &[
+            "--to-command",
+            "--checkpoint-action",
+            "--use-compress-program",
+            "-I",
+        ],
+    ),
+    ("rsync", &["-e", "--rsh"]),
+    ("python", &["-c"]),
+    ("python3", &["-c"]),
+    ("perl", &["-e", "-E"]),
+    ("ruby", &["-e"]),
+    ("node", &["-e", "--eval", "-p", "--print"]),
+];
+/// Subcommands of `git` that run configured commands.
+const DANGEROUS_GIT_SUBCOMMANDS: &[&str] = &["config", "submodule", "difftool", "mergetool"];
+
+fn program_name(word: &str) -> &str {
+    word.rsplit('/')
+        .next()
+        .filter(|b| !b.is_empty())
+        .unwrap_or(word)
+}
+
+fn dangerous_flags(program: &str) -> &'static [&'static str] {
+    DANGEROUS_FLAGS
+        .iter()
+        .find(|(name, _)| *name == program_name(program))
+        .map_or(&[], |(_, flags)| flags)
+}
+
+fn is_dangerous_arg(arg: &str, flags: &[&str]) -> bool {
+    flags.iter().any(|f| {
+        arg == *f
+            || (f.starts_with("--") && arg.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+            || (!f.starts_with("--") && f.len() == 2 && arg.starts_with(f))
+    })
+}
+
+/// May "always" for this simple command cover more than the command itself?
+fn prefix_grant_allowed(words: &[String]) -> bool {
+    let program = program_name(&words[0]);
+    if EXACT_ONLY_PROGRAMS.contains(&program) {
+        return false;
+    }
+    let flags = dangerous_flags(program);
+    if words[1..].iter().any(|a| is_dangerous_arg(a, flags)) {
+        return false;
+    }
+    !(program == "git"
+        && words[1..]
+            .iter()
+            .any(|a| DANGEROUS_GIT_SUBCOMMANDS.contains(&a.as_str())))
+}
+
 /// The grants an "always" answer to `req` would add, or none when the call cannot be
 /// granted in a bounded way (a compound shell command).
 fn grants_for(req: &Request) -> Vec<Grant> {
@@ -220,13 +308,21 @@ fn grants_for(req: &Request) -> Vec<Grant> {
             };
             let program = &words[0];
             let arg = words[1..].iter().find(|w| !is_flag(w));
-            if safe_word(program) && arg.is_none_or(|a| safe_word(a)) {
+            if !prefix_grant_allowed(&words) {
+                vec![Grant::Command {
+                    command: words.join(" "),
+                    narrow: true,
+                }]
+            } else if safe_word(program) && arg.is_none_or(|a| safe_word(a)) {
                 vec![Grant::Program {
                     program: program.clone(),
                     arg: arg.cloned(),
                 }]
             } else {
-                vec![Grant::Command(words.join(" "))]
+                vec![Grant::Command {
+                    command: words.join(" "),
+                    narrow: false,
+                }]
             }
         }
         _ if !req.paths.is_empty() => {
@@ -249,12 +345,26 @@ fn describe_grants(grants: &[Grant]) -> String {
     let parts: Vec<String> = grants
         .iter()
         .map(|g| match g {
-            Grant::Program {
-                program,
-                arg: Some(a),
-            } => format!("simple `{program} {a} ...` commands"),
-            Grant::Program { program, arg: None } => format!("simple `{program} ...` commands"),
-            Grant::Command(c) => format!("the simple command `{c}`"),
+            Grant::Program { program, arg } => {
+                let prefix = arg
+                    .as_ref()
+                    .map_or(program.clone(), |a| format!("{program} {a}"));
+                let flags = dangerous_flags(program);
+                if flags.is_empty() {
+                    format!("simple `{prefix} ...` commands")
+                } else {
+                    let list: Vec<String> = flags.iter().map(|f| format!("`{f}`")).collect();
+                    format!(
+                        "simple `{prefix} ...` commands, but not with {}",
+                        list.join(", ")
+                    )
+                }
+            }
+            Grant::Command { command, narrow: true } => format!(
+                "only the exact simple command `{command}` (`{}` can run other programs or take dangerous flags, so no wider grant is offered)",
+                program_name(command.split(' ').next().unwrap_or(command))
+            ),
+            Grant::Command { command, .. } => format!("only the exact simple command `{command}`"),
             Grant::Dir { tool, dir } if dir.is_empty() => {
                 format!("`{tool}` on files directly in the workspace root")
             }
@@ -276,16 +386,19 @@ impl Grant {
                         .and_then(shell::simple_words)
                         .is_some_and(|w| {
                             w[0] == *program
+                                && !w[1..]
+                                    .iter()
+                                    .any(|a| is_dangerous_arg(a, dangerous_flags(program)))
                                 && arg
                                     .as_ref()
                                     .is_none_or(|a| w[1..].iter().find(|x| !is_flag(x)) == Some(a))
                         })
             }
-            Grant::Command(c) => req
+            Grant::Command { command, .. } => req
                 .command
                 .as_deref()
                 .and_then(shell::simple_words)
-                .is_some_and(|w| w.join(" ") == *c),
+                .is_some_and(|w| w.join(" ") == *command),
             Grant::Tool(t) => req.tool == *t,
             // handled collectively: every path may be covered by a different directory
             Grant::Dir { tool, .. } => {
@@ -847,7 +960,7 @@ mod tests {
         assert_eq!(p.decide(&cargo), Decision::Ask);
         assert_eq!(
             p.always_scope(&cargo).as_deref(),
-            Some("simple `cargo test ...` commands")
+            Some("simple `cargo test ...` commands, but not with `--config`, `-Z`")
         );
         p.allow_always(&cargo);
         for (cmd, want) in [
@@ -1002,6 +1115,145 @@ mod tests {
             "xargs ls",
         ] {
             assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
+    }
+
+    /// "Always" must not turn one approved command into a family that can run anything.
+    #[test]
+    fn always_for_risky_programs_covers_only_the_exact_command() {
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        // (approved, scope words that must appear, commands that must still ask,
+        //  commands the grant must cover)
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            (
+                "cargo build",
+                "but not with `--config`",
+                &[
+                    "cargo build --config build.rustc-wrapper=\"/tmp/x\"",
+                    "cargo build --config=x=y",
+                    "cargo build -Zunstable-options",
+                    "cargo build -Z unstable-options",
+                    "cargo test",
+                ],
+                &["cargo build", "cargo build --release", "cargo -q build"],
+            ),
+            (
+                "find . -name x",
+                "only the exact simple command `find . -name x`",
+                &[
+                    "find . -name x -exec rm {} +",
+                    "find . -name x -delete",
+                    "find . -name y",
+                    "find /",
+                ],
+                &["find . -name x"],
+            ),
+            (
+                "xargs rm",
+                "exact",
+                &["xargs rm -f", "xargs ls"],
+                &["xargs rm"],
+            ),
+            (
+                "env FOO=1 make",
+                "exact",
+                &["env FOO=2 make", "env sh"],
+                &["env FOO=1 make"],
+            ),
+            (
+                "sudo ls",
+                "exact",
+                &["sudo ls -l", "sudo rm x"],
+                &["sudo ls"],
+            ),
+            (
+                "nice -n 5 make",
+                "exact",
+                &["nice make"],
+                &["nice -n 5 make"],
+            ),
+            (
+                "timeout 5 make",
+                "exact",
+                &["timeout 5 rm x"],
+                &["timeout 5 make"],
+            ),
+            (
+                "bash script.sh",
+                "exact",
+                &["bash -c id", "bash x.sh"],
+                &["bash script.sh"],
+            ),
+            (
+                "make test",
+                "exact",
+                &["make all", "make test CC=evil"],
+                &["make test"],
+            ),
+            (
+                "npm test",
+                "exact",
+                &["npm run evil", "npm install"],
+                &["npm test"],
+            ),
+            (
+                "npx prettier .",
+                "exact",
+                &["npx evil"],
+                &["npx prettier ."],
+            ),
+            (
+                "python3 -c 'print(1)'",
+                "exact",
+                &["python3 -c 'import os'"],
+                &[],
+            ),
+            ("node -e 1", "exact", &["node -e 2"], &["node -e 1"]),
+            (
+                "git status",
+                "but not with `-c`",
+                &[
+                    "git -c core.pager=x status",
+                    "git -C /tmp status",
+                    "git --exec-path=/x status",
+                    "git status --exec x",
+                    "git config x y",
+                    "git submodule foreach id",
+                ],
+                &["git status", "git status -s"],
+            ),
+            (
+                "git -c a=b log",
+                "exact",
+                &["git -c a=c log", "git log"],
+                &["git -c a=b log"],
+            ),
+            (
+                "git config user.name x",
+                "exact",
+                &["git config user.name y", "git config alias.s '!sh'"],
+                &["git config user.name x"],
+            ),
+            (
+                "git submodule foreach id",
+                "exact",
+                &["git submodule foreach 'sh'"],
+                &["git submodule foreach id"],
+            ),
+            ("ls -la", "simple `ls ...` commands", &["lsof"], &["ls src"]),
+        ];
+        for (approved, scope, asks, covered) in cases {
+            let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+            let r = bash(approved);
+            let described = p.always_scope(&r).unwrap();
+            assert!(described.contains(scope), "{approved}: {described}");
+            p.allow_always(&r);
+            for c in *asks {
+                assert_eq!(p.decide(&bash(c)), Decision::Ask, "{approved} -> {c}");
+            }
+            for c in *covered {
+                assert_eq!(p.decide(&bash(c)), Decision::Allow, "{approved} -> {c}");
+            }
         }
     }
 }

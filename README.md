@@ -148,7 +148,14 @@ call and an edit preview, and exactly what `always` would grant:
 "Always" is deliberately narrow. For file tools it covers that tool on files under
 the approved file's directory (for a file in the workspace root, the files directly
 in the root). For `bash` it covers simple commands with the same program and first
-non-flag argument (`cargo build *`, `ls *`); a compound command offers no "always".
+non-flag argument (`cargo build *`, `ls *`) but never one that has a dangerous flag
+for that program (`cargo --config`/`-Z`, `git -c`/`-C`/`--exec-path`/`--exec`,
+`tar --to-command`, `rsync -e`, `python -c`, `perl -e`, `ruby -e`, `node -e`). Programs
+that run other programs or whose arguments can (`find`, `xargs`, `env`, `sudo`, `doas`,
+`nice`, `timeout`, `nohup`, `setsid`, `stdbuf`, `time`, `watch`, `parallel`, shells,
+`eval`, `exec`, `command`, `busybox`, `make`, `npm`, `npx`, `awk`, `sed`, `ssh`, ...),
+and `git config`/`git submodule`, are granted for the exact command only. The prompt
+states which of these applies. A compound command offers no "always".
 Control characters in the prompt are shown as `\xNN`, and multi-line shell commands
 are printed in full with line numbers. Ctrl-C closes a pending prompt at once.
 Prompts are serialized. With no TTY the call is denied and the model receives an

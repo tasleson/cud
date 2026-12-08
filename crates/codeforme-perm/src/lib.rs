@@ -7,8 +7,9 @@
 //! 2. Read-only mode refuses every write tool and the shell.
 //! 3. Configured `deny` rules. They come before any allow, so no session grant or
 //!    earlier allow rule can unlock what the configuration forbids.
-//! 4. Session grants ("always"). They are narrow: a shell program and subcommand, or the
-//!    directory of the approved file.
+//! 4. Session grants ("always"). They are narrow: a shell program and subcommand (never
+//!    for programs that run other programs or with dangerous flags), or the directory of
+//!    the approved file.
 //! 5. The other configured rules, first match wins.
 //! 6. The tool's built-in default: read-only tools are allowed, everything else follows
 //!    `permissions.default` (itself `ask` unless configured).

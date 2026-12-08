@@ -226,8 +226,10 @@ mod tests {
         assert_eq!(
             *p.scopes.lock().unwrap(),
             [
-                Some("simple `cargo test ...` commands".to_string()),
-                Some("simple `cargo build ...` commands".to_string()),
+                Some("simple `cargo test ...` commands, but not with `--config`, `-Z`".to_string()),
+                Some(
+                    "simple `cargo build ...` commands, but not with `--config`, `-Z`".to_string()
+                ),
                 None,
                 None
             ]
