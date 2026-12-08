@@ -23,7 +23,7 @@ default: `cargo test -p codeforme-cli --test tui_pty -- --ignored --skip live_on
 The one test that needs a real server, `live_one_prompt`, fails unless
 `CODEFORME_PTY_LIVE_CONFIG` (a config file) and `CODEFORME_PTY_LIVE_ARGS` (chat flags such
 as `--provider lm --model m`) are set; run it with `--ignored live_one_prompt`.
-They use a scripted provider (`chat --mock-script FILE`) that exists only with the
+They use a scripted provider (`chat --mock-script FILE`; `run` and `review` take it too, which the `review_cli` tests use) that exists only with the
 `test-support` cargo feature of `codeforme-cli`. The feature is off by default, so
 release builds do not have the flag; `cargo test` enables it through the package's own
 dev-dependency, so no extra flags are needed. If you build the binary yourself for those
@@ -32,7 +32,8 @@ tests, pass `--features test-support`.
 Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agent
 loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
-checkpoints, conversation storage, sandbox), `codeforme-perm` (permission engine),
+checkpoints, conversation storage, sandbox), `codeforme-lint` (linter detection,
+command lines and output parsers for `lint`), `codeforme-perm` (permission engine),
 `codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
 `codeforme-cli` (the `codeforme` binary).
 
@@ -48,6 +49,8 @@ codeforme run -p "..." --yes         # approve every "ask" (hard denies still ap
 codeforme run -p "..." --read-only   # no write tools, no shell
 codeforme run --continue -p "..."    # add to the latest session of this directory
 codeforme run --resume ID -p "..."   # add to a given session
+codeforme review                     # review the uncommitted changes (read-only turn)
+codeforme review main..HEAD --fail-on important   # a range; exit 3 on findings
 codeforme                            # interactive TUI (same as `codeforme chat`)
 codeforme chat [--continue | --resume ID]
 codeforme usage [--today | --all]
@@ -59,6 +62,40 @@ Text streams to stdout; tool activity and the usage summary (tokens, cache hit
 rate, cost of this run, today's total) go to stderr. Exit code 2 means the run
 ended without a normal end of turn (refusal, budget, token or iteration limit).
 `-v`/`-vv` or `RUST_LOG` enable logging.
+
+`codeforme review [RANGE]` asks the model to review a change without editing it, with
+the same provider, model, effort, budget, `--json`, `--verbose` and `--yes` options
+as `run`. With no argument it reviews the uncommitted changes (staged, unstaged and
+untracked) against HEAD; `RANGE` is a git revision range such as `main..HEAD` (an
+empty side means `HEAD`) or a single commit, which reviews what that commit
+changed. Three-dot ranges are not supported. Whether there is anything to review is
+checked locally first: with no changes it prints `nothing to review: ...` and exits 0
+without calling the model. Otherwise the prompt lists the changed files, tells the
+model to read the diff with `git_diff` and to run `find_duplicates`, `scan_secrets`,
+`code_metrics` and `lint` on them (and `audit_dependencies` only when `Cargo.lock`
+changed), and carries the review checklist from `codeforme-core`. The review is
+printed to stdout and the usual usage lines to stderr. The turn is read-only
+because the permission layer refuses it (see Permissions), not because the prompt
+asks: `edit`, `write`, `apply_patch`, `bash` and unknown tools are denied even with
+`--yes`. `lint` and `audit_dependencies` still ask, so a review run without a terminal and without
+`--yes` has nobody to ask and goes on without them.
+
+The review ends with a fenced block the CLI reads:
+
+````
+```review-summary
+{"blocker": 0, "important": 1, "nit": 3}
+```
+````
+
+(`blocker`: must fix before merging; `important`: should fix; `nit`: minor). With
+`--fail-on blocker|important|nit` the exit status reports the verdict: 3 when the
+block counts findings at or above that severity, and 4 when `--fail-on` was given
+but the review has no valid block (all three counts, the last block counts), so a
+script can tell "the code has problems" from "the review is unusable". Without
+`--fail-on` the block is only printed. The exit codes of `review` are those of `run`
+(0 success, 1 error such as an unknown revision or no git repository, 2 the turn did
+not end normally, 130 interrupted) plus 3 and 4.
 
 The file tools are confined to the current directory. Ctrl-C stops the run
 (killing any running shell command's process group), records the usage of the
@@ -80,6 +117,7 @@ interrupted request, prints the summary and exits 130.
 | `scan_secrets` | Hard-coded credential scan, in-process. Rules for AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI and Anthropic keys, private key headers, JWTs and `password = "..."` style assignments; entropy and placeholder checks cut false positives. Inputs `path`, `include`/`exclude`, `max_results` (default 100) and `diff` (only lines added by the uncommitted changes, including untracked files). Output is rule, `path:line` and a redacted preview: the first characters and length for known formats, only the length for `password = "..."` style findings, never the whole value. Values that read as names (`database_connection_string`) are skipped; short weak passwords on password-like keys are still reported. Besides quoted assignments (also `:=` and `=>`), whole-line unquoted `KEY=value` and `key: value` forms are matched. Hidden files such as `.env` are scanned; add `codeforme:allow-secret` to a line to accept it. Heuristic, so expect some misses and the odd false positive. |
 | `code_metrics` | Per-function complexity from tree-sitter syntax trees, in-process: cyclomatic and cognitive complexity (Sonar-style nesting increments), length in lines, maximum nesting depth and parameter count (not counting `self`/`cls`). Languages by extension: Rust, Python, JavaScript, TypeScript and TSX, Go, C, C++ (`.h` is read as C++); other files are counted as skipped. Inputs `path`, `include`/`exclude` (as for `find_duplicates`), `mode` (`exceeding`, the default, or `all`), thresholds `max_cyclomatic` (10), `max_cognitive` (15), `max_length` (60), `max_nesting` (4), `max_params` (5), a function is reported when a metric is above its threshold, and `max_results` (default 30). Output starts with a summary (files, functions, how many are over, skipped files) and lists `path:line name  cyc=.. cog=.. len=.. nest=.. params=..` worst first. Closures, lambdas and arrow functions inside a function count toward it; named functions nested in a function are listed on their own and left out of the outer one. A closure outside any function, such as a JavaScript `const f = () => ...` or a class field `handler = () => ...`, is a function named after what it is directly assigned to. Rust methods are listed as `Type::method`. Besides `if`, loops, `catch`, `switch`/`match` arms and boolean operators, Rust `let ... else`, Python comprehension `if` and `case` guards count as branches, and `goto` or a `break`/`continue` naming a label cost one cognitive point. Limitations: Rust macro bodies are token trees and are not analysed; a C function returning a function pointer may get an odd name (its innermost declarator); comprehension `for` clauses and Rust `?` are not counted. Files with syntax errors are still measured and the affected functions are flagged `[syntax error]`. A scan over 5000 files or 64 MiB is refused with a note to narrow the path. |
 | `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent codeforme processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
+| `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the Landlock sandbox, no terminal, a timeout and a process-group kill. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
@@ -108,8 +146,14 @@ configured `deny` rules, session grants ("always"), the other configured rules
 beats every allow, including an "always" you answered earlier. Read-only tools
 (`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
 `diff`, `git_*`) are allowed by default;
-`edit`, `multi_edit`, `write`, `apply_patch` and `bash` follow `permissions.default`
-(`ask` unless configured). Network tools (`audit_dependencies`) are a class of their
+`edit`, `multi_edit`, `write`, `apply_patch`, `bash` and `lint` follow
+`permissions.default` (`ask` unless configured). `lint` is classed with the shell
+because it executes project-controlled code. Its prompt lists the exact commands it
+will run (built by the same code that runs them, for example
+`lint .: runs project code ... in the workspace root: cargo clippy --message-format=json --workspace --all-targets`),
+`--read-only` denies it, and an "always" answer is not offered; use `--yes` or a rule
+(`tool = "lint"`, `action = "allow"`; a rule pattern has no command to match) to skip
+the question. Network tools (`audit_dependencies`) are a class of their
 own: they always ask, even with `default = "allow"` (a `deny` default still denies),
 until a rule (`tool = "audit_dependencies"`, `action = "allow"`) or an "always" answer
 says otherwise. An "always" answer for `audit_dependencies` covers every later call, including `refresh = true`, which forces a download. The prompt names what is fetched and from where and that an unpacked copy is written to the user cache directory, and `--read-only`
@@ -201,6 +245,13 @@ error telling it so (a headless `run` therefore cannot use `audit_dependencies`
 without `--yes` or an allow rule). `--yes` approves every `ask`; `--read-only` denies all
 write tools and the shell. Neither overrides the hard denies.
 
+A review turn (`/review`, `codeforme review`) is stricter than `--read-only` where it
+matters: while it runs, write tools, unknown tools and `bash` are denied before any rule,
+`--yes` or earlier "always" answer is looked at, so even a model that ignores the prompt
+cannot change files. The inspection tools, `lint` and `audit_dependencies` keep their
+normal rules and prompts. The restriction belongs to the turn: in the TUI the next
+ordinary prompt edits again.
+
 Hard denies apply regardless of configuration: writes into `.git/`, writes
 outside the workspace, and a short list of destructive shell patterns (`rm -rf /`
 or `~` or `$HOME` in its many spellings, `git push --force`, `mkfs`, `dd of=/dev/...`,
@@ -252,8 +303,12 @@ Keys:
 | Ctrl-D | quit |
 
 Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions`,
-`/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/clear` (new session)
-and `/quit`. Model, effort and provider can be changed between turns; the
+`/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/review [RANGE]`,
+`/clear` (new session) and `/quit`. `/review` runs the review described under Run as
+an ordinary turn (the transcript shows `/review ...`; the model's review streams in),
+on the uncommitted changes or on a range such as `main..HEAD`. Edits and the shell are
+refused during it, `lint` and `audit_dependencies` ask as usual, and with nothing to
+review it says so without a model call. It waits for a running turn, like `/model`. Model, effort and provider can be changed between turns; the
 conversation is kept. Switching in the middle of a conversation makes the provider
 lose its prompt cache for it, so after `/model`, `/effort` or `/provider` a warning says
 that the next request rebuilds the cache and costs more. A permission question opens a
@@ -380,7 +435,8 @@ parts of `.git` (objects, refs, index).
 This is not a security boundary. A model with network access can still exfiltrate
 anything it can read, `/tmp` is shared, and the restriction only covers file
 writes on supported kernels. Toolchains that write elsewhere (for example a cargo
-registry in `~/.cargo`) need `sandbox_write_paths = ["/home/you/.cargo"]`. The
+registry in `~/.cargo`, which `lint` needs for `cargo clippy` too) need
+`sandbox_write_paths = ["/home/you/.cargo"]`. The
 shell's process group is killed when the command ends, on timeout (default 120 s,
 max 600 s) and on Ctrl-C, which also ends background jobs the command started. A
 process that starts its own session (`setsid`) escapes the group and keeps
@@ -484,20 +540,25 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    Sessions keep their whole conversation and resume with `--continue` and
    `--resume`. Resuming with another provider or model is allowed; the new model
    rebuilds its own prompt cache (see Conversation storage).
-4. **Code quality** (in progress). Done so far: duplicate detection through the
-   `duplihere` library (`find_duplicates`), in-process secret scanning
-   (`scan_secrets`), complexity metrics through tree-sitter (`code_metrics`, whose
-   `syntax` module milestone 5 outlines can reuse), a dependency audit against the
-   RustSec advisory database through the `rustsec` crate (`audit_dependencies`), and a
-   short guidelines section (DRY, KISS, YAGNI, Rust API guidelines, OWASP secure coding)
-   in the system prompt, with a longer review checklist in `codeforme-core` for the
-   review step. Still to come: lint diagnostics from the project's native linters
-   (such as `cargo clippy`, run on demand).
-   Last, an on-demand review step, `/review` in the TUI and a `codeforme review`
-   subcommand, that reviews the working-tree diff against the guidelines and
-   runs the quality tools on the changed files.
-5. **Code intelligence and scale.** Tree-sitter outlines and symbol search, an
-   LSP client for definitions, references and diagnostics, an MCP client,
+4. **Code quality** (done). Duplicate detection through the `duplihere` library
+   (`find_duplicates`), in-process secret scanning (`scan_secrets`), complexity
+   metrics through tree-sitter (`code_metrics`), a dependency audit against the
+   RustSec advisory database through the `rustsec` crate (`audit_dependencies`),
+   and `lint`, which runs the project's native linters (clippy, ruff, eslint,
+   golangci-lint, shellcheck) through the shell's sandbox and process runner and
+   normalizes their findings. A short guidelines section (DRY, KISS, YAGNI, Rust API
+   guidelines, OWASP secure coding) is part of the system prompt. The on-demand review
+   (`/review` in the TUI, `codeforme review` headless with `--fail-on`) works through
+   the longer checklist in `codeforme-core`, runs the quality tools on the changed files
+   and cannot edit, because the permission layer refuses writes and the shell for that
+   turn. Known limits: yanked crates are not reported by `audit_dependencies`; `lint`
+   knows five linters and detects them only from files in the project directory (no
+   monorepo search); clippy and golangci-lint cannot be limited to files, only filtered;
+   a review with no terminal and no `--yes` runs without `lint` and `audit_dependencies`; the
+   `--fail-on` verdict is only as good as the model's own count in its summary block.
+5. **Code intelligence and scale.** Tree-sitter outlines and symbol search (the
+   tree-sitter parsing already exists from milestone 4, in the `syntax` module that
+   `code_metrics` uses), an LSP client for definitions, references and diagnostics, an MCP client,
    context compaction, and subagents with separately attributed cost.
 6. **Web research.** `web_search` and `web_fetch` tools so the agent can look
    up answers online. Pages are fetched with `reqwest` (already a dependency).
