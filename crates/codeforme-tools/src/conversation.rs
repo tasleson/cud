@@ -10,7 +10,7 @@
 use crate::session::{
     LOG_FILE, META_FILE, SessionError, SessionMeta, SessionStore, now_secs, update_meta_in,
 };
-use codeforme_core::{ContentBlock, INTERRUPTED_RESULT, Message, Role, plural};
+use codeforme_core::{ContentBlock, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX, plural};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -243,7 +243,7 @@ impl UndoNote {
             format!(": {files}")
         };
         format!(
-            "Note: the user undid the file changes from your last {} turn{}{files}. \
+            "{UNDO_NOTE_PREFIX}{} turn{}{files}. \
              Those files are back to an earlier state than your previous tool results show; \
              re-read them before relying on or editing them.",
             self.turns,

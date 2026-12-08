@@ -10,7 +10,7 @@ mod tool;
 
 pub use agent::{
     Agent, AgentConfig, AgentError, AgentEvent, CHARS_PER_TOKEN, DEFAULT_MAX_ITERATIONS,
-    FinishReason, INTERRUPTED_RESULT, MessageSink, RunOutcome,
+    FinishReason, INTERRUPTED_RESULT, MessageSink, RunOutcome, UNDO_NOTE_PREFIX,
 };
 pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use message::{ContentBlock, Message, Role, StopReason};

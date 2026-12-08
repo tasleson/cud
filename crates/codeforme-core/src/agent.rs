@@ -144,6 +144,10 @@ pub type MessageSink = Box<dyn FnMut(&Message) + Send + Sync>;
 pub const INTERRUPTED_RESULT: &str =
     "interrupted: the user cancelled before this tool call finished";
 
+/// How the note about undone file changes, added to the user's next message, begins. The
+/// UI recognises it by this when it shows a saved conversation.
+pub const UNDO_NOTE_PREFIX: &str = "Note: the user undid the file changes from your last ";
+
 impl Agent {
     /// `gate` is consulted before every tool call (permissions) and at the start of each
     /// batch of calls. It is required: pass [`crate::AllowAllGate`] to opt out explicitly.

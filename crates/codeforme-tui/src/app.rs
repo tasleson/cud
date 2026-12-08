@@ -7,7 +7,9 @@
 
 use crate::render::RenderCache;
 use crate::status::Status;
-use codeforme_core::{AgentEvent, ContentBlock, FinishReason, Message, Role};
+use codeforme_core::{
+    AgentEvent, ContentBlock, FinishReason, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX,
+};
 use codeforme_perm::{Answer, describe};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
@@ -494,10 +496,22 @@ impl App {
     }
 
     /// Show an earlier conversation, e.g. when resuming a session.
+    ///
+    /// The note about undone changes, which is stored as text of the user's message, is a
+    /// notice here and not something the user typed. A turn cancelled during a tool call
+    /// is followed by the same "interrupted" notice the live screen showed. One cancelled
+    /// while only text was streaming leaves no marker on disk (the partial text is an
+    /// ordinary assistant message), so there the notice is only shown live.
     pub fn load_history(&mut self, messages: &[Message]) {
         for m in messages {
+            let mut interrupted = false;
             for block in &m.content {
                 match (m.role, block) {
+                    (Role::User, ContentBlock::Text { text })
+                        if text.starts_with(UNDO_NOTE_PREFIX) =>
+                    {
+                        self.push_notice(NoticeLevel::Info, text.clone());
+                    }
                     (Role::User, ContentBlock::Text { text }) => {
                         self.entries.push(Entry::User(text.clone()));
                     }
@@ -518,9 +532,15 @@ impl App {
                             content,
                             is_error,
                         },
-                    ) => self.finish_tool(tool_use_id, *is_error, content),
+                    ) => {
+                        interrupted |= content == INTERRUPTED_RESULT;
+                        self.finish_tool(tool_use_id, *is_error, content);
+                    }
                     _ => {}
                 }
+            }
+            if interrupted && let Some(text) = FinishReason::Cancelled.notice() {
+                self.push_notice(NoticeLevel::Info, text);
             }
         }
     }
@@ -1581,6 +1601,45 @@ mod tests {
         assert!(matches!(&app.entries[2], Entry::Tool(t)
             if t.summary == "read_file a.rs" && t.result == Some((false, "1\tfn x".into()))));
         assert_eq!(app.entries[3], Entry::Assistant("it is short".into()));
+    }
+
+    /// The undo note rides in the user's message but is not something they typed, and a
+    /// turn cancelled during a tool call shows the notice the live screen showed.
+    #[test]
+    fn resumed_history_shows_the_undo_note_and_interruptions_as_notices() {
+        let note = format!("{UNDO_NOTE_PREFIX}1 turn: a.rs. Those files are back.");
+        let mut app = app();
+        app.load_history(&[
+            Message::user(vec![
+                ContentBlock::Text { text: note.clone() },
+                ContentBlock::Text {
+                    text: "carry on".into(),
+                },
+            ]),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "t".into(),
+                name: "bash".into(),
+                input: json!({"command": "sleep 100"}),
+            }]),
+            Message::user(vec![ContentBlock::ToolResult {
+                tool_use_id: "t".into(),
+                content: INTERRUPTED_RESULT.into(),
+                is_error: true,
+            }]),
+            Message::user_text("and then?"),
+        ]);
+        assert!(matches!(&app.entries[0], Entry::Notice(n)
+            if n.level == NoticeLevel::Info && n.text == note));
+        assert_eq!(app.entries[1], Entry::User("carry on".into()));
+        assert!(matches!(&app.entries[2], Entry::Tool(t) if t.result.is_some()));
+        assert!(matches!(&app.entries[3], Entry::Notice(n) if n.text == "interrupted"));
+        assert_eq!(app.entries[4], Entry::User("and then?".into()));
+        assert_eq!(app.entries.len(), 5);
+        assert!(
+            !app.entries
+                .iter()
+                .any(|e| matches!(e, Entry::User(t) if t.starts_with(UNDO_NOTE_PREFIX)))
+        );
     }
 
     #[test]
