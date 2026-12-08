@@ -133,8 +133,11 @@ pub struct RunArgs {
 
 #[derive(clap::Args)]
 pub struct ReviewArgs {
-    /// What to review: a revision range such as `main..HEAD`, or one commit. Without it,
-    /// the uncommitted changes (staged, unstaged and untracked) against HEAD.
+    /// What to review: a revision range such as `main..HEAD`, or one commit. A range
+    /// follows git: it is what the second revision has that the first lacks, measured from
+    /// their merge base. One commit is compared with its first parent (a root commit with
+    /// nothing). Without it, the uncommitted changes (staged, unstaged and untracked)
+    /// against HEAD.
     #[arg(value_name = "RANGE")]
     pub range: Option<String>,
     #[command(flatten)]

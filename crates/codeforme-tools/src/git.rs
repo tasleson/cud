@@ -168,17 +168,35 @@ impl Repo {
             .data)
     }
 
+    /// The commit `rev` names, with errors that quote `rev` as the caller wrote it.
+    fn commit_of(&self, rev: &str) -> Result<gix::Commit<'_>, ToolError> {
+        let id = self.repo.rev_parse_single(rev).map_err(|e| {
+            if rev == "HEAD" && self.repo.head_commit().is_err() {
+                ToolError::Failed(
+                    "HEAD does not name a commit: the repository has no commits yet".into(),
+                )
+            } else {
+                ToolError::Failed(format!("cannot resolve `{rev}`: {e}"))
+            }
+        })?;
+        id.object()
+            .map_err(|e| git_err("cannot read object", e))?
+            .peel_to_commit()
+            .map_err(|e| ToolError::Failed(format!("`{rev}` is not a commit: {e}")))
+    }
+
+    /// Files of the tree `rev` names (a commit, or a tree such as the empty one).
     fn rev_tree_files(&self, rev: &str) -> Result<Files, ToolError> {
         let id = self
             .repo
             .rev_parse_single(rev)
             .map_err(|e| ToolError::Failed(format!("cannot resolve `{rev}`: {e}")))?;
-        let commit = id
+        let tree = id
             .object()
             .map_err(|e| git_err("cannot read object", e))?
-            .peel_to_commit()
-            .map_err(|e| ToolError::Failed(format!("`{rev}` is not a commit: {e}")))?;
-        self.tree_files(&commit.tree().map_err(|e| git_err("cannot read tree", e))?)
+            .peel_to_tree()
+            .map_err(|e| ToolError::Failed(format!("`{rev}` is not a commit or tree: {e}")))?;
+        self.tree_files(&tree)
     }
 }
 
@@ -961,8 +979,12 @@ pub(crate) fn added_lines(
 pub enum ChangeScope<'a> {
     /// The work tree (staged, unstaged and untracked files) against HEAD.
     WorkTree,
-    /// The tree of revision `from` against the tree of `to`.
-    Between { from: &'a str, to: &'a str },
+    /// git's `from..to`: what `to` has that `from` lacks, which is `to` against the merge
+    /// base of the two (commits only on `from` do not show up as reverted).
+    Range { from: &'a str, to: &'a str },
+    /// What one commit changed: it against its first parent, or against the empty tree when
+    /// it has no parent. For a merge, that is what the merge brought in.
+    Commit { rev: &'a str },
 }
 
 /// A file a change touches.
@@ -970,22 +992,59 @@ pub enum ChangeScope<'a> {
 pub struct ChangedFile {
     /// Workspace-relative, `/`-separated.
     pub path: String,
-    /// `A`dded (also untracked), `M`odified, `D`eleted or `R`enamed.
+    /// `A`dded (also untracked), `M`odified, `D`eleted, or (work tree only) `R`enamed.
     pub status: char,
+}
+
+/// The result of [`changed_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub files: Vec<ChangedFile>,
+    /// For a revision scope, the full id of what the change is measured against (the merge
+    /// base, the first parent, or the empty tree), usable as `from` of `git_diff`.
+    pub base: Option<String>,
 }
 
 /// The files `scope` changes within the workspace, sorted by path. Paths that permission
 /// rules deny (`ctx.path_filter`) are left out. This reads no file contents.
-pub fn changed_files(
-    ctx: &ToolContext,
-    scope: ChangeScope<'_>,
-) -> Result<Vec<ChangedFile>, ToolError> {
+pub fn changed_files(ctx: &ToolContext, scope: ChangeScope<'_>) -> Result<Changes, ToolError> {
     use gix::status::index_worktree::iter::Summary;
     let repo = Repo::open(ctx)?;
     let mut found: BTreeMap<String, char> = BTreeMap::new();
+    let mut base = None;
     match scope {
-        ChangeScope::Between { from, to } => {
-            let (old, new) = (repo.rev_tree_files(from)?, repo.rev_tree_files(to)?);
+        ChangeScope::Range { .. } | ChangeScope::Commit { .. } => {
+            let (old_id, new_commit) = match scope {
+                ChangeScope::Range { from, to } => {
+                    let (from_c, to_c) = (repo.commit_of(from)?, repo.commit_of(to)?);
+                    let merge_base = repo
+                        .repo
+                        .merge_base(from_c.id, to_c.id)
+                        .map_err(|e| git_err("cannot find the merge base", e))?
+                        .ok_or_else(|| {
+                            ToolError::Failed(format!(
+                                "`{from}` and `{to}` have no common ancestor, so there is no merge base to compare against"
+                            ))
+                        })?;
+                    (merge_base.detach(), to_c)
+                }
+                ChangeScope::Commit { rev } => {
+                    let c = repo.commit_of(rev)?;
+                    let parent = c.parent_ids().next().map(|p| p.detach());
+                    (
+                        parent.unwrap_or_else(|| repo.repo.object_hash().empty_tree()),
+                        c,
+                    )
+                }
+                ChangeScope::WorkTree => unreachable!("matched above"),
+            };
+            base = Some(old_id.to_string());
+            let old = repo.rev_tree_files(&old_id.to_string())?;
+            let new = repo.tree_files(
+                &new_commit
+                    .tree()
+                    .map_err(|e| git_err("cannot read tree", e))?,
+            )?;
             for p in old.keys().chain(new.keys()) {
                 if in_scope(p, &repo.prefix) && old.get(p) != new.get(p) {
                     let status = match (old.contains_key(p), new.contains_key(p)) {
@@ -1042,14 +1101,15 @@ pub fn changed_files(
             }
         }
     }
-    Ok(found
+    let files = found
         .into_iter()
         .filter(|(p, _)| !repo.hide(p))
         .map(|(p, status)| ChangedFile {
             path: workspace_relative(&repo.prefix, &p),
             status,
         })
-        .collect())
+        .collect();
+    Ok(Changes { files, base })
 }
 
 /// `path` (repository-relative) relative to the workspace's own directory `prefix`.
@@ -1170,6 +1230,53 @@ mod tests {
                 .detach();
             self.write_index(tree);
             id
+        }
+    }
+
+    impl TestRepo {
+        /// A commit with the given parents whose tree is `base`'s tree plus `changes`; no
+        /// reference, work tree or index is touched.
+        fn side_commit(
+            &mut self,
+            parents: &[gix::ObjectId],
+            base: Option<gix::ObjectId>,
+            changes: &[(&str, Option<&str>)],
+        ) -> gix::ObjectId {
+            let start = match base {
+                Some(b) => self.repo.find_commit(b).unwrap().tree().unwrap(),
+                None => self.repo.empty_tree(),
+            };
+            let mut ed = start.edit().unwrap();
+            for (path, content) in changes {
+                match content {
+                    Some(c) => {
+                        let id = self.repo.write_blob(c.as_bytes()).unwrap();
+                        ed.upsert(*path, EntryKind::Blob, id).unwrap();
+                    }
+                    None => {
+                        ed.remove(*path).unwrap();
+                    }
+                }
+            }
+            let tree = ed.write().unwrap().detach();
+            self.clock += 60;
+            let sig = gix::actor::Signature {
+                name: "Test Author".into(),
+                email: "test@example.com".into(),
+                time: gix::date::Time::new(self.clock, 0),
+            };
+            self.repo
+                .write_object(&gix::objs::Commit {
+                    tree,
+                    parents: parents.iter().copied().collect(),
+                    author: sig.clone(),
+                    committer: sig,
+                    encoding: None,
+                    message: "side".into(),
+                    extra_headers: Vec::new(),
+                })
+                .unwrap()
+                .detach()
         }
     }
 
@@ -1342,49 +1449,61 @@ mod tests {
         assert_eq!(added(&t, Some("y.txt")), ["y.txt:1:y"]);
     }
 
+    fn files_of(t: &TestRepo, scope: ChangeScope<'_>) -> Vec<(String, char)> {
+        changed_files(&t.fx.ctx(), scope)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.status))
+            .collect()
+    }
+
+    fn error_of(t: &TestRepo, scope: ChangeScope<'_>) -> String {
+        changed_files(&t.fx.ctx(), scope).unwrap_err().to_string()
+    }
+
     #[test]
     fn changed_files_for_the_work_tree_and_for_revisions() {
         let (t, c1, c2) = two_commit_repo();
-        let names = |scope| -> Vec<(String, char)> {
-            changed_files(&t.fx.ctx(), scope)
-                .unwrap()
-                .into_iter()
-                .map(|f| (f.path, f.status))
-                .collect()
-        };
+        let names = |scope| files_of(&t, scope);
         let (c1, c2) = (c1.to_string(), c2.to_string());
+        let want = [
+            ("a.txt".into(), 'M'),
+            ("c.txt".into(), 'A'),
+            ("gone.txt".into(), 'D'),
+        ];
+        assert_eq!(names(ChangeScope::Range { from: &c1, to: &c2 }), want);
         assert_eq!(
-            names(ChangeScope::Between { from: &c1, to: &c2 }),
-            [
-                ("a.txt".into(), 'M'),
-                ("c.txt".into(), 'A'),
-                ("gone.txt".into(), 'D')
-            ]
-        );
-        assert_eq!(
-            names(ChangeScope::Between {
+            names(ChangeScope::Range {
                 from: "HEAD~1",
                 to: "HEAD"
             }),
-            names(ChangeScope::Between { from: &c1, to: &c2 })
+            want
         );
+        assert_eq!(names(ChangeScope::Commit { rev: "HEAD" }), want);
+        let changes = changed_files(&t.fx.ctx(), ChangeScope::Commit { rev: "HEAD" }).unwrap();
+        assert_eq!(changes.base.as_deref(), Some(c1.as_str()));
         assert!(
-            names(ChangeScope::Between {
+            names(ChangeScope::Range {
                 from: "HEAD",
                 to: "HEAD"
             })
             .is_empty()
         );
-        let e = changed_files(
-            &t.fx.ctx(),
-            ChangeScope::Between {
+        let e = error_of(
+            &t,
+            ChangeScope::Range {
                 from: "nope",
                 to: "HEAD",
             },
-        )
-        .unwrap_err()
-        .to_string();
+        );
         assert!(e.contains("cannot resolve `nope`"), "{e}");
+        // the error names the revision the user gave, not its parent
+        let e = error_of(&t, ChangeScope::Commit { rev: "nope" });
+        assert!(
+            e.contains("cannot resolve `nope`") && !e.contains("nope^"),
+            "{e}"
+        );
         // a clean tree has no changes; edits, new and removed files show up
         assert!(names(ChangeScope::WorkTree).is_empty());
         t.fx.write("a.txt", b"edited\n");
@@ -1401,12 +1520,115 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_measured_from_the_merge_base() {
+        // base --- main2 (main moved on: adds m.txt)
+        //     \--- topic (adds t.txt, edits a.txt)
+        let mut t = TestRepo::new();
+        let base = t.commit(&[("a.txt", Some("a\n")), ("b.txt", Some("b\n"))], "base");
+        let main2 = t.side_commit(&[base], Some(base), &[("m.txt", Some("m\n"))]);
+        let topic = t.side_commit(
+            &[base],
+            Some(base),
+            &[("t.txt", Some("t\n")), ("a.txt", Some("a2\n"))],
+        );
+        let (main2, topic, base) = (main2.to_string(), topic.to_string(), base.to_string());
+        // only what topic did; m.txt is not shown as removed
+        let changes = changed_files(
+            &t.fx.ctx(),
+            ChangeScope::Range {
+                from: &main2,
+                to: &topic,
+            },
+        )
+        .unwrap();
+        let names: Vec<_> = changes
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status))
+            .collect();
+        assert_eq!(names, [("a.txt", 'M'), ("t.txt", 'A')]);
+        assert_eq!(changes.base.as_deref(), Some(base.as_str()));
+        // the other way round: what main2 did
+        assert_eq!(
+            files_of(
+                &t,
+                ChangeScope::Range {
+                    from: &topic,
+                    to: &main2
+                }
+            ),
+            [("m.txt".into(), 'A')]
+        );
+    }
+
+    #[test]
+    fn unrelated_histories_have_no_merge_base() {
+        let mut t = TestRepo::new();
+        let a = t.commit(&[("a.txt", Some("a\n"))], "a");
+        let b = t.side_commit(&[], None, &[("b.txt", Some("b\n"))]);
+        let (a, b) = (a.to_string(), b.to_string());
+        let e = error_of(&t, ChangeScope::Range { from: &a, to: &b });
+        assert!(e.contains("no common ancestor") && e.contains(&a), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_root_commit_is_compared_with_the_empty_tree() {
+        let mut t = TestRepo::new();
+        t.commit(&[("a.txt", Some("a\n")), ("d/b.txt", Some("b\n"))], "root");
+        let changes = changed_files(&t.fx.ctx(), ChangeScope::Commit { rev: "HEAD" }).unwrap();
+        let names: Vec<_> = changes
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status))
+            .collect();
+        assert_eq!(names, [("a.txt", 'A'), ("d/b.txt", 'A')]);
+        // the base is the empty tree, which git_diff accepts as `from`
+        let base = changes.base.unwrap();
+        assert_eq!(base, t.repo.object_hash().empty_tree().to_string());
+        let out = run(&t, GitDiff, json!({"from": base, "to": "HEAD"}))
+            .await
+            .unwrap();
+        assert!(out.contains("+a") && out.contains("b/d/b.txt"), "{out}");
+    }
+
+    #[test]
+    fn a_merge_commit_is_compared_with_its_first_parent() {
+        let mut t = TestRepo::new();
+        let base = t.commit(&[("a.txt", Some("a\n"))], "base");
+        let main2 = t.side_commit(&[base], Some(base), &[("m.txt", Some("m\n"))]);
+        let topic = t.side_commit(&[base], Some(base), &[("t.txt", Some("t\n"))]);
+        let merge = t.side_commit(&[main2, topic], Some(main2), &[("t.txt", Some("t\n"))]);
+        let merge = merge.to_string();
+        let changes = changed_files(&t.fx.ctx(), ChangeScope::Commit { rev: &merge }).unwrap();
+        assert_eq!(changes.base, Some(main2.to_string()));
+        let names: Vec<_> = changes.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["t.txt"]);
+    }
+
+    #[test]
+    fn a_range_on_an_unborn_branch_says_there_are_no_commits() {
+        let t = TestRepo::new();
+        for scope in [
+            ChangeScope::Range {
+                from: "HEAD",
+                to: "HEAD",
+            },
+            ChangeScope::Commit { rev: "HEAD" },
+        ] {
+            let e = error_of(&t, scope);
+            assert!(e.contains("no commits yet"), "{e}");
+        }
+    }
+
+    #[test]
     fn changed_files_hide_denied_paths() {
         let (mut t, _, _) = two_commit_repo();
         t.fx.write("secret/k.txt", b"k\n");
         t.fx.write("a.txt", b"edited\n");
         t.fx.deny(&["secret/**"]);
-        let files = changed_files(&t.fx.ctx(), ChangeScope::WorkTree).unwrap();
+        let files = changed_files(&t.fx.ctx(), ChangeScope::WorkTree)
+            .unwrap()
+            .files;
         assert_eq!(
             files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["a.txt"]

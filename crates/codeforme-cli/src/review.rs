@@ -26,6 +26,7 @@ const MAX_LISTED_FILES: usize = 100;
 /// Name of the file whose change calls for a dependency audit.
 const LOCKFILE: &str = "Cargo.lock";
 const HEAD: &str = "HEAD";
+const SHORT_ID_LEN: usize = 12;
 
 /// How serious a finding is. Ordered, most serious first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -38,9 +39,9 @@ pub enum Severity {
     Nit,
 }
 
-/// The counts the model reports at the end of a review.
+/// The counts the model reports at the end of a review. Other keys are ignored: a model
+/// that adds a `total` has still said how many findings there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub blocker: u32,
     pub important: u32,
@@ -56,10 +57,18 @@ impl Summary {
 }
 
 /// The last `review-summary` block in `text`, if it is valid JSON with all three counts.
+/// The opening fence must be a line of its own (`review-summaryX` does not count).
 pub fn parse_summary(text: &str) -> Option<Summary> {
     let opening = format!("```{SUMMARY_FENCE}");
-    let start = text.rfind(&opening)? + opening.len();
-    let body = text[start..].split("```").next()?;
+    let mut start = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches(['\n', '\r']) == opening {
+            start = Some(offset);
+        }
+    }
+    let body = text[start?..].split("```").next()?;
     serde_json::from_str(body.trim()).ok()
 }
 
@@ -89,21 +98,26 @@ pub fn verdict(fail_on: Option<Severity>, summary: Option<Summary>) -> Verdict {
 pub enum Scope {
     /// Uncommitted work (staged, unstaged and untracked) against HEAD.
     WorkTree,
-    /// What changed from one revision to another.
-    Revisions { from: String, to: String },
+    /// git's `from..to`: what `to` has that `from` lacks, measured from their merge base.
+    Range { from: String, to: String },
+    /// What one commit changed, against its first parent (or nothing, for a root commit).
+    Commit { rev: String },
+}
+
+/// Characters that cannot appear in a revision given to the review: they would break out of
+/// the quoting in the prompt, and git does not allow most of them in a name anyway.
+fn bad_revision_char(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '\\')
 }
 
 impl Scope {
-    /// `None`: the work tree. `A..B`: those revisions (an empty side is HEAD). A single
+    /// `None`: the work tree. `A..B`: git's range (an empty side is HEAD). A single
     /// revision: the change that commit made.
     pub fn parse(range: Option<&str>) -> Result<Scope, String> {
         let Some(range) = range else {
             return Ok(Scope::WorkTree);
         };
-        if range.is_empty()
-            || range.starts_with('-')
-            || range.contains(|c: char| c.is_whitespace() || c.is_control())
-        {
+        if range.is_empty() || range.starts_with('-') || range.contains(bad_revision_char) {
             return Err(format!(
                 "`{}` is not a revision range (use `A..B` or one commit)",
                 escape_control(range, false)
@@ -114,38 +128,61 @@ impl Scope {
         }
         let side = |s: &str| {
             if s.is_empty() {
-                HEAD.to_string()
+                Ok(HEAD.to_string())
+            } else if s.starts_with('-') || s.contains("..") {
+                Err(format!(
+                    "`{range}` is not a revision range (use `A..B` or one commit)"
+                ))
             } else {
-                s.to_string()
+                Ok(s.to_string())
             }
         };
         Ok(match range.split_once("..") {
-            Some((from, to)) => Scope::Revisions {
-                from: side(from),
-                to: side(to),
+            Some((from, to)) => Scope::Range {
+                from: side(from)?,
+                to: side(to)?,
             },
-            None => Scope::Revisions {
-                from: format!("{range}^"),
-                to: range.to_string(),
+            None => Scope::Commit {
+                rev: range.to_string(),
             },
         })
     }
 
-    fn describe(&self) -> String {
+    fn describe(&self, base: Option<&str>) -> String {
+        let at = base.map_or(String::new(), |b| format!(" ({})", short(b)));
         match self {
             Scope::WorkTree => {
                 "the uncommitted changes in the working tree (staged, unstaged and untracked files) compared with HEAD".into()
             }
-            Scope::Revisions { from, to } => format!("the changes from `{from}` to `{to}`"),
+            Scope::Range { from, to } => format!(
+                "the changes on `{to}` that `{from}` does not have (git `{from}..{to}`: `{to}` compared with its merge base with `{from}`{at})"
+            ),
+            Scope::Commit { rev } => format!(
+                "the changes made by commit `{rev}`, compared with its first parent{at}"
+            ),
         }
     }
 
     fn as_change_scope(&self) -> ChangeScope<'_> {
         match self {
             Scope::WorkTree => ChangeScope::WorkTree,
-            Scope::Revisions { from, to } => ChangeScope::Between { from, to },
+            Scope::Range { from, to } => ChangeScope::Range { from, to },
+            Scope::Commit { rev } => ChangeScope::Commit { rev },
         }
     }
+
+    /// The revision the change ends at.
+    fn target(&self) -> Option<&str> {
+        match self {
+            Scope::WorkTree => None,
+            Scope::Range { to, .. } => Some(to),
+            Scope::Commit { rev } => Some(rev),
+        }
+    }
+}
+
+fn short(id: &str) -> String {
+    format!("`{}`", &id[..id.len().min(SHORT_ID_LEN)])
 }
 
 /// Whether there is anything to review, and the prompt when there is.
@@ -156,26 +193,38 @@ pub enum Prepared {
     Ready(String),
 }
 
+/// `"a", "b"` with every character that could end or alter a quoted string escaped.
 fn quoted_list(files: &[&ChangedFile]) -> String {
     files
         .iter()
         .map(|f| {
-            format!(
-                "\"{}\"",
-                escape_control(&f.path, false).replace('"', "\\\"")
-            )
+            let mut q = String::from("\"");
+            for c in f.path.chars() {
+                match c {
+                    '\\' => q.push_str("\\\\"),
+                    '"' => q.push_str("\\\""),
+                    c => q.push_str(&escape_control(c.encode_utf8(&mut [0; 4]), false)),
+                }
+            }
+            q.push('"');
+            q
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 /// The prompt for a review turn. Pure, so it can be tested without a repository.
-pub fn build_prompt(scope: &Scope, files: &[ChangedFile]) -> String {
+/// `base` is the id the revisions are compared against (see `Changes::base`).
+pub fn build_prompt(scope: &Scope, files: &[ChangedFile], base: Option<&str>) -> String {
     let mut p = format!(
         "Review {}. This is a review only: do not edit, create or delete any files (the edit tools and bash are disabled for this turn). \
          Report what you find and how to fix it; do not fix it.\n\n",
-        scope.describe()
+        scope.describe(base)
     );
+    let legend = match scope {
+        Scope::WorkTree => "A added, M modified, D deleted, R renamed",
+        _ => "A added, M modified, D deleted",
+    };
     let _ = writeln!(p, "Changed files ({}):", files.len());
     for f in files.iter().take(MAX_LISTED_FILES) {
         let _ = writeln!(p, "  {} {}", f.status, escape_control(&f.path, false));
@@ -183,11 +232,11 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile]) -> String {
     if files.len() > MAX_LISTED_FILES {
         let _ = writeln!(
             p,
-            "  ... and {} more (A added, M modified, D deleted, R renamed)",
+            "  ... and {} more ({legend})",
             files.len() - MAX_LISTED_FILES
         );
     } else {
-        p.push_str("  (A added, M modified, D deleted, R renamed)\n");
+        let _ = writeln!(p, "  ({legend})");
     }
     p.push_str("\nHow to read the change:\n");
     match scope {
@@ -195,8 +244,13 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile]) -> String {
             "- git_diff with staged=true (index against HEAD), and git_diff with no arguments (work tree against index). \
              Untracked files (A) have no diff: read them with read_file.\n",
         ),
-        Scope::Revisions { from, to } => {
-            let _ = writeln!(p, "- git_diff with from=\"{from}\" and to=\"{to}\"; git_log shows the commit messages.");
+        Scope::Range { .. } | Scope::Commit { .. } => {
+            let from = base.unwrap_or(HEAD);
+            let to = scope.target().unwrap_or(HEAD);
+            let _ = writeln!(
+                p,
+                "- git_diff with from=\"{from}\" and to=\"{to}\"; git_log shows the commit messages."
+            );
         }
     }
     p.push_str(
@@ -207,7 +261,7 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile]) -> String {
     p.push_str("- find_duplicates on the directories that contain changed files.\n");
     match scope {
         Scope::WorkTree => p.push_str("- scan_secrets with diff=true.\n"),
-        Scope::Revisions { .. } => p.push_str(
+        Scope::Range { .. } | Scope::Commit { .. } => p.push_str(
             "- scan_secrets on the changed files (use `include`); diff=true only covers uncommitted changes.\n",
         ),
     }
@@ -243,18 +297,23 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile]) -> String {
 /// The check is local (git), so no tokens are spent on an empty change.
 pub fn prepare(ctx: &ToolContext, range: Option<&str>) -> Result<Prepared, String> {
     let scope = Scope::parse(range)?;
-    let files = changed_files(ctx, scope.as_change_scope()).map_err(|e| match &scope {
-        Scope::Revisions { .. } => format!("cannot review `{}`: {e}", range.unwrap_or_default()),
+    let changes = changed_files(ctx, scope.as_change_scope()).map_err(|e| match &scope {
         Scope::WorkTree => e.to_string(),
+        _ => format!("cannot review `{}`: {e}", range.unwrap_or_default()),
     })?;
-    if files.is_empty() {
+    if changes.files.is_empty() {
         let what = match &scope {
             Scope::WorkTree => "no uncommitted changes".to_string(),
-            Scope::Revisions { from, to } => format!("no changes from `{from}` to `{to}`"),
+            Scope::Range { from, to } => format!("`{to}` has no changes that `{from}` lacks"),
+            Scope::Commit { rev } => format!("commit `{rev}` changes nothing"),
         };
         return Ok(Prepared::Nothing(format!("nothing to review: {what}")));
     }
-    Ok(Prepared::Ready(build_prompt(&scope, &files)))
+    Ok(Prepared::Ready(build_prompt(
+        &scope,
+        &changes.files,
+        changes.base.as_deref(),
+    )))
 }
 
 /// [`prepare`] for the current directory, hiding what the permission rules deny.
@@ -333,35 +392,41 @@ mod tests {
     #[test]
     fn ranges_are_parsed() {
         let rev = |from: &str, to: &str| {
-            Ok(Scope::Revisions {
+            Ok(Scope::Range {
                 from: from.into(),
                 to: to.into(),
             })
+        };
+        let commit = |rev: &str| Ok(Scope::Commit { rev: rev.into() });
+        let bad = |arg: &str| {
+            Err(format!(
+                "`{arg}` is not a revision range (use `A..B` or one commit)"
+            ))
         };
         for (arg, want) in [
             (None, Ok(Scope::WorkTree)),
             (Some("main..HEAD"), rev("main", "HEAD")),
             (Some("v1.0..v1.1"), rev("v1.0", "v1.1")),
-            (Some("abc123"), rev("abc123^", "abc123")),
-            (Some("HEAD~2"), rev("HEAD~2^", "HEAD~2")),
+            (Some("abc123"), commit("abc123")),
+            (Some("HEAD~2"), commit("HEAD~2")),
             (Some("..topic"), rev("HEAD", "topic")),
             (Some("main.."), rev("main", "HEAD")),
             (
                 Some("a...b"),
                 Err("three-dot ranges are not supported; use `A..B`".to_string()),
             ),
-            (
-                Some("--stat"),
-                Err("`--stat` is not a revision range (use `A..B` or one commit)".to_string()),
-            ),
-            (
-                Some("a b"),
-                Err("`a b` is not a revision range (use `A..B` or one commit)".to_string()),
-            ),
-            (
-                Some(""),
-                Err("`` is not a revision range (use `A..B` or one commit)".to_string()),
-            ),
+            (Some("--stat"), bad("--stat")),
+            (Some("a b"), bad("a b")),
+            (Some(""), bad("")),
+            (Some("a..--stat"), bad("a..--stat")),
+            (Some("a..b..c"), bad("a..b..c")),
+            // quotes, backticks, backslashes and control characters cannot be quoted safely
+            (Some("a\"b"), bad("a\"b")),
+            (Some("main..HEAD\"; x"), bad("main..HEAD\"; x")),
+            (Some("it's"), bad("it's")),
+            (Some("a`b"), bad("a`b")),
+            (Some("a\\b"), bad("a\\b")),
+            (Some("a\x1b[2K"), bad("a\\x1b[2K")),
         ] {
             assert_eq!(Scope::parse(arg), want, "{arg:?}");
         }
@@ -374,7 +439,7 @@ mod tests {
             file("old.rs", 'D'),
             file("notes.txt", 'A'),
         ];
-        let p = build_prompt(&Scope::WorkTree, &files);
+        let p = build_prompt(&Scope::WorkTree, &files, None);
         for want in [
             "Review the uncommitted changes in the working tree",
             "do not edit, create or delete any files",
@@ -394,10 +459,13 @@ mod tests {
         assert!(!p.contains("old.rs\"") && !p.contains("audit_dependencies, because"));
         // a range uses revisions; a lockfile change asks for the audit
         let range = Scope::parse(Some("main..HEAD")).unwrap();
-        let p = build_prompt(&range, &[file("Cargo.lock", 'M')]);
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let p = build_prompt(&range, &[file("Cargo.lock", 'M')], Some(base));
         for want in [
-            "Review the changes from `main` to `HEAD`",
-            "git_diff with from=\"main\" and to=\"HEAD\"",
+            "Review the changes on `HEAD` that `main` does not have (git `main..HEAD`",
+            "merge base with `main` (`0123456789ab`)",
+            &format!("git_diff with from=\"{base}\" and to=\"HEAD\""),
+            "(A added, M modified, D deleted)\n",
             "scan_secrets on the changed files (use `include`)",
             "- audit_dependencies, because Cargo.lock changed.",
         ] {
@@ -405,7 +473,7 @@ mod tests {
         }
         assert!(!p.contains("scan_secrets with diff=true"));
         // only deleted files: nothing to lint
-        let p = build_prompt(&range, &[file("gone.rs", 'D')]);
+        let p = build_prompt(&range, &[file("gone.rs", 'D')], Some(base));
         assert!(p.contains("- lint: skip it, no file remains."), "{p}");
     }
 
@@ -414,13 +482,13 @@ mod tests {
         let many: Vec<ChangedFile> = (0..MAX_LISTED_FILES + 7)
             .map(|i| file(&format!("f{i}.rs"), 'M'))
             .collect();
-        let p = build_prompt(&Scope::WorkTree, &many);
+        let p = build_prompt(&Scope::WorkTree, &many, None);
         assert!(p.contains(&format!("Changed files ({}):", many.len())));
         assert!(p.contains("... and 7 more"), "{p}");
         assert!(!p.contains(&format!("f{}.rs", MAX_LISTED_FILES)));
-        let p = build_prompt(&Scope::WorkTree, &[file("a\x1b[2K\nb\"c.rs", 'M')]);
+        let p = build_prompt(&Scope::WorkTree, &[file("a\x1b[2K\nb\"c\\d.rs", 'M')], None);
         assert!(!p.contains('\x1b') && !p.contains("a\x1b"), "{p:?}");
-        assert!(p.contains("a\\x1b[2K\\x0ab\\\"c.rs"), "{p}");
+        assert!(p.contains("a\\x1b[2K\\x0ab\\\"c\\\\d.rs"), "{p}");
     }
 
     #[test]
@@ -454,9 +522,33 @@ mod tests {
             ),
             (block(r#"{"blocker":1}"#), None),
             (block(r#"{"blocker":-1,"important":0,"nit":0}"#), None),
+            // other keys are ignored
             (
-                block(r#"{"blocker":1,"important":0,"nit":0,"extra":1}"#),
+                block(r#"{"blocker":1,"important":0,"nit":0,"total":1}"#),
+                ok(1, 0, 0),
+            ),
+            // the fence line must be exactly the fence
+            (
+                format!("```{SUMMARY_FENCE}X\n{{\"blocker\":1,\"important\":0,\"nit\":0}}\n```\n"),
                 None,
+            ),
+            (
+                format!("```{SUMMARY_FENCE} \n{{\"blocker\":1,\"important\":0,\"nit\":0}}\n```\n"),
+                None,
+            ),
+            (
+                format!(
+                    "```{SUMMARY_FENCE}\r\n{{\"blocker\":1,\"important\":0,\"nit\":0}}\r\n```\r\n"
+                ),
+                ok(1, 0, 0),
+            ),
+            // a look-alike fence after a good block is not a block
+            (
+                format!(
+                    "{}```{SUMMARY_FENCE}X\n{{}}\n```\n",
+                    block(r#"{"blocker":2,"important":0,"nit":0}"#)
+                ),
+                ok(2, 0, 0),
             ),
             (block("not json"), None),
             ("no block at all".to_string(), None),
@@ -498,5 +590,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = prepare(&ToolContext::new(dir.path()), None).unwrap_err();
         assert!(e.contains("not inside a git repository"), "{e}");
+    }
+
+    #[test]
+    fn a_range_in_a_repository_without_commits_is_an_error_naming_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init(dir.path()).unwrap();
+        for range in ["HEAD", "..HEAD"] {
+            let e = prepare(&ToolContext::new(dir.path()), Some(range)).unwrap_err();
+            assert!(
+                e.starts_with(&format!("cannot review `{range}`")) && e.contains("no commits yet"),
+                "{e}"
+            );
+        }
     }
 }
