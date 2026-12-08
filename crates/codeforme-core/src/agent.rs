@@ -172,8 +172,6 @@ struct Sent {
 /// Automatic compaction within one [`Agent::run`].
 #[derive(Default)]
 struct AutoCompact {
-    /// An attempt did not help (failed, or nothing to replace): no more in this run.
-    blocked: bool,
     /// One succeeded: wait for the server to report the new prompt size before judging
     /// the size again, because until then it is only a guess.
     awaiting_report: bool,
@@ -194,7 +192,15 @@ pub struct Agent {
     /// as it grows.
     on_message: Option<MessageSink>,
     on_compaction: Option<CompactionSink>,
+    /// The prompt estimate when an automatic compaction last failed or did not help. While
+    /// the prompt has not grown by [`AUTO_RETRY_GROWTH_PCT`] of the window since, every new
+    /// prompt would otherwise pay for the same failing summary request again.
+    auto_latch: Option<u64>,
 }
+
+/// How much the prompt must grow, in percent of the context window, before an automatic
+/// compaction that failed is tried again. `/compact` ignores it.
+const AUTO_RETRY_GROWTH_PCT: f64 = 10.0;
 
 /// Callback for messages appended to the conversation by [`Agent::run`].
 pub type MessageSink = Box<dyn FnMut(&Message) + Send + Sync>;
@@ -232,6 +238,7 @@ impl Agent {
             last_reported: None,
             on_message: None,
             on_compaction: None,
+            auto_latch: None,
         }
     }
 
@@ -602,7 +609,7 @@ impl Agent {
         if auto.awaiting_report && self.last_reported.is_some() {
             auto.awaiting_report = false;
         }
-        if auto.blocked || auto.awaiting_report {
+        if auto.awaiting_report {
             return false;
         }
         let used = self.estimate_input(&self.request_for(messages));
@@ -613,13 +620,23 @@ impl Agent {
         ) {
             return false;
         }
+        if let Some(failed_at) = self.auto_latch {
+            let margin = self
+                .context_window()
+                .map_or(0.0, |w| w as f64 * AUTO_RETRY_GROWTH_PCT / 100.0);
+            // A prompt that shrank is a different conversation (history was cleared or cut).
+            if used >= failed_at && ((used - failed_at) as f64) < margin {
+                return false;
+            }
+            self.auto_latch = None;
+        }
         match self.compact(messages, None, true, on_event).await {
             Ok(_) => auto.awaiting_report = true,
             Err(CompactError::Cancelled) => return true,
             // The budget check right after this stops the run.
             Err(CompactError::BudgetExceeded) => {}
             Err(e) => {
-                auto.blocked = true;
+                self.auto_latch = Some(used);
                 if !matches!(e, CompactError::NothingToCompact | CompactError::NotSmaller) {
                     on_event(AgentEvent::CompactionFailed {
                         error: e.to_string(),
@@ -643,6 +660,9 @@ impl Agent {
         automatic: bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<CompactionReport, CompactError> {
+        if !automatic {
+            self.auto_latch = None;
+        }
         if self.usage.budget_exceeded() {
             return Err(CompactError::BudgetExceeded);
         }
@@ -743,6 +763,7 @@ impl Agent {
             sink(&compaction);
         }
         *messages = after;
+        self.auto_latch = None;
         // The report described the old conversation.
         self.last_reported = None;
         on_event(AgentEvent::Compacted {

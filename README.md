@@ -427,8 +427,9 @@ prompt, so the provider's prompt cache for the conversation is rebuilt by the ne
 request.
 
 If the summary request fails, comes back empty or is cut off by the output limit, the
-history is kept as it is, a warning says why and the turn goes on; automatic compaction
-is not tried again in that run. Cancelling during the request also keeps the history. A
+history is kept as it is, a warning says why and the turn goes on. Automatic compaction
+is then not tried again until the prompt has grown by 10% of the window (so a failing
+summary is not paid for on every new prompt); `/compact` always runs and resets that. Cancelling during the request also keeps the history. A
 cancelled or failed request is still billed. `undo` is not affected: checkpoints belong
 to tool calls, not to messages, and the note about undone files is added to the next
 prompt as before.

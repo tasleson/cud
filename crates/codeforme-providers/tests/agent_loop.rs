@@ -933,6 +933,86 @@ async fn a_failed_summary_keeps_the_history_and_is_not_retried_in_that_run() {
     }
 }
 
+/// A run whose automatic compaction fails (an empty summary), leaving `messages` with the
+/// failed attempt's latch set; the next scripted turn, `done_tokens`, ends it.
+async fn failed_auto_compaction(
+    provider: &Arc<MockProvider>,
+    messages: &mut Vec<Message>,
+) -> Agent {
+    let mut a = compacting_agent(provider.clone(), None, Some(80.0));
+    let (outcome, events) = run_on(&mut a, messages).await;
+    assert_eq!(outcome.finish, FinishReason::EndTurn);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::CompactionFailed { .. }))
+    );
+    a
+}
+
+#[tokio::test]
+async fn a_failed_auto_compaction_is_not_retried_on_every_new_prompt() {
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_turn("t1", 900),
+        MockProvider::text_turn("  \n", usage_in(10)),
+        MockProvider::text_turn("done", usage_in(930)),
+        // the second prompt: still over the threshold, but hardly bigger than at the failure
+        MockProvider::text_turn("again", usage_in(940)),
+    ]));
+    let mut messages = history();
+    let mut a = failed_auto_compaction(&provider, &mut messages).await;
+    assert_eq!(provider.requests().len(), 3);
+    messages.push(Message::user_text("and another thing"));
+    let (outcome, events) = run_on(&mut a, &mut messages).await;
+    assert_eq!(outcome.finish, FinishReason::EndTurn);
+    assert_eq!(provider.requests().len(), 4, "no second summary request");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::CompactionStarted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_auto_compaction_is_retried_once_the_prompt_has_grown_enough() {
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_turn("t1", 900),
+        MockProvider::text_turn("  \n", usage_in(10)),
+        // the prompt is now much bigger than when the summary failed
+        MockProvider::text_turn("done", usage_in(1100)),
+        MockProvider::text_turn("THE SUMMARY", usage_in(850)),
+        MockProvider::text_turn("again", usage_in(200)),
+    ]));
+    let mut messages = history();
+    let mut a = failed_auto_compaction(&provider, &mut messages).await;
+    messages.push(Message::user_text("and another thing"));
+    let (_, events) = run_on(&mut a, &mut messages).await;
+    assert_eq!(provider.requests().len(), 5, "a second summary request");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_runs_despite_the_latch_and_clears_it() {
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_turn("t1", 900),
+        MockProvider::text_turn("  \n", usage_in(10)),
+        MockProvider::text_turn("done", usage_in(930)),
+        MockProvider::text_turn("THE SUMMARY", usage_in(850)),
+        MockProvider::text_turn("again", usage_in(940)),
+    ]));
+    let mut messages = history();
+    let mut a = failed_auto_compaction(&provider, &mut messages).await;
+    a.compact(&mut messages, None, false, &mut |_| {})
+        .await
+        .expect("manual compaction");
+    assert_eq!(provider.requests().len(), 4);
+    assert!(messages[0].text().contains("THE SUMMARY"));
+}
+
 #[tokio::test]
 async fn a_summary_stream_that_breaks_leaves_the_history_alone() {
     let provider = Arc::new(MockProvider::new(vec![
