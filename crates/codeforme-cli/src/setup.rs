@@ -185,9 +185,45 @@ fn save_spend(
     earlier: Cost,
     tracker: &UsageTracker,
 ) -> Result<(), codeforme_tools::SessionError> {
-    let spent = earlier.0.saturating_add(tracker.total().cost.0);
+    store_spent(store, id, earlier.0.saturating_add(tracker.total().cost.0))
+}
+
+fn store_spent(
+    store: &SessionStore,
+    id: &str,
+    spent: u64,
+) -> Result<(), codeforme_tools::SessionError> {
     store.update_meta(id, |m| m.spent_pico = Some(spent))?;
     Ok(())
+}
+
+/// Run the agent on `messages`, saving the session's spend after every settled request
+/// rather than only when the run returns: a turn that panics or is killed has still been
+/// billed for the requests that finished, and at most the one in flight is lost.
+async fn run_saving_spend(
+    agent: &mut Agent,
+    messages: &mut Vec<Message>,
+    store: &SessionStore,
+    id: &str,
+    earlier: Cost,
+    on_event: &mut (dyn FnMut(AgentEvent) + Send),
+) -> Result<RunOutcome, codeforme_core::AgentError> {
+    let mut spent = earlier.0.saturating_add(agent.usage().total().cost.0);
+    let mut on_request = |event: AgentEvent| {
+        if let AgentEvent::Request { record } = &event {
+            spent = spent.saturating_add(record.cost.map_or(0, |c| c.0));
+            if let Err(e) = store_spent(store, id, spent) {
+                tracing::warn!("could not save the session's spend: {e}");
+            }
+        }
+        on_event(event);
+    };
+    let outcome = agent.run(messages, &mut on_request).await;
+    // Saved even when the turn failed or was cancelled: the requests were billed.
+    if let Err(e) = save_spend(store, id, earlier, agent.usage()) {
+        tracing::warn!("could not save the session's spend: {e}");
+    }
+    outcome
 }
 
 fn new_session_id() -> String {
@@ -419,17 +455,15 @@ impl Session {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<RunOutcome, codeforme_core::AgentError> {
         self.push_user_turn(prompt);
-        let outcome = self.agent.run(&mut self.messages, on_event).await;
-        // Saved even when the turn failed or was cancelled: the requests were billed.
-        if let Err(e) = save_spend(
+        run_saving_spend(
+            &mut self.agent,
+            &mut self.messages,
             &self.store,
             &self.id,
             self.earlier_spend,
-            self.agent.usage(),
-        ) {
-            tracing::warn!("could not save the session's spend: {e}");
-        }
-        outcome
+            on_event,
+        )
+        .await
     }
 
     /// A problem saving the conversation, if there was one since the last call.
@@ -496,7 +530,7 @@ mod tests {
         r: &Rig,
         id: &str,
         resume: bool,
-        provider: Arc<MockProvider>,
+        provider: Arc<dyn Provider>,
         provider_name: &str,
     ) -> (Agent, Arc<ConversationWriter>) {
         let meta = SessionMeta {
@@ -782,6 +816,61 @@ mod tests {
         // a session that never recorded spend (older, or new) counts as nothing
         assert_eq!(earlier_spend(None), Cost::ZERO);
         assert_eq!(earlier_spend(Some(&meta("x", &r.ws, 1))), Cost::ZERO);
+    }
+
+    /// A provider that answers the first request from its script and panics on the second.
+    struct PanicsOnSecond {
+        inner: MockProvider,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for PanicsOnSecond {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn stream(
+            &self,
+            request: ChatRequest,
+        ) -> Result<codeforme_core::EventStream, codeforme_core::ProviderError> {
+            if self.requests.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("provider panic in the second request");
+            }
+            self.inner.stream(request).await
+        }
+    }
+
+    /// The spend of requests that finished is saved at once, so a turn that then panics (or
+    /// is killed) does not lose it, and the saved total is not counted twice afterwards.
+    #[tokio::test]
+    async fn spend_is_saved_after_each_request_even_if_the_turn_then_panics() {
+        let r = rig();
+        let billed = TokenUsage {
+            output: 100_000,
+            ..Default::default()
+        };
+        let provider = Arc::new(PanicsOnSecond {
+            inner: MockProvider::new(vec![MockProvider::tool_turn(
+                &[("t1", "read_file", r#"{"path":"a.txt"}"#)],
+                billed,
+            )]),
+            requests: Default::default(),
+        });
+        let (mut agent, _writer) = agent_for(&r, "crash", false, provider, "mock");
+        let (sessions, id) = (r.sessions.clone(), "crash".to_string());
+        let earlier = Cost::from_usd(1.0);
+        let task = tokio::spawn(async move {
+            let store = SessionStore::new(&sessions);
+            let mut messages = vec![Message::user_text("read it")];
+            run_saving_spend(&mut agent, &mut messages, &store, &id, earlier, &mut |_| {}).await
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        // $2.00 for the finished request on top of the $1.00 from before
+        assert_eq!(
+            r.store.meta("crash").unwrap().spent_pico,
+            Some(Cost::from_usd(3.0).0)
+        );
     }
 
     #[test]

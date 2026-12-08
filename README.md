@@ -381,13 +381,14 @@ what was captured, and says so.
 
 The budget (`--budget` / `budget_usd`) caps what this codeforme process has spent plus
 what the session it resumed had already cost, in every mode. The session's running
-total is saved in `meta.json` after each turn, so `--continue` and `--resume` start
+total is saved in `meta.json` after every model request, so `--continue` and `--resume` start
 with it counted; they do not refill the budget. In the TUI, `/clear` and switching
 model do not refill it either: the new session still counts what the process spent
 before. The cap is checked before each model request, so the request that crosses it
 still completes and may overshoot. Models without a known price cannot be budgeted:
-their cost is unknown and does not count toward the cap (a warning is printed). Spend
-of a turn that crashed before it could be saved is not counted by a later resume.
+their cost is unknown and does not count toward the cap (a warning is printed). If a
+turn crashes or the process is killed, only the request in flight at that moment is
+missing from the saved total.
 
 ## Configure
 
