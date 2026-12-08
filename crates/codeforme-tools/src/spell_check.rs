@@ -15,7 +15,9 @@ use crate::scan::{
     self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, check_budget, push_file_notes, push_timeout_note,
     read_each,
 };
-use crate::walk::{Target, WalkOpts, clamp_results, collect_files};
+use crate::walk::{
+    MAX_SCAN_FILE_BYTES, Target, Visibility, WalkOpts, clamp_results, collect_files,
+};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use regex::Regex;
@@ -83,19 +85,43 @@ struct FilesConfig {
     extend_exclude: Vec<String>,
 }
 
-/// The config file's name and what it says, or a note on why it was not used.
-fn load_config(root: &Path) -> (Option<&'static str>, Config, Option<String>) {
+/// The config file's name and what it says, or a note on why it was not used. Only a regular
+/// file in the workspace is read (a link that leads elsewhere is not followed, and a file the
+/// permission rules deny is not read), and a parse error is reported by position only: the
+/// message would quote the file's text.
+fn load_config(root: &Path, vis: &Visibility) -> (Option<&'static str>, Config, Option<String>) {
     for name in CONFIG_NAMES {
-        let Ok(text) = std::fs::read_to_string(root.join(name)) else {
+        let path = root.join(name);
+        let Ok(real) = path.canonicalize() else {
+            continue;
+        };
+        if !real.starts_with(root)
+            || !std::fs::metadata(&real)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_SCAN_FILE_BYTES)
+        {
+            continue;
+        }
+        if vis.hide_rel(name) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&real) else {
             continue;
         };
         return match toml::from_str::<Config>(&text) {
             Ok(config) => (Some(name), config, None),
-            Err(e) => (
-                Some(name),
-                Config::default(),
-                Some(format!("{name} ignored, it does not parse: {e}")),
-            ),
+            Err(e) => {
+                let at = e.span().map_or(String::new(), |span| {
+                    let before = &text[..span.start.min(text.len())];
+                    let line = before.matches('\n').count() + 1;
+                    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+                    format!(" at line {line}, column {column}")
+                });
+                (
+                    Some(name),
+                    Config::default(),
+                    Some(format!("{name} ignored, it does not parse{at}")),
+                )
+            }
         };
     }
     (None, Config::default(), None)
@@ -112,11 +138,14 @@ struct Dictionary {
 
 impl Dictionary {
     fn new(config: &DefaultConfig) -> Result<Dictionary, String> {
-        let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
+        let compile = |key: &str, patterns: &[String]| -> Result<Vec<Regex>, String> {
             patterns
                 .iter()
-                .map(|p| {
-                    Regex::new(p).map_err(|e| format!("bad regex `{p}` in the typos config: {e}"))
+                .enumerate()
+                .map(|(i, p)| {
+                    Regex::new(p).map_err(|_| {
+                        format!("entry {} of {key} is not a valid regular expression", i + 1)
+                    })
                 })
                 .collect()
         };
@@ -127,8 +156,11 @@ impl Dictionary {
                 .map(|(k, v)| (k.to_lowercase(), v.clone()))
                 .collect(),
             identifiers: config.extend_identifiers.clone(),
-            ignore_words: compile(&config.extend_ignore_words_re)?,
-            ignore_identifiers: compile(&config.extend_ignore_identifiers_re)?,
+            ignore_words: compile("extend-ignore-words-re", &config.extend_ignore_words_re)?,
+            ignore_identifiers: compile(
+                "extend-ignore-identifiers-re",
+                &config.extend_ignore_identifiers_re,
+            )?,
         })
     }
 }
@@ -240,8 +272,19 @@ impl Tool for SpellCheck {
         let Target { root, base, vis } = Target::resolve(ctx, input.path.as_deref())?;
         let cancel = ctx.cancel.clone();
         scan::blocking("spell check", move || {
-            let (config_name, config, config_note) = load_config(&root);
-            let dictionary = Dictionary::new(&config.default).map_err(ToolError::InvalidInput)?;
+            let (config_name, mut config, mut config_note) = load_config(&root, &vis);
+            // a config that does not work is set aside, as one that does not parse is
+            let dictionary = match Dictionary::new(&config.default) {
+                Ok(d) => d,
+                Err(why) => {
+                    config_note = Some(format!(
+                        "{} ignored, {why}",
+                        config_name.unwrap_or("the typos config")
+                    ));
+                    config = Config::default();
+                    Dictionary::new(&config.default).map_err(ToolError::InvalidInput)?
+                }
+            };
             let mut exclude = input.exclude.clone();
             exclude.extend(config.files.extend_exclude.iter().cloned());
             exclude.extend(config_name.map(String::from));
@@ -456,12 +499,66 @@ mod tests {
             out.contains("config: typos.toml ignored, it does not parse"),
             "{out}"
         );
-        let f = Fixture::new(&[(
+        // the position is given, but none of the file's text
+        let f = Fixture::new(&[
+            ("a.txt", &format!("{r}\n")),
+            ("typos.toml", "[default]\nextend-words = \"SECRET-VALUE\"\n"),
+        ]);
+        let out = run(&f, json!({})).await.unwrap();
+        assert!(
+            out.contains("config: typos.toml ignored, it does not parse at line 2, column ")
+                && !out.contains("SECRET-VALUE"),
+            "{out}"
+        );
+        // a bad regex is set aside the same way, without quoting it, and the rest still runs
+        let f = Fixture::new(&[
+            ("a.txt", &format!("{r}\n")),
+            (
+                "typos.toml",
+                "[default]\nextend-ignore-words-re = [\"ok\", \"(secret\"]\n",
+            ),
+        ]);
+        let out = run(&f, json!({})).await.unwrap();
+        assert!(
+            out.contains("1 misspelling found")
+                && out.contains(
+                    "config: typos.toml ignored, entry 2 of extend-ignore-words-re is not a valid regular expression"
+                )
+                && !out.contains("secret"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_regular_config_file_in_the_workspace_is_read() {
+        let r = recieve();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("typos.toml"),
+            "[default]\nextend-ignore-words-re = [\".*\"]\n",
+        )
+        .unwrap();
+        let mut f = Fixture::new(&[("a.txt", &format!("{r}\n"))]);
+        std::os::unix::fs::symlink(
+            outside.path().join("typos.toml"),
+            f.root().join("typos.toml"),
+        )
+        .unwrap();
+        let out = run(&f, json!({})).await.unwrap();
+        // the link was not followed: the outside config did not silence the finding
+        assert!(
+            out.contains("1 misspelling found") && !out.contains("config:"),
+            "{out}"
+        );
+        // a config the rules deny is not read either
+        std::fs::remove_file(f.root().join("typos.toml")).unwrap();
+        f.write(
             "typos.toml",
-            "[default]\nextend-ignore-words-re = [\"(\"]\n",
-        )]);
-        let err = run(&f, json!({})).await.unwrap_err().to_string();
-        assert!(err.contains("bad regex"), "{err}");
+            b"[default]\nextend-ignore-words-re = [\".*\"]\n",
+        );
+        f.deny(&["typos.toml"]);
+        let out = run(&f, json!({})).await.unwrap();
+        assert!(out.contains("1 misspelling found"), "{out}");
     }
 
     #[test]
