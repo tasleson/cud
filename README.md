@@ -465,7 +465,8 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
 3. **Interactive TUI** (done). A ratatui interface with a live token, cost and
    context status bar, Markdown transcript, permission modal and slash commands.
    Sessions keep their whole conversation and resume with `--continue` and
-   `--resume`, also across providers.
+   `--resume`. Resuming with another provider or model is allowed; the new model
+   rebuilds its own prompt cache (see Conversation storage).
 4. **Code quality.** Duplicate detection through the `duplihere` library, and a
    built-in guidelines pass (DRY, KISS, YAGNI, Rust API guidelines, OWASP) used
    both in the system prompt and as a review step.
