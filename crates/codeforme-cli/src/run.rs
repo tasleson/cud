@@ -7,7 +7,8 @@ use crate::sessions_cmd::{open_store, sessions_dir};
 use crate::wiring::{TtyPrompter, WiringOptions, wire};
 use anyhow::{Context, Result, anyhow, bail};
 use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, CancellationToken, FinishReason, Message, ToolContext,
+    Agent, AgentConfig, AgentEvent, CancellationToken, FinishReason, Message, ToolContext, clip,
+    plural,
 };
 use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
 use codeforme_providers::anthropic::Effort;
@@ -83,13 +84,6 @@ fn spawn_interrupt_handler(cancel: CancellationToken) {
     });
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
-    }
-}
-
 pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     let effort = match args.effort {
         Some(e) => e,
@@ -160,9 +154,9 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         ToolContext::new(workspace),
         agent_config,
         tracker,
+        wiring.gate,
     )
-    .with_cancel(cancel)
-    .with_gate(wiring.gate);
+    .with_cancel(cancel);
 
     let (json_mode, verbose) = (args.json, args.verbose);
     let mut messages = vec![Message::user_text(&args.prompt)];
@@ -214,7 +208,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
                 ..
             } if verbose => {
                 let tag = if is_error { "error" } else { "ok" };
-                eprintln!("[tool result] {name} ({tag}): {}", truncate(&content, 300));
+                eprintln!("[tool result] {name} ({tag}): {}", clip(&content, 300));
             }
             _ => {}
         }
@@ -266,7 +260,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         eprintln!(
             "{} file{} changed; undo with `codeforme undo` (session {session_id})",
             s.files_changed,
-            if s.files_changed == 1 { "" } else { "s" }
+            plural(s.files_changed)
         );
     }
     let outcome = outcome?;
@@ -312,11 +306,5 @@ mod tests {
                 Some(w) => assert!(got.unwrap().contains(w), "{finish:?}"),
             }
         }
-    }
-
-    #[test]
-    fn truncate_is_char_safe() {
-        assert_eq!(truncate("h\u{e9}llo", 2), "h\u{e9}...");
-        assert_eq!(truncate("abc", 5), "abc");
     }
 }

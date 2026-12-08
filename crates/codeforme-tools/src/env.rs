@@ -5,7 +5,7 @@ use crate::fsutil::atomic_write_with_mode;
 use codeforme_core::ToolError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::UNIX_EPOCH;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -65,7 +65,9 @@ pub struct PathGuard {
 
 pub struct ToolEnv {
     reads: Mutex<HashMap<PathBuf, FileStamp>>,
-    locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    /// Weak, so a path's lock disappears once nobody holds or awaits it and the map
+    /// cannot grow with every path ever touched.
+    locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     recorder: Arc<dyn Recorder>,
 }
 
@@ -85,6 +87,14 @@ impl ToolEnv {
 
     pub fn recorder(&self) -> &dyn Recorder {
         self.recorder.as_ref()
+    }
+
+    /// How many path locks are currently alive (held or awaited).
+    #[cfg(test)]
+    fn live_locks(&self) -> usize {
+        let mut locks = self.locks.lock().unwrap();
+        locks.retain(|_, w| w.strong_count() > 0);
+        locks.len()
     }
 
     /// Remember that the agent has seen `path` in the given state.
@@ -117,9 +127,17 @@ impl ToolEnv {
         let sorted: BTreeSet<&PathBuf> = paths.iter().collect();
         let mutexes: Vec<_> = {
             let mut locks = self.locks.lock().unwrap();
+            locks.retain(|_, w| w.strong_count() > 0);
             sorted
                 .into_iter()
-                .map(|p| locks.entry(p.clone()).or_default().clone())
+                .map(|p| match locks.get(p).and_then(Weak::upgrade) {
+                    Some(m) => m,
+                    None => {
+                        let m = Arc::new(AsyncMutex::new(()));
+                        locks.insert(p.clone(), Arc::downgrade(&m));
+                        m
+                    }
+                })
                 .collect()
         };
         let mut guards = Vec::with_capacity(mutexes.len());
@@ -209,6 +227,32 @@ mod tests {
         // our own write refreshes the stamp
         env.commit(&p, b"three", "f").unwrap();
         env.check_fresh(&p, "f").unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_lock_table_does_not_grow_with_every_path_touched() {
+        let env = ToolEnv::detached();
+        for i in 0..500 {
+            drop(env.lock(&[PathBuf::from(format!("/p/{i}"))]).await);
+        }
+        // entries of released locks are dropped on the next call
+        drop(env.lock(&[PathBuf::from("/last")]).await);
+        assert!(
+            env.locks.lock().unwrap().len() <= 2,
+            "{}",
+            env.locks.lock().unwrap().len()
+        );
+        assert_eq!(env.live_locks(), 0);
+        // a held lock stays in the table and is shared by the next caller of that path
+        let g = env.lock(&[PathBuf::from("/held")]).await;
+        assert_eq!(env.live_locks(), 1);
+        let env2 = env.clone();
+        let waiter = tokio::spawn(async move { drop(env2.lock(&[PathBuf::from("/held")]).await) });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "same path must still be serialized");
+        drop(g);
+        waiter.await.unwrap();
+        assert_eq!(env.live_locks(), 0);
     }
 
     #[tokio::test]

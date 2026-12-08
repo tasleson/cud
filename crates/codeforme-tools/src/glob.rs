@@ -257,4 +257,22 @@ mod tests {
             assert!(err.contains(want), "{input}: {err}");
         }
     }
+
+    #[tokio::test]
+    async fn atomic_write_temp_files_are_never_listed() {
+        let f = Fixture::new(&[
+            ("real.rs", ""),
+            (".codeforme-tmp-abc123", ""),
+            ("src/.codeforme-tmp-xyz", ""),
+            ("src/keep.rs", ""),
+        ]);
+        let out = f
+            .run(
+                &Glob,
+                json!({"pattern": "**/*", "hidden": true, "no_ignore": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "real.rs\nsrc/keep.rs\n");
+    }
 }

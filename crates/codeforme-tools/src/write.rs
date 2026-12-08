@@ -4,7 +4,7 @@ use crate::env::ToolEnv;
 use crate::fsutil::resolve_for_write;
 use crate::textfile::MAX_EDIT_BYTES;
 use async_trait::async_trait;
-use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
+use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -82,7 +82,7 @@ impl Tool for Write {
             Ok(ToolOutput::text(format!(
                 "{} {requested}: {lines} line{}, {} bytes.\n",
                 if existing { "Overwrote" } else { "Created" },
-                if lines == 1 { "" } else { "s" },
+                plural(lines),
                 content.len()
             )))
         })

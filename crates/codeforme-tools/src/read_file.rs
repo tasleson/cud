@@ -1,6 +1,7 @@
 //! `read_file`: numbered lines from a file inside the workspace.
 
 use crate::env::{FileStamp, ToolEnv};
+use crate::limits::MAX_OUTPUT_BYTES;
 use crate::path::resolve_in_workspace;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
@@ -12,7 +13,6 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 
 pub const DEFAULT_LINE_LIMIT: usize = 2000;
-pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_LINE_CHARS: usize = 2000;
 /// Hard bound on bytes buffered per line (UTF-8 chars are at most 4 bytes), so a file
 /// without newlines cannot exhaust memory.

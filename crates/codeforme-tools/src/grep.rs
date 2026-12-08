@@ -1,5 +1,6 @@
 //! `grep`: gitignore-aware regex search, built on the ripgrep library crates.
 
+use crate::limits::MAX_OUTPUT_BYTES;
 use crate::path::resolve_in_workspace;
 use crate::walk::{WalkOpts, builder};
 use async_trait::async_trait;
@@ -17,7 +18,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const DEFAULT_MAX_RESULTS: usize = 200;
 pub const MAX_MAX_RESULTS: usize = 5000;
-pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_LINE_CHARS: usize = 500;
 pub const MAX_CONTEXT: usize = 20;
 /// Safety valve: stop collecting once this many match records are held, so a pattern like
@@ -572,5 +572,22 @@ mod tests {
             let err = grep(&f, input.clone()).await.unwrap_err().to_string();
             assert!(err.contains(want), "{input}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_temp_files_are_never_searched() {
+        let f = Fixture::new(&[
+            ("real.txt", "half written?\n"),
+            (".codeforme-tmp-abc123", "half written?\n"),
+            ("sub/.codeforme-tmp-xyz", "half written?\n"),
+        ]);
+        let out = f
+            .run(
+                &Grep,
+                json!({"pattern": "half", "hidden": true, "no_ignore": true, "output_mode": "files_with_matches"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "real.txt", "{out}");
     }
 }

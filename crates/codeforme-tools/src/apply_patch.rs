@@ -20,6 +20,7 @@ use crate::textfile::{MAX_EDIT_BYTES, TextFile};
 use async_trait::async_trait;
 use codeforme_core::{
     PatchOp, Tool, ToolContext, ToolError, ToolOutput, normalize_patch, parse_options, parse_patch,
+    plural,
 };
 use diffy::patch_set::PatchSet;
 use diffy::{Hunk, Line};
@@ -365,7 +366,7 @@ fn execute(env: &Arc<ToolEnv>, plan: Plan, patch: &str) -> Result<ToolOutput, To
     Ok(ToolOutput::text(format!(
         "Applied patch to {} file{}:\n{}\n",
         plan.jobs.len(),
-        if plan.jobs.len() == 1 { "" } else { "s" },
+        plural(plan.jobs.len()),
         report.join("\n")
     )))
 }

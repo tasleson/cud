@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, CancellationToken, ContentBlock, FinishReason, Message, Role,
-    StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry,
+    Agent, AgentConfig, AgentEvent, AllowAllGate, CancellationToken, ContentBlock, FinishReason,
+    Message, Role, StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate, ToolOutput,
+    ToolRegistry,
 };
 use codeforme_providers::MockProvider;
 use codeforme_usage::{Cost, PricingTable, TokenUsage, UsageTracker};
@@ -70,6 +71,15 @@ fn usage(output: u64) -> TokenUsage {
 }
 
 fn agent(provider: Arc<MockProvider>, budget: Option<f64>, max_iterations: usize) -> Agent {
+    agent_gated(provider, budget, max_iterations, Arc::new(AllowAllGate))
+}
+
+fn agent_gated(
+    provider: Arc<MockProvider>,
+    budget: Option<f64>,
+    max_iterations: usize,
+    gate: Arc<dyn ToolGate>,
+) -> Agent {
     let mut tools = ToolRegistry::new();
     tools
         .register(Echo)
@@ -78,7 +88,14 @@ fn agent(provider: Arc<MockProvider>, budget: Option<f64>, max_iterations: usize
     config.max_iterations = max_iterations;
     let tracker =
         UsageTracker::new("test", PricingTable::builtin()).with_budget(budget.map(Cost::from_usd));
-    Agent::new(provider, tools, ToolContext::new("."), config, tracker)
+    Agent::new(
+        provider,
+        tools,
+        ToolContext::new("."),
+        config,
+        tracker,
+        gate,
+    )
 }
 
 async fn run(
@@ -341,6 +358,7 @@ async fn cancelled_run_still_records_partial_usage_in_the_ledger() {
         ToolContext::new("."),
         AgentConfig::new(MODEL, "sys"),
         tracker,
+        Arc::new(AllowAllGate),
     )
     .with_cancel(token.clone());
     tokio::spawn(async move {
@@ -535,7 +553,7 @@ async fn gate_refusals_become_error_results_and_turns_are_signalled() {
         MockProvider::text_turn("ok", usage(1)),
     ]));
     let gate = Arc::new(TestGate(Default::default()));
-    let mut a = agent(provider, None, 10).with_gate(gate.clone());
+    let mut a = agent_gated(provider, None, 10, gate.clone());
     let (messages, outcome, _) = run(&mut a, "go").await;
     assert_eq!(outcome.finish, FinishReason::EndTurn);
     assert_eq!(
@@ -546,4 +564,34 @@ async fn gate_refusals_become_error_results_and_turns_are_signalled() {
         ]
     );
     assert_eq!(gate.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+struct DenyAll;
+
+#[async_trait::async_trait]
+impl ToolGate for DenyAll {
+    async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
+        Err("permission denied: everything".into())
+    }
+}
+
+/// The gate is not optional: whatever gate the agent was built with decides, so there is no
+/// way to end up with tools running unchecked by forgetting to install one.
+#[tokio::test]
+async fn the_gate_given_at_construction_decides_every_call() {
+    for (gate, want) in [
+        (
+            Arc::new(DenyAll) as Arc<dyn ToolGate>,
+            ("permission denied: everything", true),
+        ),
+        (Arc::new(AllowAllGate), ("echo:hi", false)),
+    ] {
+        let provider = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_turn(&[("a", "echo", r#"{"text":"hi"}"#)], usage(1)),
+            MockProvider::text_turn("ok", usage(1)),
+        ]));
+        let mut a = agent_gated(provider, None, 10, gate);
+        let (messages, _, _) = run(&mut a, "go").await;
+        assert_eq!(results(&messages[2]), vec![("a", want.0, want.1)]);
+    }
 }

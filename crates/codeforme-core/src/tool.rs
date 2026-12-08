@@ -55,6 +55,18 @@ pub trait ToolGate: Send + Sync {
     fn begin_turn(&self) {}
 }
 
+/// A gate that permits every call. Using it is a deliberate choice to run tools without
+/// any permission check (tests, or embedding with trusted tools): the agent cannot be
+/// built without some gate, so a forgotten one cannot silently disable permissions.
+pub struct AllowAllGate;
+
+#[async_trait]
+impl ToolGate for AllowAllGate {
+    async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub content: String,

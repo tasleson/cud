@@ -9,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 const NEW_FILE_MODE: u32 = 0o644;
 const GIT_DIR: &str = ".git";
+/// Prefix of the temp files [`atomic_write`] leaves in a directory for a moment. The search
+/// tools skip them, so a concurrent grep never reports a half-written file.
+pub(crate) const TEMP_PREFIX: &str = ".codeforme-tmp-";
 
 /// Canonical path of `requested` under `root` where the final path (and some of its
 /// parents) may not exist yet: the deepest existing ancestor is canonicalized and must lie
@@ -94,7 +97,7 @@ pub fn atomic_write_with_mode(
 ) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::Builder::new()
-        .prefix(".codeforme-tmp-")
+        .prefix(TEMP_PREFIX)
         .tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -110,6 +113,11 @@ pub fn atomic_write_with_mode(
         Err(e) => return Err(e),
     }
     tmp.persist(path).map_err(|e| e.error)?;
+    // Make the rename itself durable too. A directory that cannot be opened or synced
+    // (some file systems refuse) does not undo a write that already happened.
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 

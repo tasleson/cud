@@ -140,10 +140,7 @@ pub fn escape_control(s: &str, keep_whitespace: bool) -> String {
 }
 
 fn clip(s: &str) -> String {
-    match s.char_indices().nth(PREVIEW_LINE_CHARS) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
-    }
+    codeforme_core::clip(s, PREVIEW_LINE_CHARS)
 }
 
 fn prefixed(prefix: char, text: &str, out: &mut Vec<String>) {

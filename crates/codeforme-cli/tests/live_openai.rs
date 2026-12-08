@@ -66,6 +66,11 @@ async fn one_tool_using_turn() {
         ToolContext::new(dir.path().to_path_buf()),
         agent_cfg,
         UsageTracker::new("live-test", PricingTable::builtin()),
+        // read-only tools only: this run must not be able to change anything
+        Arc::new(PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::ReadOnly).unwrap(),
+            Arc::new(UnavailablePrompter),
+        )),
     );
 
     let mut messages = vec![Message::user_text(
@@ -161,8 +166,8 @@ async fn grep_then_edit_then_undo() {
         ToolContext::new(ws.canonicalize().unwrap()),
         agent_cfg,
         UsageTracker::new("live-test", PricingTable::builtin()),
-    )
-    .with_gate(gate);
+        gate,
+    );
     let mut messages = vec![Message::user_text(
         "Use grep to find the function `greeting`, then use the edit tool to change the string it returns from \"hello\" to \"howdy\".",
     )];

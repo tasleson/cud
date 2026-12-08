@@ -5,6 +5,7 @@ mod assembler;
 mod message;
 mod patch;
 mod provider;
+mod text;
 mod tool;
 
 pub use agent::{
@@ -15,5 +16,6 @@ pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use message::{ContentBlock, Message, Role, StopReason};
 pub use patch::{PatchFile, PatchOp, normalize_patch, parse_options, parse_patch};
 pub use provider::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolSpec};
+pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry};
+pub use tool::{AllowAllGate, Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry};

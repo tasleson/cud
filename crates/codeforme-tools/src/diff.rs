@@ -7,6 +7,7 @@ use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::TextDiff;
+use std::io::Read;
 use std::path::Path;
 
 const CONTEXT_LINES: usize = 3;
@@ -21,9 +22,33 @@ struct Input {
 
 pub struct Diff;
 
+/// Inputs larger than this are refused: a diff of them would be useless to read anyway.
+const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+fn too_large(what: &str) -> ToolError {
+    ToolError::Failed(format!(
+        "{what} is larger than {MAX_INPUT_BYTES} bytes; too large to diff"
+    ))
+}
+
 fn read_utf8(path: &Path, shown: &str) -> Result<String, ToolError> {
-    let bytes =
-        std::fs::read(path).map_err(|e| ToolError::Failed(format!("cannot read {shown}: {e}")))?;
+    // Only regular files: opening a FIFO or a device for reading can block forever.
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ToolError::Failed(format!("cannot read {shown}: {e}")))?;
+    if !meta.is_file() {
+        return Err(ToolError::Failed(format!("{shown} is not a regular file")));
+    }
+    if meta.len() > MAX_INPUT_BYTES {
+        return Err(too_large(shown));
+    }
+    let mut bytes = Vec::new();
+    // `take` bounds the read even if the file grows after the check.
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| ToolError::Failed(format!("cannot read {shown}: {e}")))?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(too_large(shown));
+    }
     String::from_utf8(bytes)
         .map_err(|_| ToolError::Failed(format!("{shown} is not valid UTF-8 text")))
 }
@@ -72,6 +97,13 @@ impl Tool for Diff {
             return Err(ToolError::InvalidInput(
                 "give exactly one of other_path and text".into(),
             ));
+        }
+        if input
+            .text
+            .as_ref()
+            .is_some_and(|t| t.len() as u64 > MAX_INPUT_BYTES)
+        {
+            return Err(too_large("text"));
         }
         let root = ctx.workspace_root.clone();
         tokio::task::spawn_blocking(move || {
@@ -141,6 +173,47 @@ mod tests {
         ] {
             let e = f.run(&Diff, input.clone()).await.unwrap_err().to_string();
             assert!(e.contains(want), "{input}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn special_files_and_huge_inputs_are_refused() {
+        let f = Fixture::new(&[("a.txt", "x\n")]);
+        let fifo = f.root().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let big = f.root().join("big.txt");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_INPUT_BYTES + 1)
+            .unwrap();
+        let huge_text = "x".repeat(MAX_INPUT_BYTES as usize + 1);
+        for (input, want) in [
+            (json!({"path": "pipe", "text": "x"}), "not a regular file"),
+            (
+                json!({"path": "a.txt", "other_path": "pipe"}),
+                "not a regular file",
+            ),
+            (json!({"path": "big.txt", "text": "x"}), "too large to diff"),
+            (
+                json!({"path": "a.txt", "other_path": "big.txt"}),
+                "too large to diff",
+            ),
+            (
+                json!({"path": "a.txt", "text": huge_text}),
+                "too large to diff",
+            ),
+        ] {
+            // a read of the FIFO would hang forever, so bound the whole call
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                f.run(&Diff, input.clone()),
+            )
+            .await
+            .expect("diff must not block");
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
         }
     }
 }

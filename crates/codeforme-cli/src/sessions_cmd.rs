@@ -2,6 +2,7 @@
 
 use crate::{SessionsArgs, UndoArgs};
 use anyhow::{Context, Result, bail};
+use codeforme_core::{clip, plural};
 use codeforme_tools::{SessionStore, SessionSummary, UndoAction, UndoPlan};
 use directories::ProjectDirs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -22,10 +23,7 @@ pub fn open_store() -> Result<SessionStore> {
 
 fn preview(prompt: &str) -> String {
     let one_line: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    match one_line.char_indices().nth(PROMPT_PREVIEW_CHARS) {
-        Some((i, _)) => format!("{}...", &one_line[..i]),
-        None => one_line,
-    }
+    clip(&one_line, PROMPT_PREVIEW_CHARS)
 }
 
 fn local_time(secs: u64) -> String {
@@ -54,7 +52,7 @@ pub fn format_sessions(list: &[SessionSummary]) -> String {
             local_time(s.meta.started_at),
             s.meta.workspace_root.display(),
             s.files_changed,
-            if s.files_changed == 1 { "" } else { "s" },
+            plural(s.files_changed),
             preview(&s.meta.prompt),
         ));
     }
@@ -73,7 +71,7 @@ pub fn format_plan(plan: &UndoPlan) -> String {
     let mut out = format!(
         "Undo {} turn{} of session {} ({}):\n",
         plan.turns.len(),
-        if plan.turns.len() == 1 { "" } else { "s" },
+        plural(plan.turns.len()),
         plan.meta.id,
         preview(&plan.meta.prompt)
     );
@@ -150,7 +148,7 @@ pub fn undo_with(
         out,
         "done: {} file{} restored, {} deleted, {} director{} removed",
         report.restored,
-        if report.restored == 1 { "" } else { "s" },
+        plural(report.restored),
         report.deleted,
         report.dirs_removed,
         if report.dirs_removed == 1 { "y" } else { "ies" }

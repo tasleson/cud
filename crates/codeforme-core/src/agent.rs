@@ -108,19 +108,22 @@ pub struct Agent {
     config: AgentConfig,
     usage: UsageTracker,
     cancel: CancellationToken,
-    gate: Option<Arc<dyn ToolGate>>,
+    gate: Arc<dyn ToolGate>,
     /// Server-reported prompt tokens of the latest request and how many messages it
     /// carried; the baseline for estimating the next request's input.
     last_reported: Option<(u64, usize)>,
 }
 
 impl Agent {
+    /// `gate` is consulted before every tool call (permissions) and at the start of each
+    /// batch of calls. It is required: pass [`crate::AllowAllGate`] to opt out explicitly.
     pub fn new(
         provider: Arc<dyn Provider>,
         tools: ToolRegistry,
         ctx: ToolContext,
         config: AgentConfig,
         usage: UsageTracker,
+        gate: Arc<dyn ToolGate>,
     ) -> Agent {
         Agent {
             provider,
@@ -129,7 +132,7 @@ impl Agent {
             config,
             usage,
             cancel: CancellationToken::new(),
-            gate: None,
+            gate,
             last_reported: None,
         }
     }
@@ -138,12 +141,6 @@ impl Agent {
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Agent {
         self.ctx.cancel = cancel.clone();
         self.cancel = cancel;
-        self
-    }
-
-    /// Consult `gate` before every tool call (permissions) and at each turn start.
-    pub fn with_gate(mut self, gate: Arc<dyn ToolGate>) -> Agent {
-        self.gate = Some(gate);
         self
     }
 
@@ -414,9 +411,7 @@ impl Agent {
                 input: c.input.clone().unwrap_or(Value::Null),
             });
         }
-        if let Some(gate) = &self.gate {
-            gate.begin_turn();
-        }
+        self.gate.begin_turn();
         let futs = calls.iter().map(|c| self.run_one(c));
         let results = futures::future::join_all(futs).await;
         calls
@@ -446,9 +441,7 @@ impl Agent {
         let Some(tool) = self.tools.get(&call.name) else {
             return (format!("unknown tool `{}`", call.name), true);
         };
-        if let Some(gate) = &self.gate
-            && let Err(msg) = gate.authorize(&call.name, &input, &self.ctx).await
-        {
+        if let Err(msg) = self.gate.authorize(&call.name, &input, &self.ctx).await {
             return (msg, true);
         }
         match tool.call(input, &self.ctx).await {

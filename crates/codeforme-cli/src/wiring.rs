@@ -17,9 +17,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Wiring {
     pub registry: ToolRegistry,
     pub gate: Arc<dyn ToolGate>,
-    /// Kept for tests that swap the permission gate over the same checkpoint store.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub checkpoints: Arc<Checkpoints>,
 }
 
 pub struct WiringOptions<'a> {
@@ -81,13 +78,9 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
     let policy = Policy::new(opts.permissions, opts.mode)?;
     let gate = Arc::new(CliGate {
         permissions: PermissionGate::new(policy, opts.prompter),
-        checkpoints: checkpoints.clone(),
-    });
-    Ok(Wiring {
-        registry,
-        gate,
         checkpoints,
-    })
+    });
+    Ok(Wiring { registry, gate })
 }
 
 /// Asks on the terminal (prompts go to stderr, answers come from stdin).
@@ -208,11 +201,11 @@ impl Prompter for TtyPrompter {
 mod tests {
     use super::*;
     use codeforme_core::{Agent, AgentConfig, ContentBlock, FinishReason, Message};
-    use codeforme_perm::UnavailablePrompter;
     use codeforme_providers::MockProvider;
     use codeforme_tools::SessionStore;
     use codeforme_usage::{PricingTable, TokenUsage, UsageTracker};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn answers_and_questions() {
@@ -321,8 +314,23 @@ mod tests {
             ToolContext::new(ws),
             AgentConfig::new("claude-opus-5-5", "sys"),
             UsageTracker::new("t", PricingTable::builtin()),
+            gate,
         )
-        .with_gate(gate)
+    }
+
+    /// Nobody can be asked until `approve` is set, then everything is approved: stands in
+    /// for re-running the same session with `--yes`.
+    struct Switch(AtomicBool);
+
+    #[async_trait]
+    impl Prompter for Switch {
+        async fn ask(&self, _: &Request, _: Option<&str>, _: &CancellationToken) -> Answer {
+            if self.0.load(Ordering::SeqCst) {
+                Answer::Yes
+            } else {
+                Answer::Unavailable
+            }
+        }
     }
 
     fn results(m: &Message) -> Vec<(String, bool)> {
@@ -347,6 +355,7 @@ mod tests {
         std::fs::create_dir(&ws).unwrap();
         std::fs::write(ws.join("hello.txt"), "hello world\n").unwrap();
         let sessions = dir.path().join("sessions");
+        let switch = Arc::new(Switch(AtomicBool::new(false)));
         let w = wire(WiringOptions {
             workspace_root: &ws,
             sessions_dir: sessions.clone(),
@@ -357,7 +366,7 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
-            prompter: Arc::new(UnavailablePrompter),
+            prompter: switch.clone(),
         })
         .unwrap();
 
@@ -399,18 +408,12 @@ mod tests {
             "hello world\n"
         );
 
-        // Phase 2: same session and read history, but --yes semantics.
-        let yes: Arc<dyn ToolGate> = Arc::new(CliGate {
-            permissions: PermissionGate::new(
-                Policy::new(PermissionsConfig::default(), Mode::AutoYes).unwrap(),
-                Arc::new(UnavailablePrompter),
-            ),
-            checkpoints: w.checkpoints.clone(),
-        });
+        // Phase 2: same session and read history, but now the prompt is approved.
+        switch.0.store(true, Ordering::SeqCst);
         let mut a = agent(
             &w,
             &ws,
-            yes,
+            w.gate.clone(),
             vec![
                 MockProvider::tool_turn(
                     &[

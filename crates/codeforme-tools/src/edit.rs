@@ -4,7 +4,7 @@ use crate::env::ToolEnv;
 use crate::fsutil::resolve_for_write;
 use crate::textfile::{TextFile, line_of, read_text, snippet};
 use async_trait::async_trait;
-use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
+use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -187,8 +187,8 @@ impl Tool for Edit {
                 .min(from + SNIPPET_MAX_LINES - 1);
             Ok(format!(
                 "Edited {shown}: {n} replacement{} (line{} {}).\n{}",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "" } else { "s" },
+                plural(n),
+                plural(n),
                 describe_lines(&a),
                 snippet(body, from, to)
             ))
@@ -259,8 +259,8 @@ impl Tool for MultiEdit {
                     "  edit {}: {} replacement{} (line{} {})",
                     i + 1,
                     a.lines.len(),
-                    if a.lines.len() == 1 { "" } else { "s" },
-                    if a.lines.len() == 1 { "" } else { "s" },
+                    plural(a.lines.len()),
+                    plural(a.lines.len()),
                     describe_lines(&a)
                 ));
             }

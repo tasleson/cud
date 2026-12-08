@@ -1,5 +1,6 @@
 //! Shared directory walking for the search tools.
 
+use crate::fsutil::TEMP_PREFIX;
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use std::path::Path;
@@ -29,7 +30,13 @@ pub(crate) fn builder(
         .require_git(false)
         .git_global(false)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != GIT_DIR);
+        .filter_entry(|e| {
+            e.file_name() != GIT_DIR
+                && !e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+        });
     if !overrides.is_empty() {
         let mut ob = OverrideBuilder::new(base);
         for g in overrides {
