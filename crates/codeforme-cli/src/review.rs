@@ -272,6 +272,7 @@ pub fn build_prompt(
         ),
     }
     p.push_str("- code_metrics on the changed source files.\n");
+    p.push_str("- find_risky_code, find_todos and spell_check on the changed files (use `path` or `include`).\n");
     if !lint_allowed {
         p.push_str(
             "- lint: not available in this review (it runs the project's own code and the review was not started with --lint). \
@@ -483,6 +484,7 @@ mod tests {
             "Do not run audit_dependencies: Cargo.lock did not change.",
             "find_duplicates",
             "code_metrics",
+            "- find_risky_code, find_todos and spell_check on the changed files",
             REVIEW_CHECKLIST,
             "blocker (must fix",
             "```review-summary\n{\"blocker\": 0, \"important\": 0, \"nit\": 0}\n```",

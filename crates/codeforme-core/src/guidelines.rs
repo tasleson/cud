@@ -32,7 +32,7 @@ Do not report style nits a formatter would fix, and do not invent findings.
 
 Correctness
 - Does the code do what the change is meant to do, including empty, huge and malformed inputs?
-- Are errors handled and reported with a message the user can act on, with no unwrap/expect on fallible input?
+- Are errors handled and reported with a message the user can act on, with no unwrap/expect on fallible input? Find them with find_risky_code.
 - Are there race conditions, resource leaks, or off-by-one errors in the new code?
 - Do the project's linters pass on the changed files? Check with lint.
 
@@ -47,13 +47,15 @@ KISS
 YAGNI
 - Does the change add options, parameters, traits or code paths nobody asked for?
 - Is there dead code, a commented-out block or an unused dependency?
+- Does the change leave TODO, FIXME or HACK markers behind, or are old ones now done? Check with find_todos.
+- Are names, comments and strings spelled correctly? Check with spell_check.
 
 Rust API guidelines (Rust code)
 - Names follow convention (as_/to_/into_, getters without get_, iter/iter_mut/into_iter).
 - Public types implement the expected common traits (Debug, Clone, PartialEq, Default, Display and Error for errors).
 - Arguments are generic or borrowed where that avoids needless allocation; return types are concrete.
 - Public items are documented, and fallible functions return Result with a meaningful error type.
-- unsafe is justified by a comment stating the invariant, and is as small as possible.
+- unsafe is justified by a comment stating the invariant, and is as small as possible. List it with find_risky_code.
 
 Secure coding (OWASP)
 - Input validation: is all external input (arguments, files, network, environment) validated for type, length and range?
@@ -85,6 +87,9 @@ mod tests {
             "Secrets",
             "Deserialization",
             "Input validation",
+            "find_risky_code",
+            "find_todos",
+            "spell_check",
         ] {
             assert!(REVIEW_CHECKLIST.contains(topic), "checklist: {topic}");
         }
