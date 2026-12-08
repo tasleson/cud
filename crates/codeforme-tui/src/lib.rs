@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod markdown;
+pub mod render;
 pub mod status;
 
 pub use ratatui;

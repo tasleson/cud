@@ -37,6 +37,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         provider: args.provider.clone(),
         model: args.model.clone(),
         effort: args.effort,
+        provider_override: None,
     };
     let resume = Resume::from_flags(args.continue_latest, args.resume.as_deref());
     let prepared = prepare(&config, &requested, &resume)?;

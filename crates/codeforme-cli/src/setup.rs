@@ -43,6 +43,9 @@ Working rules:
 - If a call is refused with \"permission denied\", do not repeat it; explain what you wanted to do or take another approach.
 - Verify your changes (build or run tests) when that is practical, and report what you did briefly.";
 
+/// Model name reported by the scripted test provider (a priced one, so costs show).
+const MOCK_MODEL: &str = "claude-opus-5-5";
+
 /// Which session a run starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resume {
@@ -72,11 +75,13 @@ pub struct Choice {
 
 /// Command line and config settings that decide the [`Choice`]. For a resumed session the
 /// ones left unset fall back to what the session last used.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Requested {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    /// Use this provider instead of looking one up (the scripted test provider).
+    pub provider_override: Option<Arc<dyn Provider>>,
 }
 
 pub fn choose(
@@ -91,6 +96,17 @@ pub fn choose(
             None => config.effort()?.unwrap_or(Effort::High),
         },
     };
+    if let Some(p) = &requested.provider_override {
+        return Ok(Choice {
+            provider_name: p.name().to_string(),
+            provider: p.clone(),
+            model: requested
+                .model
+                .clone()
+                .unwrap_or_else(|| MOCK_MODEL.to_string()),
+            effort,
+        });
+    }
     let prev_provider = previous.and_then(|m| m.provider.as_deref());
     let provider_name = requested.provider.as_deref().or(prev_provider);
     let resolved = resolve_provider(config, provider_name, effort)?;

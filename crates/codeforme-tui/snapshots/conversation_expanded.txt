@@ -1,0 +1,24 @@
+
+✻ look at the file
+  then edit
+
+▾ read_file src/lib.rs ✓
+  1    fn greeting() {}
+▾ edit src/lib.rs ✓
+  - Hello
+  + Howdy
+  edited
+Done
+
+I changed greeting to Howdy:
+
+• one
+• two
+
+fn x() {}
+┌ Enter sends | Alt+Enter newline | /help ─────────────────────────────────────┐
+│ Ask codeforme to work on this directory...                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ready │ anthropic/claude-opus-5-5 | high │ ctx 4,600/1,000,000 0%
+ in 1,200 | cw 0 | cr 3,400 | out 150 | hit 73.9% │ cost $0.00848
+ budget $4.99152 left

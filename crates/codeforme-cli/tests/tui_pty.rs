@@ -1,0 +1,212 @@
+//! End-to-end tests of the TUI: the real binary on a pseudo terminal.
+//!
+//! Ignored by default because they need a PTY and take a few seconds:
+//!
+//! ```text
+//! cargo test -p codeforme-cli --test tui_pty -- --ignored --nocapture
+//! ```
+//!
+//! The scripted provider (`--mock-script`) stands in for a model. A second test drives a
+//! real server and only runs when `CODEFORME_PTY_LIVE_CONFIG` names a config file (and
+//! `CODEFORME_PTY_LIVE_ARGS` the `chat` arguments, e.g. `--provider lm --model m`).
+
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ROWS: u16 = 24;
+const COLS: u16 = 80;
+const CTRL_D: u8 = 0x04;
+/// Escape sequences a TUI must send on the way out.
+const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
+const SHOW_CURSOR: &str = "\x1b[?25h";
+const MOUSE_OFF: &str = "\x1b[?1000l";
+const PASTE_OFF: &str = "\x1b[?2004l";
+
+struct Tui {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Tui {
+    /// Start `codeforme <args>` followed by `stty -a` (which reports the terminal mode
+    /// once the TUI has exited) in a fresh data/config/state directory.
+    fn start(args: &[&str], config: Option<&Path>, workspace: &Path, home: &Path) -> Tui {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open a pty");
+        let exe = env!("CARGO_BIN_EXE_codeforme");
+        let mut cmd = CommandBuilder::new("sh");
+        let config_arg = config.map_or(String::new(), |c| format!("--config '{}'", c.display()));
+        cmd.args([
+            "-c",
+            &format!(
+                "'{exe}' {config_arg} {}; echo EXIT=$?; stty -a",
+                args.join(" ")
+            ),
+        ]);
+        cmd.cwd(workspace);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("XDG_DATA_HOME", home.join("data"));
+        cmd.env("XDG_STATE_HOME", home.join("state"));
+        cmd.env("XDG_CONFIG_HOME", home.join("config"));
+        let child = pty.slave.spawn_command(cmd).expect("spawn codeforme");
+        let mut reader = pty.master.try_clone_reader().expect("pty reader");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            std::num::NonZero::new(ROWS).unwrap(),
+            std::num::NonZero::new(COLS).unwrap(),
+            0,
+        )));
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let (s, r) = (screen.clone(), raw.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                s.lock().unwrap().process(&buf[..n]);
+                r.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        // keep the master alive for as long as the test runs
+        std::mem::forget(pty.master);
+        Tui {
+            child,
+            writer,
+            screen,
+            raw,
+        }
+    }
+
+    fn contents(&self) -> String {
+        self.screen.lock().unwrap().screen().contents()
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn wait_for(&self, what: &str, timeout: Duration) -> String {
+        let end = Instant::now() + timeout;
+        loop {
+            let c = self.contents();
+            if c.contains(what) {
+                return c;
+            }
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for {what:?}; screen:\n{c}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// After the TUI exited: the terminal was handed back in a sane state.
+fn assert_restored(tui: &Tui, exit: &str) {
+    let screen = tui.wait_for("EXIT=", Duration::from_secs(10));
+    assert!(screen.contains(exit), "unexpected exit status:\n{screen}");
+    let screen = tui.wait_for("icanon", Duration::from_secs(10));
+    let modes: Vec<&str> = screen.split_whitespace().collect();
+    for flag in ["icanon", "echo", "isig"] {
+        assert!(
+            modes.contains(&flag),
+            "{flag} was not restored (stty -a):\n{screen}"
+        );
+    }
+    let raw = String::from_utf8_lossy(&tui.raw.lock().unwrap()).to_string();
+    for seq in [LEAVE_ALT_SCREEN, SHOW_CURSOR, MOUSE_OFF, PASTE_OFF] {
+        assert!(raw.contains(seq), "missing {seq:?} on exit");
+    }
+}
+
+#[test]
+#[ignore = "needs a pty"]
+fn types_a_prompt_gets_a_scripted_answer_and_restores_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"text": "Hello from the **mock** model"}]"#).unwrap();
+    let mut tui = Tui::start(
+        &["chat", "--mock-script", script.to_str().unwrap()],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    let screen = tui.wait_for("ready", Duration::from_secs(20));
+    assert!(screen.contains("Enter sends"), "{screen}");
+    tui.send(b"say hi");
+    tui.wait_for("say hi", Duration::from_secs(5));
+    tui.send(b"\r");
+    let screen = tui.wait_for("Hello from the mock model", Duration::from_secs(10));
+    assert!(screen.contains("say hi"), "{screen}");
+    // the status bar counts the request (120 input, 30 output tokens in the script)
+    let screen = tui.wait_for("in 120", Duration::from_secs(5));
+    assert!(screen.contains("out 30"), "{screen}");
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
+#[test]
+#[ignore = "needs a pty"]
+fn ctrl_c_on_an_empty_prompt_quits() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, "[]").unwrap();
+    let mut tui = Tui::start(
+        &["chat", "--mock-script", script.to_str().unwrap()],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(&[0x03]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
+/// One short prompt against a real OpenAI-compatible server.
+#[test]
+#[ignore = "needs a pty and a live server"]
+fn live_one_prompt() {
+    let (Some(config), Some(args)) = (
+        std::env::var_os("CODEFORME_PTY_LIVE_CONFIG"),
+        std::env::var("CODEFORME_PTY_LIVE_ARGS").ok(),
+    ) else {
+        eprintln!("skipping: CODEFORME_PTY_LIVE_CONFIG / CODEFORME_PTY_LIVE_ARGS not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut tui = Tui::start(
+        &["chat", "-y", &args],
+        Some(Path::new(&config)),
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"Reply with exactly the word: pong");
+    tui.send(b"\r");
+    let screen = tui.wait_for("ctx ", Duration::from_secs(240));
+    println!("{screen}");
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}

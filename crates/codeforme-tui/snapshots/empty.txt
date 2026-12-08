@@ -1,0 +1,24 @@
+codeforme
+Type a request and press Enter. /help lists the commands, Ctrl-D quits.
+Ctrl-T shows thinking, Ctrl-O expands tool results, PageUp/PageDown scroll.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+┌ Enter sends | Alt+Enter newline | /help ─────────────────────────────────────┐
+│ Ask codeforme to work on this directory...                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ready │ anthropic/claude-opus-5-5 | high
+ in 0 | cw 0 | cr 0 | out 0 | hit 0.0% │ cost $0.0000 │ budget $5.0000 left

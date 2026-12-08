@@ -138,7 +138,7 @@ pub struct Agent {
 }
 
 /// Callback for messages appended to the conversation by [`Agent::run`].
-pub type MessageSink = Box<dyn FnMut(&Message) + Send>;
+pub type MessageSink = Box<dyn FnMut(&Message) + Send + Sync>;
 
 /// Content of the synthetic result for a tool call that was cut short by cancellation.
 pub const INTERRUPTED_RESULT: &str =

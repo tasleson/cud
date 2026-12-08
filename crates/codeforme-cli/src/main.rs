@@ -1,10 +1,13 @@
 //! codeforme: an agentic coding CLI.
 
+mod chat;
 mod config;
+mod mock_script;
 mod report;
 mod run;
 mod sessions_cmd;
 mod setup;
+mod terminal;
 mod usage_cmd;
 mod wiring;
 
@@ -29,13 +32,15 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the agent on a prompt.
+    /// Run the agent on a prompt and print the result (no terminal UI).
     Run(RunArgs),
+    /// Interactive terminal UI (also what plain `codeforme` starts).
+    Chat(ChatArgs),
     /// Show recorded token usage and cost.
     Usage(UsageArgs),
     /// List recent sessions with the files they changed.
@@ -110,6 +115,39 @@ pub struct RunArgs {
     pub resume: Option<String>,
 }
 
+#[derive(clap::Args, Default)]
+pub struct ChatArgs {
+    /// Provider: anthropic, openai, or a name from [providers.<name>] in the config.
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Reasoning effort (Anthropic).
+    #[arg(long, value_parser = effort_parser())]
+    pub effort: Option<Effort>,
+    /// Stop before starting a request once spend reaches this many USD.
+    #[arg(long, value_name = "USD")]
+    pub budget: Option<f64>,
+    /// Cap on output tokens per request.
+    #[arg(long, value_name = "N")]
+    pub max_tokens: Option<u32>,
+    /// Approve every tool call that would ask (hard denies still apply).
+    #[arg(short = 'y', long, conflicts_with = "read_only")]
+    pub yes: bool,
+    /// Refuse all write tools and the shell.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Continue the most recent session of this workspace.
+    #[arg(long = "continue", conflicts_with = "resume")]
+    pub continue_latest: bool,
+    /// Continue the session with this id (see `codeforme sessions`).
+    #[arg(long, value_name = "ID")]
+    pub resume: Option<String>,
+    /// Answer from a scripted provider instead of a model (tests only).
+    #[arg(long, hide = true, value_name = "FILE")]
+    pub mock_script: Option<PathBuf>,
+}
+
 #[derive(clap::Args)]
 pub struct UsageArgs {
     /// Today's usage (default).
@@ -125,7 +163,9 @@ fn effort_parser() -> impl clap::builder::TypedValueParser<Value = Effort> {
     PossibleValuesParser::new(Effort::ALL).map(|s| s.parse::<Effort>().expect("validated by clap"))
 }
 
-fn init_logging(verbosity: u8) {
+const TUI_LOG_FILE: &str = "tui.log";
+
+fn init_logging(verbosity: u8, tui: bool) {
     let default = match verbosity {
         0 => "warn",
         1 => "info",
@@ -133,20 +173,69 @@ fn init_logging(verbosity: u8) {
         _ => "trace",
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+    if !tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+        return;
+    }
+    // Anything written to stderr would land in the middle of the screen. Log to a file when
+    // asked to (-v or RUST_LOG), otherwise not at all.
+    if verbosity == 0 && std::env::var_os("RUST_LOG").is_none() {
+        return;
+    }
+    let path = directories::ProjectDirs::from("", "", "codeforme").map(|d| {
+        d.state_dir()
+            .unwrap_or_else(|| d.data_dir())
+            .join(TUI_LOG_FILE)
+    });
+    let file = path.and_then(|p| {
+        std::fs::create_dir_all(p.parent()?).ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    });
+    if let Some(file) = file {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init();
+    }
+}
+
+/// What to run: with no subcommand, the TUI on a terminal and help otherwise.
+fn effective_command(command: Option<Command>) -> Result<Command, ExitCode> {
+    match command {
+        Some(c) => Ok(c),
+        None if chat::is_interactive() => Ok(Command::Chat(ChatArgs::default())),
+        None => {
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            eprintln!(
+                "\n\nNo terminal to run the interactive UI on. For scripts use: codeforme run -p \"<prompt>\""
+            );
+            Err(ExitCode::from(2))
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_logging(cli.log_level);
+    let command = match effective_command(cli.command) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    // The TUI owns the screen: log to a file (if asked) instead of stderr.
+    init_logging(cli.log_level, matches!(command, Command::Chat(_)));
     let result: Result<ExitCode> = async {
         let config = config::Config::load(cli.config.as_deref())?;
-        match cli.command {
+        match command {
             Command::Run(args) => run::run(config, args).await,
+            Command::Chat(args) => chat::chat(config, args).await,
             Command::Usage(args) => usage_cmd::usage(&args).map(|()| ExitCode::SUCCESS),
             Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),
             Command::Undo(args) => sessions_cmd::undo(&args).map(|()| ExitCode::SUCCESS),

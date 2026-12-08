@@ -1,0 +1,677 @@
+//! Drawing the [`App`] on a ratatui frame. Reads state only; the one thing it reports back
+//! is how many transcript lines there were, so scrolling can stay in range.
+
+use crate::app::{
+    App, Entry, Modal, Notice, NoticeLevel, PermissionPrompt, SPINNER_FRAMES, ToolEntry,
+    ViewMetrics,
+};
+use crate::markdown::{self, STYLE_DIM, hard_split, wrap_plain};
+use crate::status::Level;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+pub const STYLE_USER: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+pub const STYLE_THINKING: Style = Style::new()
+    .fg(Color::DarkGray)
+    .add_modifier(Modifier::ITALIC);
+pub const STYLE_TOOL: Style = Style::new().fg(Color::Magenta);
+pub const STYLE_OK: Style = Style::new().fg(Color::Green);
+pub const STYLE_ERR: Style = Style::new().fg(Color::Red);
+pub const STYLE_WARN: Style = Style::new().fg(Color::Yellow);
+pub const STYLE_ADD: Style = Style::new().fg(Color::Green);
+pub const STYLE_DEL: Style = Style::new().fg(Color::Red);
+pub const STYLE_STATUS: Style = Style::new().bg(Color::Indexed(236)).fg(Color::Indexed(252));
+pub const STYLE_STATUS_WARN: Style = Style::new()
+    .bg(Color::Indexed(236))
+    .fg(Color::Yellow)
+    .add_modifier(Modifier::BOLD);
+pub const STYLE_BUSY: Style = Style::new()
+    .bg(Color::Indexed(236))
+    .fg(Color::Cyan)
+    .add_modifier(Modifier::BOLD);
+
+const INPUT_MAX_ROWS: u16 = 8;
+const STATUS_MAX_ROWS: usize = 3;
+const TOOL_RESULT_MAX_LINES: usize = 20;
+const MODAL_MAX_WIDTH: u16 = 84;
+const SEPARATOR: &str = " \u{2502} ";
+pub const INPUT_TITLE: &str = " Enter sends | Alt+Enter newline | /help ";
+pub const PLACEHOLDER: &str = "Ask codeforme to work on this directory...";
+const WELCOME: [&str; 3] = [
+    "codeforme",
+    "Type a request and press Enter. /help lists the commands, Ctrl-D quits.",
+    "Ctrl-T shows thinking, Ctrl-O expands tool results, PageUp/PageDown scroll.",
+];
+
+/// Make model- or tool-supplied text safe to put on the screen: control characters
+/// (escape sequences!) and bidi overrides are shown as `\xNN`; `\n` stays and a tab
+/// becomes spaces.
+pub fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn prefixed(prefix: &str, style: Style, text: &str, width: usize) -> Vec<Line<'static>> {
+    let pw = prefix.width();
+    let body = wrap_plain(
+        &sanitize(text),
+        Style::new(),
+        width.saturating_sub(pw).max(1),
+    );
+    body.into_iter()
+        .enumerate()
+        .map(|(i, mut line)| {
+            let lead = if i == 0 {
+                Span::styled(prefix.to_string(), style)
+            } else {
+                Span::raw(" ".repeat(pw))
+            };
+            line.spans.insert(0, lead);
+            line
+        })
+        .collect()
+}
+
+/// One diff-ish line, colored by its first character.
+fn diff_line(text: &str, width: usize) -> Line<'static> {
+    let style = match text.chars().next() {
+        Some('+') => STYLE_ADD,
+        Some('-') => STYLE_DEL,
+        _ => STYLE_DIM,
+    };
+    let clipped = hard_split(&sanitize(text), width.max(1))
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    Line::from(Span::styled(clipped, style))
+}
+
+fn tool_lines(t: &ToolEntry, expanded: bool, width: usize) -> Vec<Line<'static>> {
+    let (mark, mark_style) = match &t.result {
+        None => ("\u{2026}", STYLE_DIM),
+        Some((false, _)) => ("\u{2713}", STYLE_OK),
+        Some((true, _)) => ("\u{2717}", STYLE_ERR),
+    };
+    let arrow = if expanded { "\u{25be} " } else { "\u{25b8} " };
+    let summary = hard_split(&sanitize(&t.summary), width.saturating_sub(4).max(1))
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mut lines = vec![Line::from(vec![
+        Span::styled(arrow, STYLE_TOOL),
+        Span::styled(summary, STYLE_TOOL),
+        Span::raw(" "),
+        Span::styled(mark, mark_style),
+    ])];
+    if !expanded {
+        return lines;
+    }
+    let indent = |mut l: Line<'static>| {
+        l.spans.insert(0, Span::raw("  "));
+        l
+    };
+    if let Some(p) = &t.preview {
+        lines.extend(
+            p.lines()
+                .map(|l| indent(diff_line(l, width.saturating_sub(2)))),
+        );
+    }
+    if let Some((is_error, content)) = &t.result {
+        let style = if *is_error { STYLE_ERR } else { STYLE_DIM };
+        let text = sanitize(content);
+        let all: Vec<&str> = text.lines().collect();
+        for l in all.iter().take(TOOL_RESULT_MAX_LINES) {
+            for piece in hard_split(l, width.saturating_sub(2).max(1)) {
+                lines.push(indent(Line::from(Span::styled(piece, style))));
+            }
+        }
+        if all.len() > TOOL_RESULT_MAX_LINES {
+            lines.push(indent(Line::from(Span::styled(
+                format!("... {} more lines", all.len() - TOOL_RESULT_MAX_LINES),
+                STYLE_DIM,
+            ))));
+        }
+    }
+    lines
+}
+
+fn notice_lines(n: &Notice, width: usize) -> Vec<Line<'static>> {
+    let (mark, style) = match n.level {
+        NoticeLevel::Info => ("", STYLE_DIM),
+        NoticeLevel::Warning => ("\u{26a0} ", STYLE_WARN),
+        NoticeLevel::Error => ("\u{2717} ", STYLE_ERR),
+    };
+    let mut out = Vec::new();
+    for (i, raw) in sanitize(&n.text).lines().enumerate() {
+        let lead = if i == 0 { mark } else { "  " };
+        let room = width.saturating_sub(lead.width()).max(1);
+        for (j, piece) in hard_split(raw, room).into_iter().enumerate() {
+            let lead = if i == 0 && j == 0 {
+                mark
+            } else if mark.is_empty() {
+                ""
+            } else {
+                "  "
+            };
+            out.push(Line::from(vec![
+                Span::styled(lead.to_string(), style),
+                Span::styled(piece, style),
+            ]));
+        }
+    }
+    out
+}
+
+/// The whole transcript as wrapped lines.
+pub fn transcript_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let w = usize::from(width).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.entries.is_empty() {
+        for (i, l) in WELCOME.iter().enumerate() {
+            let style = if i == 0 { STYLE_USER } else { STYLE_DIM };
+            lines.push(Line::from(Span::styled((*l).to_string(), style)));
+        }
+        return lines;
+    }
+    for entry in &app.entries {
+        match entry {
+            Entry::User(text) => {
+                lines.extend(prefixed("\u{276f} ", STYLE_USER, text, w));
+                lines.push(Line::default());
+            }
+            Entry::Assistant(text) => {
+                lines.extend(markdown::render(&sanitize(text), width));
+                lines.push(Line::default());
+            }
+            Entry::Thinking(text) if app.show_thinking => {
+                lines.extend(
+                    prefixed("\u{273b} ", STYLE_THINKING, text.trim(), w)
+                        .into_iter()
+                        .map(|l| {
+                            Line::from(
+                                l.spans
+                                    .into_iter()
+                                    .map(|s| Span::styled(s.content, STYLE_THINKING))
+                                    .collect::<Vec<_>>(),
+                            )
+                        }),
+                );
+                lines.push(Line::default());
+            }
+            Entry::Thinking(text) => {
+                let n = text.lines().count().max(1);
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "\u{273b} thinking ({n} line{}, Ctrl-T to show)",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    STYLE_THINKING,
+                )));
+            }
+            Entry::Tool(t) => lines.extend(tool_lines(t, app.expand_tools, w)),
+            Entry::Notice(n) => lines.extend(notice_lines(n, w)),
+        }
+    }
+    while lines.last().is_some_and(|l| l.spans.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+fn fit(text: &str, width: usize) -> String {
+    hard_split(text, width.max(1))
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// The status bar: busy state, model, context, tokens, cost, today and budget, flowed
+/// over as many rows as the width needs (at most [`STATUS_MAX_ROWS`]), each padded to
+/// `width`.
+pub fn status_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let w = usize::from(width);
+    let st = &app.status;
+    let mut segments: Vec<(String, Style)> = Vec::new();
+    segments.push(match app.busy_label() {
+        Some(label) => (
+            format!(
+                "{} {label}",
+                SPINNER_FRAMES[app.spinner % SPINNER_FRAMES.len()]
+            ),
+            STYLE_BUSY,
+        ),
+        None => ("ready".into(), STYLE_STATUS),
+    });
+    segments.push((st.model_text(), STYLE_STATUS));
+    if let Some((text, level)) = st.context_text() {
+        let style = if level == Level::Warning {
+            STYLE_STATUS_WARN
+        } else {
+            STYLE_STATUS
+        };
+        segments.push((text, style));
+    }
+    segments.push((st.tokens_text(), STYLE_STATUS));
+    segments.push((format!("cost {}", st.cost_text()), STYLE_STATUS));
+    if let Some(today) = st.today_text() {
+        segments.push((format!("today {today}"), STYLE_STATUS));
+    }
+    if let Some(b) = st.budget_text() {
+        segments.push((b, STYLE_STATUS));
+    }
+
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(" ", STYLE_STATUS)]];
+    let mut used = 1usize;
+    for (text, style) in segments {
+        let seg_w = text.width();
+        let row = rows.last_mut().expect("a row");
+        let first = row.len() == 1;
+        if !first && used + SEPARATOR.width() + seg_w > w {
+            rows.push(vec![Span::styled(" ", STYLE_STATUS)]);
+            used = 1;
+        } else if !first {
+            row.push(Span::styled(SEPARATOR, STYLE_STATUS));
+            used += SEPARATOR.width();
+        }
+        let room = w.saturating_sub(used);
+        let text = if seg_w > room { fit(&text, room) } else { text };
+        used += text.width();
+        rows.last_mut()
+            .expect("a row")
+            .push(Span::styled(text, style));
+    }
+    rows.into_iter()
+        .take(STATUS_MAX_ROWS)
+        .map(|mut spans| {
+            let used: usize = spans.iter().map(|s| s.content.width()).sum();
+            spans.push(Span::styled(
+                " ".repeat(w.saturating_sub(used)),
+                STYLE_STATUS,
+            ));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn input_rows(app: &App, width: u16) -> u16 {
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let rows: usize = app
+        .input
+        .lines()
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner))
+        .sum();
+    u16::try_from(rows)
+        .unwrap_or(INPUT_MAX_ROWS)
+        .clamp(1, INPUT_MAX_ROWS)
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let status_rows = status_lines(app, area.width);
+    let status_h = u16::try_from(status_rows.len()).unwrap_or(1);
+    let input_h = input_rows(app, area.width) + 2;
+    let [main, input, status] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(input_h.min(area.height.saturating_sub(status_h + 1))),
+        Constraint::Length(status_h.min(area.height)),
+    ])
+    .areas(area);
+
+    draw_transcript(frame, app, main);
+    draw_input(frame, app, input);
+    frame.render_widget(Paragraph::new(status_rows), status);
+    if let Some(Modal::Permission { prompt, scroll }) = &app.modal {
+        draw_permission(frame, prompt, *scroll, area);
+    }
+}
+
+fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = transcript_lines(app, area.width);
+    let height = usize::from(area.height);
+    app.view.set(ViewMetrics {
+        total_lines: lines.len(),
+        height,
+    });
+    let max_top = lines.len().saturating_sub(height);
+    let top = app.scroll_top.map_or(max_top, |t| t.min(max_top));
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), area);
+    if top < max_top && area.height > 0 {
+        let hint = format!(" {} more lines below (PageDown) ", max_top - top);
+        let w = u16::try_from(hint.width())
+            .unwrap_or(area.width)
+            .min(area.width);
+        let r = Rect::new(area.right() - w, area.bottom() - 1, w, 1);
+        frame.render_widget(Paragraph::new(Span::styled(hint, STYLE_STATUS)), r);
+    }
+}
+
+fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
+    let mut input = app.input.clone();
+    input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(INPUT_TITLE)
+            .border_style(if app.is_busy() {
+                STYLE_DIM
+            } else {
+                Style::new()
+            }),
+    );
+    input.set_placeholder_text(PLACEHOLDER);
+    frame.render_widget(&input, area);
+}
+
+fn modal_rect(area: Rect, want_h: u16) -> Rect {
+    let w = area.width.saturating_sub(4).clamp(1, MODAL_MAX_WIDTH);
+    let h = want_h.min(area.height.saturating_sub(2)).max(1);
+    Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w.min(area.width),
+        h.min(area.height),
+    )
+}
+
+/// The lines of a permission question's body.
+pub fn permission_lines(p: &PermissionPrompt, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for l in wrap_plain(&sanitize(&p.summary), STYLE_USER.fg(Color::White), width) {
+        lines.push(l);
+    }
+    match &p.always {
+        Some(scope) => {
+            lines.extend(wrap_plain(
+                &format!(
+                    "[a]lways would allow, for this session: {}",
+                    sanitize(scope)
+                ),
+                STYLE_WARN,
+                width,
+            ));
+        }
+        None => lines.push(Line::from(Span::styled(
+            "\"always\" is not offered for this call",
+            STYLE_DIM,
+        ))),
+    }
+    lines.push(Line::default());
+    if let Some(preview) = &p.preview {
+        lines.extend(preview.lines().map(|l| diff_line(l, width)));
+    }
+    lines
+}
+
+fn draw_permission(frame: &mut Frame, p: &PermissionPrompt, scroll: usize, area: Rect) {
+    let width = usize::from(area.width.saturating_sub(4).min(MODAL_MAX_WIDTH)).saturating_sub(2);
+    let body = permission_lines(p, width);
+    let rect = modal_rect(area, u16::try_from(body.len() + 2).unwrap_or(u16::MAX));
+    frame.render_widget(Clear, rect);
+    let title = format!(" Allow {}? ", sanitize(&p.tool));
+    let keys = if p.always.is_some() {
+        " y yes | n no | a always | Esc deny | arrows scroll "
+    } else {
+        " y yes | n no | Esc deny | arrows scroll "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(STYLE_WARN)
+        .title(title)
+        .title_bottom(keys);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let max_top = body.len().saturating_sub(usize::from(inner.height));
+    let top = scroll.min(max_top);
+    let visible: Vec<Line<'static>> = body
+        .into_iter()
+        .skip(top)
+        .take(usize::from(inner.height))
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Event, Modal};
+    use crate::status::Status;
+    use codeforme_core::AgentEvent;
+    use codeforme_usage::{Cost, PricingTable, RequestRecord, TokenUsage};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    const W: u16 = 80;
+    const H: u16 = 24;
+
+    fn app() -> App {
+        App::new(
+            Status::new(
+                "anthropic",
+                "claude-opus-5-5",
+                "high",
+                PricingTable::builtin(),
+                Some(Cost::from_usd(5.0)),
+                None,
+            ),
+            PathBuf::from("/ws"),
+        )
+    }
+
+    fn draw_app(app: &App) -> Buffer {
+        let mut t = Terminal::new(TestBackend::new(W, H)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        t.backend().buffer().clone()
+    }
+
+    fn rows(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn screen(app: &App) -> String {
+        rows(&draw_app(app)).join("\n")
+    }
+
+    fn request(usage: TokenUsage) -> Event {
+        Event::Agent(AgentEvent::Request {
+            record: RequestRecord {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                usage,
+                cost: PricingTable::builtin().cost("claude-opus-5-5", &usage),
+            },
+        })
+    }
+
+    /// Compare with `snapshots/<name>.txt`; run with `UPDATE_SNAPSHOTS=1` to rewrite it.
+    fn assert_snapshot(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("snapshots")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{actual}\n")).unwrap();
+        }
+        let want = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing snapshot {}: {e}", path.display()));
+        assert_eq!(
+            actual,
+            want.trim_end_matches('\n'),
+            "snapshot {name} differs (UPDATE_SNAPSHOTS=1 rewrites it)"
+        );
+    }
+
+    fn conversation() -> App {
+        let mut app = app();
+        app.entries.push(Entry::User("fix the greeting".into()));
+        app.update(Event::Agent(AgentEvent::Thinking {
+            text: "look at the file\nthen edit".into(),
+        }));
+        app.update(Event::Agent(AgentEvent::ToolCall {
+            id: "1".into(),
+            name: "read_file".into(),
+            input: json!({"path": "src/lib.rs"}),
+        }));
+        app.update(Event::Agent(AgentEvent::ToolResult {
+            id: "1".into(),
+            name: "read_file".into(),
+            is_error: false,
+            content: "1\tfn greeting() {}".into(),
+        }));
+        app.update(Event::Agent(AgentEvent::ToolCall {
+            id: "2".into(),
+            name: "edit".into(),
+            input: json!({"path": "src/lib.rs", "old_string": "Hello", "new_string": "Howdy"}),
+        }));
+        app.update(Event::Agent(AgentEvent::ToolResult {
+            id: "2".into(),
+            name: "edit".into(),
+            is_error: false,
+            content: "edited".into(),
+        }));
+        app.update(Event::Agent(AgentEvent::Text {
+            text: "# Done\n\nI changed **greeting** to `Howdy`:\n\n- one\n- two\n\n```rust\nfn x() {}\n```"
+                .into(),
+        }));
+        app.update(request(TokenUsage {
+            input: 1200,
+            cache_read: 3400,
+            output: 150,
+            ..Default::default()
+        }));
+        app
+    }
+
+    #[test]
+    fn empty_screen() {
+        assert_snapshot("empty", &screen(&app()));
+    }
+
+    #[test]
+    fn conversation_with_markdown_and_a_tool_call() {
+        let mut app = conversation();
+        assert_snapshot("conversation", &screen(&app));
+        // expanded: results, the edit as a colored diff, and the thinking text
+        app.expand_tools = true;
+        app.show_thinking = true;
+        let buf = draw_app(&app);
+        assert_snapshot("conversation_expanded", &rows(&buf).join("\n"));
+        let find = |text: &str| {
+            let row = rows(&buf).iter().position(|r| r.contains(text)).unwrap();
+            let col = rows(&buf)[row].find(text).unwrap();
+            buf[(col as u16, row as u16)].style().fg
+        };
+        assert_eq!(find("- Hello"), Some(Color::Red));
+        assert_eq!(find("+ Howdy"), Some(Color::Green));
+    }
+
+    #[test]
+    fn permission_modal() {
+        let mut app = conversation();
+        app.update(Event::Permission(PermissionPrompt {
+            id: 1,
+            tool: "bash".into(),
+            summary: "bash: cargo test --workspace".into(),
+            preview: Some("- old line\n+ new line".into()),
+            always: Some("`bash` commands starting with `cargo test`".into()),
+        }));
+        assert!(matches!(app.modal, Some(Modal::Permission { .. })));
+        assert_snapshot("permission", &screen(&app));
+    }
+
+    #[test]
+    fn long_modal_bodies_scroll() {
+        let mut app = app();
+        let preview = (0..40)
+            .map(|i| format!("+ line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.update(Event::Permission(PermissionPrompt {
+            id: 1,
+            tool: "write".into(),
+            summary: "write big.txt (400 bytes)".into(),
+            preview: Some(preview),
+            always: None,
+        }));
+        assert!(screen(&app).contains("+ line 0"));
+        for _ in 0..30 {
+            app.update(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        }
+        let s = screen(&app);
+        assert!(s.contains("+ line 39") && !s.contains("+ line 0\n"), "{s}");
+    }
+
+    #[test]
+    fn status_bar_turns_to_the_warning_color_above_eighty_percent() {
+        let ctx_fg = |used: u64| {
+            let mut app = app();
+            app.update(request(TokenUsage {
+                cache_read: used,
+                ..Default::default()
+            }));
+            let buf = draw_app(&app);
+            let rows = rows(&buf);
+            let row = rows.iter().position(|r| r.contains("ctx ")).unwrap();
+            let col = rows[row].find("ctx ").unwrap();
+            let cell = &buf[(col as u16, row as u16)];
+            (
+                cell.style().fg,
+                cell.style().add_modifier,
+                rows[row].clone(),
+            )
+        };
+        let (fg, _, line) = ctx_fg(500_000);
+        assert_eq!(fg, Some(Color::Indexed(252)), "{line}");
+        let (fg, modifier, line) = ctx_fg(900_000);
+        assert_eq!(fg, Some(Color::Yellow), "{line}");
+        assert!(modifier.contains(Modifier::BOLD));
+        assert!(line.contains("ctx 900,000/1,000,000 90%"), "{line}");
+        // the busy state replaces "ready" with a spinner and what is happening
+        let mut app = app();
+        app.input.insert_str("go");
+        app.update(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(screen(&app).contains("thinking\u{2026}"));
+    }
+
+    #[test]
+    fn model_text_cannot_inject_terminal_escapes() {
+        let mut app = app();
+        app.update(Event::Agent(AgentEvent::Text {
+            text: "bad \u{1b}[31mred\u{7} bell".into(),
+        }));
+        let s = screen(&app);
+        assert!(s.contains("\\x1b[31mred\\x07 bell"), "{s}");
+        assert!(!s.contains('\u{1b}'));
+    }
+}

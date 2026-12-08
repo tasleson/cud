@@ -431,6 +431,14 @@ pub fn hard_split(s: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Word-wrap plain `text` (newlines kept) to `width` columns in one style.
+pub fn wrap_plain(text: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    wrap(&[(text.to_string(), style)], width.max(1))
+        .into_iter()
+        .map(Line::from)
+        .collect()
+}
+
 /// Greedy word wrap of styled runs to `width` columns. A `\n` in a run forces a break.
 fn wrap(runs: &[(String, Style)], width: usize) -> Vec<Vec<Span<'static>>> {
     let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
