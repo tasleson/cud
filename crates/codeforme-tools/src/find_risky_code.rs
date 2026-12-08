@@ -1,11 +1,15 @@
 //! `find_risky_code`: an inventory of constructs that deserve a second look, found with
 //! tree-sitter queries (the patterns are per-language data in `syntax::langs`).
 //!
-//! Rust: `unsafe` blocks, functions, impls and traits; `.unwrap()` and `.expect(..)`;
-//! `panic!`, `todo!`, `unimplemented!` and `unreachable!`. Python: bare `except:`, `eval`,
-//! `exec`. JavaScript and TypeScript: `eval`, `new Function`, assignments to `innerHTML` or
-//! `outerHTML`. Go: `panic` and anything from the `unsafe` package. C and C++: calls to
-//! `gets`, `strcpy`, `strcat`, `sprintf` and `vsprintf`.
+//! Rust: `unsafe` blocks, functions (also in traits), impls and traits, `unwrap_unchecked`;
+//! `.unwrap()`, `.unwrap_err()`, `.expect(..)` and `.expect_err(..)`, also called as
+//! `Option::unwrap(x)`; `panic!`, `todo!`, `unimplemented!` and `unreachable!`, also as
+//! `std::panic!` or `core::panic!`. Python: bare `except:`, `eval`, `exec`, `os.system`,
+//! `pickle.load(s)`, `subprocess` calls with `shell=True`. JavaScript and TypeScript: `eval`,
+//! `new Function`, assignments to `innerHTML` or `outerHTML`, `document.write`, and in
+//! JavaScript and TSX `dangerouslySetInnerHTML`. Go: `panic` and anything from the
+//! `unsafe` package, as a call or a type, when the file imports it and no local name hides
+//! it. C and C++: calls to `gets`, `strcpy`, `strcat`, `sprintf` and `vsprintf`.
 //!
 //! Test code is left out unless `include_tests` is set. Rust modules marked `#[cfg(test)]`
 //! and functions marked `#[test]` (or `#[tokio::test]` and the like) are recognised in the
@@ -13,8 +17,8 @@
 //! directory, `*_test.go`, `test_*.py`, `*.test.ts`, `*.spec.js`, ...).
 //!
 //! Limitations: the bodies of Rust macros are token trees, so an `unwrap()` inside
-//! `println!(...)` is not seen; only method calls named `unwrap` and `expect` are matched,
-//! not `Option::unwrap(x)`.
+//! `println!(...)` is not seen; a call through another path (`my::unwrap(x)`) or a renamed
+//! import is not matched, and `unsafe` imported under another name in Go is not seen.
 
 use crate::limits::cap_output;
 use crate::scan::{self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, push_timeout_note};
@@ -77,10 +81,12 @@ impl Tool for FindRiskyCode {
     }
 
     fn description(&self) -> &str {
-        "Inventory risky constructs with tree-sitter queries. Rust: unsafe blocks, functions, impls and \
-         traits, .unwrap(), .expect(..), panic!, todo!, unimplemented!, unreachable!. Python: bare \
-         `except:`, eval, exec. JavaScript and TypeScript: eval, new Function, innerHTML/outerHTML \
-         assignment. Go: panic and the unsafe package. C and C++: gets, strcpy, strcat, sprintf, vsprintf. \
+        "Inventory risky constructs with tree-sitter queries. Rust: unsafe blocks, functions (also in traits), \
+         impls and traits, unwrap_unchecked, .unwrap(), .unwrap_err(), .expect(..), .expect_err(..) (also as \
+         Option::unwrap(x)), panic!, todo!, unimplemented!, unreachable! (also as std::panic!). Python: bare \
+         `except:`, eval, exec, os.system, pickle.load/loads, subprocess with shell=True. JavaScript and \
+         TypeScript: eval, new Function, innerHTML/outerHTML assignment, document.write (and \
+         dangerouslySetInnerHTML in JavaScript and TSX). Go: panic and the unsafe package. C and C++: gets, strcpy, strcat, sprintf, vsprintf. \
          Test code is skipped (Rust #[cfg(test)] modules and #[test] functions, and any file under a \
          tests/test/__tests__ directory or named like *_test.go, test_*.py, *.test.ts, *.spec.js) unless \
          include_tests is set. Output starts with totals per kind, then per file (most findings first) its \
@@ -174,6 +180,7 @@ fn find(
     totals: &mut Totals,
 ) -> Vec<Finding> {
     let capture = query.capture_index_for_name(CAPTURE);
+    let go_unsafe = spec.name == "Go" && imports_unsafe(root, source);
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, *root, source);
     let mut found = Vec::new();
@@ -185,6 +192,11 @@ fn find(
         let Some(node) = capture.and_then(|c| m.nodes_for_capture_index(c).next()) else {
             continue;
         };
+        // the name `unsafe` is the package only when the file imports it and no local
+        // declaration takes the name
+        if spec.name == "Go" && kind == "unsafe" && !(go_unsafe && !declares_unsafe(node, source)) {
+            continue;
+        }
         if !input.include_tests && in_test_code(spec, node, source) {
             totals.test_findings += 1;
             continue;
@@ -198,6 +210,60 @@ fn find(
         });
     }
     found
+}
+
+/// Does the Go file import the package `unsafe` under its own name?
+fn imports_unsafe(root: &Node<'_>, source: &[u8]) -> bool {
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "import_spec" {
+            let plain = node.child_by_field_name("name").is_none();
+            let path = node
+                .child_by_field_name("path")
+                .map(|p| &source[p.byte_range()]);
+            if plain && path == Some(b"\"unsafe\"") {
+                return true;
+            }
+        } else {
+            stack.extend(syntax::children(node).into_iter().map(|(c, _)| c));
+        }
+    }
+    false
+}
+
+/// Does the Go function around `node` declare a variable, constant or parameter named
+/// `unsafe`, so that the name there is not the package?
+fn declares_unsafe(node: Node<'_>, source: &[u8]) -> bool {
+    let Some(function) = std::iter::successors(Some(node), |n| n.parent()).find(|n| {
+        matches!(
+            n.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        )
+    }) else {
+        return false;
+    };
+    let mut stack = vec![function];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" && &source[n.byte_range()] == b"unsafe" {
+            let list = n.parent().filter(|p| p.kind() == "expression_list");
+            let owner = list.unwrap_or(n).parent();
+            let declares = owner.is_some_and(|o| match o.kind() {
+                "short_var_declaration" | "range_clause" => {
+                    o.child_by_field_name("left").map(|l| l.id()) == Some(list.unwrap_or(n).id())
+                }
+                "var_spec"
+                | "const_spec"
+                | "parameter_declaration"
+                | "variadic_parameter_declaration" => n.parent().is_some_and(|p| p.id() == o.id()),
+                _ => false,
+            });
+            if declares {
+                return true;
+            }
+        }
+        stack.extend(syntax::children(n).into_iter().map(|(c, _)| c));
+    }
+    false
 }
 
 /// The trimmed text of the line holding `byte`.
@@ -403,6 +469,60 @@ mod tests {
                 "12:5 unimplemented",
                 "13:5 unreachable",
             ],
+        ),
+        (
+            "more.rs",
+            "trait T {\n    unsafe fn raw(&self);\n    fn ok(&self);\n}\nfn g(o: Option<u8>, r: Result<u8, u8>) {\n    unsafe { o.unwrap_unchecked() };\n    r.unwrap_err();\n    r.expect_err(\"x\");\n    Option::unwrap(o);\n    Result::expect(r, \"x\");\n    Option::unwrap_unchecked(o);\n    Vec::unwrap(o);\n    std::panic!(\"p\");\n    core::todo!();\n    std::unimplemented!();\n    core::unreachable!();\n    other::panic!();\n}\n",
+            &[
+                "2:5 unsafe",
+                "6:5 unsafe",
+                "6:16 unsafe",
+                "7:7 unwrap",
+                "8:7 expect",
+                "9:13 unwrap",
+                "10:13 expect",
+                "11:13 unsafe",
+                "13:10 panic",
+                "14:11 todo",
+                "15:10 unimplemented",
+                "16:11 unreachable",
+            ],
+        ),
+        (
+            "more.py",
+            "import os, subprocess, pickle\nos.system(\"ls\")\npickle.loads(b\"\")\npickle.load(f)\nsubprocess.run(\"ls\", shell=True)\nsubprocess.Popen(c, shell=True)\nsubprocess.run([\"ls\"], shell=False)\nsubprocess.run([\"ls\"])\nother.system(\"x\")\njson.loads(\"1\")\n",
+            &[
+                "2:4 os-system",
+                "3:8 pickle",
+                "4:8 pickle",
+                "5:1 shell-true",
+                "6:1 shell-true",
+            ],
+        ),
+        (
+            "more.js",
+            "document.write(\"x\");\ndocument.writeln(y);\nwindow.write(1);\nconst a = <div dangerouslySetInnerHTML={h} />;\nconst b = <div className=\"c\" />;\n",
+            &[
+                "1:10 document-write",
+                "2:10 document-write",
+                "4:16 inner-html",
+            ],
+        ),
+        (
+            "more.tsx",
+            "const a = <div dangerouslySetInnerHTML={h} />;\ndocument.write(1);\n",
+            &["1:16 inner-html", "2:10 document-write"],
+        ),
+        ("more.ts", "document.write(1);\n", &["1:10 document-write"]),
+        (
+            "more.go",
+            "package main\nimport \"unsafe\"\nfunc f(p unsafe.Pointer) unsafe.Pointer {\n\tvar q unsafe.Pointer\n\treturn unsafe.Pointer(uintptr(q))\n}\nfunc g() {\n\tunsafe := cfg()\n\t_ = unsafe.Field\n}\nfunc h(unsafe int) int { return unsafe.x }\nfunc k() {\n\tfor unsafe := range xs {\n\t\t_ = unsafe.y\n\t}\n}\n",
+            &["3:10 unsafe", "3:26 unsafe", "4:8 unsafe", "5:9 unsafe"],
+        ),
+        (
+            "local.go",
+            "package main\nfunc g() {\n\tunsafe := cfg()\n\t_ = unsafe.Field\n}\n",
+            &[],
         ),
         (
             "a.py",

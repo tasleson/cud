@@ -179,31 +179,70 @@ const RUST_RISKS: &[(&str, &str)] = &[
         "unsafe",
         "(function_item (function_modifiers \"unsafe\")) @risk",
     ),
+    // `unsafe fn f();` in a trait
+    (
+        "unsafe",
+        "(function_signature_item (function_modifiers \"unsafe\")) @risk",
+    ),
     ("unsafe", "(impl_item \"unsafe\") @risk"),
     ("unsafe", "(trait_item \"unsafe\") @risk"),
     (
+        "unsafe",
+        "(call_expression function: (field_expression field: (field_identifier) @risk) (#match? @risk \"^(unwrap_unchecked|unwrap_err_unchecked)$\"))",
+    ),
+    (
+        "unsafe",
+        "(call_expression function: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(Option|Result)$\") (#match? @risk \"^(unwrap_unchecked|unwrap_err_unchecked)$\"))",
+    ),
+    (
         "unwrap",
-        "(call_expression function: (field_expression field: (field_identifier) @risk) (#eq? @risk \"unwrap\"))",
+        "(call_expression function: (field_expression field: (field_identifier) @risk) (#match? @risk \"^(unwrap|unwrap_err)$\"))",
+    ),
+    // `Option::unwrap(x)`
+    (
+        "unwrap",
+        "(call_expression function: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(Option|Result)$\") (#match? @risk \"^(unwrap|unwrap_err)$\"))",
     ),
     (
         "expect",
-        "(call_expression function: (field_expression field: (field_identifier) @risk) (#eq? @risk \"expect\"))",
+        "(call_expression function: (field_expression field: (field_identifier) @risk) (#match? @risk \"^(expect|expect_err)$\"))",
+    ),
+    (
+        "expect",
+        "(call_expression function: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(Option|Result)$\") (#match? @risk \"^(expect|expect_err)$\"))",
     ),
     (
         "panic",
         "(macro_invocation macro: (identifier) @risk (#eq? @risk \"panic\"))",
+    ),
+    // `std::panic!` and `core::panic!`, and likewise below
+    (
+        "panic",
+        "(macro_invocation macro: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(std|core)$\") (#eq? @risk \"panic\"))",
     ),
     (
         "todo",
         "(macro_invocation macro: (identifier) @risk (#eq? @risk \"todo\"))",
     ),
     (
+        "todo",
+        "(macro_invocation macro: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(std|core)$\") (#eq? @risk \"todo\"))",
+    ),
+    (
         "unimplemented",
         "(macro_invocation macro: (identifier) @risk (#eq? @risk \"unimplemented\"))",
     ),
     (
+        "unimplemented",
+        "(macro_invocation macro: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(std|core)$\") (#eq? @risk \"unimplemented\"))",
+    ),
+    (
         "unreachable",
         "(macro_invocation macro: (identifier) @risk (#eq? @risk \"unreachable\"))",
+    ),
+    (
+        "unreachable",
+        "(macro_invocation macro: (scoped_identifier path: (identifier) @path name: (identifier) @risk) (#match? @path \"^(std|core)$\") (#eq? @risk \"unreachable\"))",
     ),
 ];
 
@@ -216,6 +255,18 @@ const PYTHON_RISKS: &[(&str, &str)] = &[
     (
         "exec",
         "(call function: (identifier) @risk (#eq? @risk \"exec\"))",
+    ),
+    (
+        "os-system",
+        "(call function: (attribute object: (identifier) @object attribute: (identifier) @risk) (#eq? @object \"os\") (#eq? @risk \"system\"))",
+    ),
+    (
+        "pickle",
+        "(call function: (attribute object: (identifier) @object attribute: (identifier) @risk) (#match? @object \"^(pickle|cPickle|_pickle)$\") (#match? @risk \"^(load|loads)$\"))",
+    ),
+    (
+        "shell-true",
+        "((call function: (attribute object: (identifier) @object attribute: (identifier) @function) arguments: (argument_list (keyword_argument name: (identifier) @keyword value: (true)))) @risk (#eq? @object \"subprocess\") (#match? @function \"^(run|call|check_call|check_output|Popen)$\") (#eq? @keyword \"shell\"))",
     ),
 ];
 
@@ -233,16 +284,33 @@ const JAVASCRIPT_RISKS: &[(&str, &str)] = &[
         "inner-html",
         "(assignment_expression left: (member_expression property: (property_identifier) @risk (#match? @risk \"^(innerHTML|outerHTML)$\")))",
     ),
+    (
+        "document-write",
+        "(call_expression function: (member_expression object: (identifier) @object property: (property_identifier) @risk) (#eq? @object \"document\") (#match? @risk \"^(write|writeln)$\"))",
+    ),
 ];
+
+/// What only the grammars that parse JSX can say (not plain TypeScript).
+const JSX_RISKS: &[(&str, &str)] = &[(
+    "inner-html",
+    "(jsx_attribute (property_identifier) @risk (#eq? @risk \"dangerouslySetInnerHTML\"))",
+)];
 
 const GO_RISKS: &[(&str, &str)] = &[
     (
         "panic",
         "(call_expression function: (identifier) @risk (#eq? @risk \"panic\"))",
     ),
+    // only reported when the file imports "unsafe" and the name is not a local one: see
+    // `find_risky_code::is_unsafe_package`
     (
         "unsafe",
         "(selector_expression operand: (identifier) @risk (#eq? @risk \"unsafe\"))",
+    ),
+    // `unsafe.Pointer` as a type
+    (
+        "unsafe",
+        "(qualified_type package: (package_identifier) @risk (#eq? @risk \"unsafe\"))",
     ),
 ];
 
@@ -299,7 +367,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[JAVASCRIPT_DEFS],
         scope_sep: ".",
-        risks: &[JAVASCRIPT_RISKS],
+        risks: &[JAVASCRIPT_RISKS, JSX_RISKS],
     },
     LangSpec {
         name: "TypeScript",
@@ -327,7 +395,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[JAVASCRIPT_DEFS, TYPESCRIPT_DEFS],
         scope_sep: ".",
-        risks: &[JAVASCRIPT_RISKS],
+        risks: &[JAVASCRIPT_RISKS, JSX_RISKS],
     },
     LangSpec {
         name: "Go",
