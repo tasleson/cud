@@ -11,6 +11,13 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const GIT_DIR: &str = ".git";
 
+/// The walk for tools that look for credentials: hidden files (`.env`) are exactly where
+/// they end up; ignore files still apply.
+pub(crate) const SCAN_WALK: WalkOpts = WalkOpts {
+    hidden: true,
+    no_ignore: false,
+};
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WalkOpts {
     /// Include hidden files and directories.

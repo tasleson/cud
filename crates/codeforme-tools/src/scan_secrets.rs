@@ -6,7 +6,7 @@ use crate::git::added_lines;
 use crate::limits::cap_output;
 use crate::path::resolve_in_workspace;
 use crate::secrets::{ALLOW_MARKER, Finding, scan_lines};
-use crate::walk::{Visibility, WalkOpts, collect_files, is_scannable};
+use crate::walk::{SCAN_WALK, Visibility, collect_files, is_scannable};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
@@ -16,11 +16,6 @@ use std::path::Path;
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
 pub const MAX_MAX_RESULTS: usize = 1000;
-/// Hidden files (`.env`) are exactly where credentials end up; ignore files still apply.
-pub(crate) const SCAN_WALK: WalkOpts = WalkOpts {
-    hidden: true,
-    no_ignore: false,
-};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -847,9 +847,49 @@ pub(crate) struct AddedLine {
     pub text: String,
 }
 
+/// Repository-relative paths git reports as changed (staged or in the work tree), each with
+/// the HEAD path its content came from when it was renamed. Untracked files are not
+/// included; reading only changed files keeps this proportional to the change, not to the
+/// repository.
+fn changed_paths(repo: &Repo, scope: &str) -> Result<BTreeMap<String, Option<String>>, ToolError> {
+    let platform = repo
+        .repo
+        .status(gix::progress::Discard)
+        .map_err(|e| git_err("cannot compute status", e))?
+        .untracked_files(gix::status::UntrackedFiles::None);
+    let patterns: Vec<gix::bstr::BString> = (!scope.is_empty())
+        .then(|| gix::bstr::BString::from(scope))
+        .into_iter()
+        .collect();
+    let iter = platform
+        .into_iter(patterns)
+        .map_err(|e| git_err("cannot compute status", e))?;
+    let mut changed = BTreeMap::new();
+    for item in iter {
+        match item.map_err(|e| git_err("status failed", e))? {
+            gix::status::Item::TreeIndex(change) => {
+                let source = match &change {
+                    gix::diff::index::ChangeRef::Rewrite {
+                        source_location, ..
+                    } => Some(source_location.to_str_lossy().into_owned()),
+                    _ => None,
+                };
+                changed.insert(change.location().to_str_lossy().into_owned(), source);
+            }
+            gix::status::Item::IndexWorktree(item) => {
+                changed
+                    .entry(item.rela_path().to_str_lossy().into_owned())
+                    .or_insert(None);
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Lines added by the uncommitted changes (staged, unstaged and untracked-but-not-ignored
 /// files) relative to HEAD, limited to `path` when given. Files hidden by permission rules,
-/// binary or oversized files are left out. The second value is the "hidden" note.
+/// binary or oversized files, symlinks and files that cannot be read are left out. The
+/// second value is the "hidden" note.
 pub(crate) fn added_lines(
     ctx: &ToolContext,
     path: Option<&str>,
@@ -858,33 +898,44 @@ pub(crate) fn added_lines(
     let scope = repo.scope(path)?;
     let head = repo.head_tree_files()?;
     let index = repo.index_files()?;
-    let mut candidates: BTreeSet<String> = head.keys().chain(index.keys()).cloned().collect();
+    // Unchanged tracked files are never read: only what status reports, plus untracked files.
+    let mut candidates = changed_paths(&repo, &scope)?;
     let base = repo.workdir.join(&scope);
     if base.exists() {
-        let untracked =
-            crate::walk::collect_files(&base, crate::scan_secrets::SCAN_WALK, &[], &[], &repo.vis)
-                .map_err(ToolError::InvalidInput)?;
-        candidates.extend(
-            untracked
-                .iter()
-                .filter_map(|p| p.strip_prefix(&repo.workdir).ok())
-                .map(slash_path),
-        );
+        let walked = crate::walk::collect_files(&base, crate::walk::SCAN_WALK, &[], &[], &repo.vis)
+            .map_err(ToolError::InvalidInput)?;
+        for p in walked
+            .iter()
+            .filter_map(|p| p.strip_prefix(&repo.workdir).ok())
+            .map(slash_path)
+            .filter(|p| !index.contains_key(p))
+        {
+            candidates.entry(p).or_insert(None);
+        }
     }
     let mut out = Vec::new();
-    for p in candidates.iter().filter(|p| in_scope(p, &scope)) {
-        let full = repo.workdir.join(p);
-        if !full.is_file() || !crate::walk::is_scannable(&full) {
-            continue; // deleted, binary or oversized
-        }
-        let new = std::fs::read(&full).map_err(|e| git_err(&format!("cannot read {p}"), e))?;
-        let old = match head.get(p) {
-            Some(b) => repo.blob(b.id)?,
-            None => Vec::new(),
-        };
+    for (p, renamed_from) in candidates.iter().filter(|(p, _)| in_scope(p, &scope)) {
         if repo.hide(p) {
             continue;
         }
+        let full = repo.workdir.join(p);
+        // A path that resolves anywhere else has a symlink in it; following it could read
+        // outside the workspace, past the permission rules.
+        if full.canonicalize().ok().as_deref() != Some(full.as_path())
+            || !full.is_file()
+            || !crate::walk::is_scannable(&full)
+        {
+            continue; // deleted, symlink, binary or oversized
+        }
+        let Ok(new) = std::fs::read(&full) else {
+            continue;
+        };
+        let old = renamed_from
+            .as_ref()
+            .and_then(|from| head.get(from))
+            .or_else(|| head.get(p))
+            .and_then(|b| repo.blob(b.id).ok())
+            .unwrap_or_default();
         let (old, new) = (String::from_utf8_lossy(&old), String::from_utf8_lossy(&new));
         let shown = p
             .strip_prefix(&repo.prefix)
@@ -978,6 +1029,11 @@ mod tests {
                     None => std::fs::remove_file(self.fx.root().join(p)).unwrap(),
                 }
             }
+            self.commit_tree(changes, msg)
+        }
+
+        /// Commit `changes` on top of HEAD and sync the index, without touching the work tree.
+        fn commit_tree(&mut self, changes: &[(&str, Option<&str>)], msg: &str) -> gix::ObjectId {
             let tree = self.tree_with(changes);
             self.clock += 60;
             let sig = gix::actor::Signature {
@@ -1065,6 +1121,119 @@ mod tests {
         );
         assert_eq!(lines(Some("sub")), ["sub/n.txt:1:x", "sub/n.txt:2:y"]);
         assert!(added_lines(&t.fx.ctx(), Some("../x")).is_err());
+    }
+
+    /// `path:line:text` for every added line.
+    fn added(t: &TestRepo, path: Option<&str>) -> Vec<String> {
+        let (added, _) = added_lines(&t.fx.ctx(), path).unwrap();
+        added
+            .into_iter()
+            .map(|l| format!("{}:{}:{}", l.path, l.line, l.text))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn added_lines_follow_the_work_tree_for_staged_then_edited_files() {
+        let mut t = TestRepo::new();
+        t.commit(&[("a.txt", Some("one\ntwo\n"))], "init");
+        // staged: a line appended; then edited again in the work tree
+        t.write_index(t.tree_with(&[("a.txt", Some("one\ntwo\nstaged\n"))]));
+        t.fx.write("a.txt", b"zero\none\ntwo\nstaged\nlater\n");
+        assert_eq!(
+            added(&t, None),
+            ["a.txt:1:zero", "a.txt:4:staged", "a.txt:5:later"]
+        );
+    }
+
+    #[tokio::test]
+    async fn added_lines_see_a_staged_rename_as_only_its_edits() {
+        let mut t = TestRepo::new();
+        let body = "l1\nl2\nl3\nl4\nl5\nl6\n";
+        t.commit(&[("old.txt", Some(body))], "init");
+        std::fs::rename(t.fx.root().join("old.txt"), t.fx.root().join("new.txt")).unwrap();
+        t.write_index(t.tree_with(&[("old.txt", None), ("new.txt", Some(body))]));
+        assert!(added(&t, None).is_empty(), "a pure rename adds nothing");
+        t.fx.write("new.txt", format!("{body}extra\n").as_bytes());
+        assert_eq!(added(&t, None), ["new.txt:7:extra"]);
+    }
+
+    #[tokio::test]
+    async fn added_lines_handle_crlf_and_non_utf8_files() {
+        let mut t = TestRepo::new();
+        t.commit(&[("w.txt", Some("a\r\nb\r\n"))], "init");
+        t.fx.write("w.txt", b"a\r\nb\r\nc\r\n");
+        t.fx.write("latin.txt", b"ok\n\xe9 caf\xe9\n");
+        assert_eq!(
+            added(&t, None),
+            [
+                "latin.txt:1:ok",
+                "latin.txt:2:\u{fffd} caf\u{fffd}",
+                "w.txt:3:c"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn added_lines_skip_symlinks_deleted_and_binary_files() {
+        let mut t = TestRepo::new();
+        t.commit(
+            &[("a.txt", Some("one\n")), ("gone.txt", Some("bye\n"))],
+            "init",
+        );
+        let outside = t.fx.dir.path().join("outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+        // a tracked file replaced by a link out of the workspace, an untracked link too
+        std::fs::remove_file(t.fx.root().join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.fx.root().join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.fx.root().join("new_link")).unwrap();
+        std::fs::remove_file(t.fx.root().join("gone.txt")).unwrap();
+        t.fx.write("blob.bin", b"text\0binary\n");
+        t.fx.write("ok.txt", b"fine\n");
+        assert_eq!(added(&t, None), ["ok.txt:1:fine"]);
+    }
+
+    #[tokio::test]
+    async fn added_lines_check_permissions_before_reading() {
+        let mut t = TestRepo::new();
+        t.commit(&[("a.txt", Some("one\n"))], "init");
+        t.fx.write("a.txt", b"one\nsecret\n");
+        t.fx.write("denied/x.txt", b"hidden\n");
+        t.fx.deny(&["denied/**", "a.txt"]);
+        let (added, note) = added_lines(&t.fx.ctx(), None).unwrap();
+        assert!(added.is_empty(), "{added:?}");
+        assert!(note.contains("2 paths hidden"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn added_lines_work_on_an_unborn_branch() {
+        let t = TestRepo::new();
+        t.fx.write("u.txt", b"untracked\n");
+        t.fx.write("s.txt", b"staged\n");
+        t.write_index(t.tree_with(&[("s.txt", Some("staged\n"))]));
+        assert_eq!(added(&t, None), ["s.txt:1:staged", "u.txt:1:untracked"]);
+    }
+
+    #[tokio::test]
+    async fn added_lines_in_a_subdirectory_workspace_use_workspace_paths() {
+        let fx = Fixture::new(&[]);
+        let repo = gix::init(fx.dir.path()).unwrap();
+        let mut t = TestRepo {
+            fx,
+            repo,
+            clock: 1_700_000_000,
+        };
+        let outer = t.fx.dir.path().join("outer.txt");
+        std::fs::write(&outer, "o\n").unwrap();
+        t.fx.write("x.txt", b"x1\n");
+        t.commit_tree(
+            &[("outer.txt", Some("o\n")), ("ws/x.txt", Some("x1\n"))],
+            "init",
+        );
+        std::fs::write(&outer, "o\nchanged\n").unwrap();
+        t.fx.write("x.txt", b"x1\nx2\n");
+        t.fx.write("y.txt", b"y\n");
+        assert_eq!(added(&t, None), ["x.txt:2:x2", "y.txt:1:y"]);
+        assert_eq!(added(&t, Some("y.txt")), ["y.txt:1:y"]);
     }
 
     #[tokio::test]
