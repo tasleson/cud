@@ -1,0 +1,949 @@
+//! Read-only git tools built on `gix`: status, diff, log and blame. No `git` binary is
+//! ever spawned.
+
+use crate::diff::unified;
+use crate::fsutil::resolve_for_write;
+use crate::limits::cap_output;
+use async_trait::async_trait;
+use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
+use gix::bstr::{BStr, ByteSlice};
+use gix::date::time::format::ISO8601;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+const DEFAULT_LOG_COUNT: usize = 20;
+const MAX_LOG_COUNT: usize = 200;
+const SHORT_ID_LEN: usize = 8;
+const BINARY_SNIFF: usize = 8000;
+const MAX_BLAME_NAME: usize = 14;
+
+fn git_err(what: &str, e: impl std::fmt::Display) -> ToolError {
+    ToolError::Failed(format!("{what}: {e}"))
+}
+
+/// An opened repository plus the workspace's position inside it.
+struct Repo {
+    repo: gix::Repository,
+    workdir: std::path::PathBuf,
+    root: std::path::PathBuf,
+}
+
+impl Repo {
+    fn open(ctx: &ToolContext) -> Result<Repo, ToolError> {
+        let root = ctx
+            .workspace_root
+            .canonicalize()
+            .map_err(|e| git_err("workspace root unavailable", e))?;
+        let repo = gix::discover(&root).map_err(|_| {
+            ToolError::Failed("the workspace is not inside a git repository".into())
+        })?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| ToolError::Failed("bare repositories are not supported".into()))?
+            .canonicalize()
+            .map_err(|e| git_err("cannot resolve the repository work tree", e))?;
+        Ok(Repo {
+            repo,
+            workdir,
+            root,
+        })
+    }
+
+    /// Repository-relative, `/`-separated form of a workspace-relative path (the path
+    /// need not exist, e.g. a deleted file). `""` is the repository root.
+    fn rel(&self, requested: &str) -> Result<String, ToolError> {
+        let abs = resolve_for_write(&self.root, requested).or_else(|e| match e {
+            // `.git` is not writable but naming it in a read-only query is just useless
+            ToolError::Denied(m) if m.contains(".git") => Ok(self.root.join(requested)),
+            other => Err(other),
+        })?;
+        let rel = abs
+            .strip_prefix(&self.workdir)
+            .map_err(|_| ToolError::Denied(format!("`{requested}` is outside the repository")))?;
+        Ok(rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
+
+    fn short(&self, id: gix::ObjectId) -> String {
+        id.to_hex_with_len(SHORT_ID_LEN).to_string()
+    }
+
+    fn head_tree_files(&self) -> Result<Files, ToolError> {
+        match self.repo.head_commit() {
+            Ok(c) => {
+                let tree = c.tree().map_err(|e| git_err("cannot read HEAD tree", e))?;
+                self.tree_files(&tree)
+            }
+            // an unborn branch has no tree: everything in the index is new
+            Err(_) => Ok(Files::new()),
+        }
+    }
+
+    fn tree_files(&self, tree: &gix::Tree<'_>) -> Result<Files, ToolError> {
+        let mut rec = gix::traverse::tree::Recorder::default();
+        tree.traverse()
+            .breadthfirst(&mut rec)
+            .map_err(|e| git_err("cannot walk tree", e))?;
+        Ok(rec
+            .records
+            .into_iter()
+            .filter(|e| e.mode.is_blob())
+            .map(|e| (e.filepath.to_str_lossy().into_owned(), e.oid))
+            .collect())
+    }
+
+    fn index_files(&self) -> Result<Files, ToolError> {
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("cannot read the index", e))?;
+        Ok(index
+            .entries()
+            .iter()
+            .filter(|e| e.stage_raw() == 0 && e.mode.contains(gix::index::entry::Mode::FILE))
+            .map(|e| (e.path(&index).to_str_lossy().into_owned(), e.id))
+            .collect())
+    }
+
+    fn blob(&self, id: gix::ObjectId) -> Result<Vec<u8>, ToolError> {
+        Ok(self
+            .repo
+            .find_object(id)
+            .map_err(|e| git_err("cannot read object", e))?
+            .detach()
+            .data)
+    }
+
+    fn rev_tree_files(&self, rev: &str) -> Result<Files, ToolError> {
+        let id = self
+            .repo
+            .rev_parse_single(rev)
+            .map_err(|e| ToolError::Failed(format!("cannot resolve `{rev}`: {e}")))?;
+        let commit = id
+            .object()
+            .map_err(|e| git_err("cannot read object", e))?
+            .peel_to_commit()
+            .map_err(|e| ToolError::Failed(format!("`{rev}` is not a commit: {e}")))?;
+        self.tree_files(&commit.tree().map_err(|e| git_err("cannot read tree", e))?)
+    }
+}
+
+/// Repository-relative path to blob id.
+type Files = BTreeMap<String, gix::ObjectId>;
+
+fn in_scope(path: &str, scope: &str) -> bool {
+    scope.is_empty()
+        || path == scope
+        || path.strip_prefix(scope).is_some_and(|r| r.starts_with('/'))
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(BINARY_SNIFF)].contains(&0)
+}
+
+fn render_file_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+    let mut out = format!("diff --git a/{path} b/{path}\n");
+    match (old, new) {
+        (None, Some(_)) => out.push_str("new file\n"),
+        (Some(_), None) => out.push_str("deleted file\n"),
+        _ => {}
+    }
+    if old.is_some_and(is_binary) || new.is_some_and(is_binary) {
+        out.push_str("Binary files differ\n");
+        return out;
+    }
+    let text = |d: Option<&[u8]>| d.map(|d| String::from_utf8_lossy(d).into_owned());
+    let (a, b) = (text(old).unwrap_or_default(), text(new).unwrap_or_default());
+    let names = (
+        if old.is_some() {
+            format!("a/{path}")
+        } else {
+            "/dev/null".into()
+        },
+        if new.is_some() {
+            format!("b/{path}")
+        } else {
+            "/dev/null".into()
+        },
+    );
+    if let Some(d) = unified(&a, &b, &names.0, &names.1) {
+        out.push_str(&d);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Diff two id maps (trees or the index).
+fn diff_maps(repo: &Repo, old: &Files, new: &Files, scope: &str) -> Result<String, ToolError> {
+    let paths: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    let mut out = String::new();
+    for p in paths.into_iter().filter(|p| in_scope(p, scope)) {
+        let (o, n) = (old.get(p), new.get(p));
+        if o == n {
+            continue;
+        }
+        let od = o.map(|id| repo.blob(*id)).transpose()?;
+        let nd = n.map(|id| repo.blob(*id)).transpose()?;
+        out.push_str(&render_file_diff(p, od.as_deref(), nd.as_deref()));
+    }
+    Ok(out)
+}
+
+/// Diff the index against the work tree (tracked files only, like `git diff`).
+fn diff_worktree(repo: &Repo, scope: &str) -> Result<String, ToolError> {
+    let index = repo.index_files()?;
+    let mut out = String::new();
+    for (p, id) in index.iter().filter(|(p, _)| in_scope(p, scope)) {
+        let disk = match std::fs::read(repo.workdir.join(p)) {
+            Ok(d) => Some(d),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(git_err(&format!("cannot read {p}"), e)),
+        };
+        let staged = repo.blob(*id)?;
+        if disk.as_deref() == Some(staged.as_slice()) {
+            continue;
+        }
+        out.push_str(&render_file_diff(p, Some(&staged), disk.as_deref()));
+    }
+    Ok(out)
+}
+
+macro_rules! git_tool {
+    ($name:ident, $tool:literal, $desc:literal, $schema:expr, $run:path) => {
+        pub struct $name;
+
+        #[async_trait]
+        impl Tool for $name {
+            fn name(&self) -> &str {
+                $tool
+            }
+            fn description(&self) -> &str {
+                $desc
+            }
+            fn input_schema(&self) -> Value {
+                $schema
+            }
+            async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+                let input = ToolError::parse_input(input)?;
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let repo = Repo::open(&ctx)?;
+                    $run(&repo, input).map(ToolOutput::text)
+                })
+                .await
+                .map_err(|e| ToolError::Failed(format!("git task failed: {e}")))?
+            }
+        }
+    };
+}
+
+// ---- git_status ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusInput {}
+
+git_tool!(
+    GitStatus,
+    "git_status",
+    "Show the current branch and which files are staged, modified or untracked (like `git status --short`).",
+    json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    run_status
+);
+
+fn run_status(repo: &Repo, _input: StatusInput) -> Result<String, ToolError> {
+    use gix::status::index_worktree::iter::Summary;
+    let head = repo
+        .repo
+        .head()
+        .map_err(|e| git_err("cannot read HEAD", e))?;
+    let branch = head
+        .referent_name()
+        .map(|n| n.shorten().to_string())
+        .unwrap_or_else(|| "(detached HEAD)".into());
+    let head_desc = match repo.repo.head_id() {
+        Ok(id) => format!("{branch} ({})", repo.short(id.detach())),
+        Err(_) => format!("{branch} (no commits yet)"),
+    };
+
+    let mut staged: BTreeSet<(String, char)> = BTreeSet::new();
+    let mut unstaged: BTreeSet<(String, char)> = BTreeSet::new();
+    let mut untracked: BTreeSet<String> = BTreeSet::new();
+    let platform = repo
+        .repo
+        .status(gix::progress::Discard)
+        .map_err(|e| git_err("cannot compute status", e))?;
+    let iter = platform
+        .into_iter(Vec::<gix::bstr::BString>::new())
+        .map_err(|e| git_err("cannot compute status", e))?;
+    for item in iter {
+        let item = item.map_err(|e| git_err("status failed", e))?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                use gix::diff::index::ChangeRef as C;
+                let code = match change {
+                    C::Addition { .. } => 'A',
+                    C::Deletion { .. } => 'D',
+                    C::Rewrite { .. } => 'R',
+                    C::Modification { .. } => 'M',
+                };
+                staged.insert((change.location().to_str_lossy().into_owned(), code));
+            }
+            gix::status::Item::IndexWorktree(item) => {
+                let path = item.rela_path().to_str_lossy().into_owned();
+                match item.summary() {
+                    Some(Summary::Added) => {
+                        untracked.insert(path);
+                    }
+                    Some(Summary::Removed) => {
+                        unstaged.insert((path, 'D'));
+                    }
+                    Some(Summary::Modified | Summary::TypeChange) => {
+                        unstaged.insert((path, 'M'));
+                    }
+                    Some(Summary::Renamed | Summary::Copied) => {
+                        unstaged.insert((path, 'R'));
+                    }
+                    Some(Summary::Conflict) => {
+                        unstaged.insert((path, 'U'));
+                    }
+                    Some(Summary::IntentToAdd) => {
+                        staged.insert((path, 'A'));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let mut out = format!("On branch {head_desc}\n");
+    for (title, set) in [("Staged", &staged), ("Unstaged", &unstaged)] {
+        if !set.is_empty() {
+            out.push_str(&format!("{title}:\n"));
+            for (p, c) in set {
+                out.push_str(&format!("  {c} {p}\n"));
+            }
+        }
+    }
+    if !untracked.is_empty() {
+        out.push_str("Untracked:\n");
+        for p in &untracked {
+            out.push_str(&format!("  ? {p}\n"));
+        }
+    }
+    if staged.is_empty() && unstaged.is_empty() && untracked.is_empty() {
+        out.push_str("Working tree clean\n");
+    }
+    Ok(cap_output(out, "too many changed files"))
+}
+
+// ---- git_diff ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffInput {
+    #[serde(default)]
+    staged: bool,
+    from: Option<String>,
+    to: Option<String>,
+    path: Option<String>,
+}
+
+git_tool!(
+    GitDiff,
+    "git_diff",
+    "Show a unified diff from git. By default: work tree vs index (unstaged changes). staged=true: index vs HEAD. \
+     from (and optional to, default HEAD): between two revisions. path limits the diff to a file or directory. \
+     Untracked files are not included.",
+    json!({
+        "type": "object",
+        "properties": {
+            "staged": {"type": "boolean", "description": "Diff the index against HEAD (staged changes)."},
+            "from": {"type": "string", "description": "Revision (commit, branch, tag, HEAD~2, ...) to diff from."},
+            "to": {"type": "string", "description": "Revision to diff to (default HEAD); only with from."},
+            "path": {"type": "string", "description": "Limit to this file or directory, relative to the workspace root."}
+        },
+        "additionalProperties": false
+    }),
+    run_diff
+);
+
+fn run_diff(repo: &Repo, input: DiffInput) -> Result<String, ToolError> {
+    if input.to.is_some() && input.from.is_none() {
+        return Err(ToolError::InvalidInput("`to` requires `from`".into()));
+    }
+    if input.from.is_some() && input.staged {
+        return Err(ToolError::InvalidInput(
+            "`staged` cannot be combined with `from`".into(),
+        ));
+    }
+    let scope = match &input.path {
+        Some(p) => repo.rel(p)?,
+        None => String::new(),
+    };
+    let out = if let Some(from) = &input.from {
+        let to = input.to.as_deref().unwrap_or("HEAD");
+        diff_maps(
+            repo,
+            &repo.rev_tree_files(from)?,
+            &repo.rev_tree_files(to)?,
+            &scope,
+        )?
+    } else if input.staged {
+        diff_maps(repo, &repo.head_tree_files()?, &repo.index_files()?, &scope)?
+    } else {
+        diff_worktree(repo, &scope)?
+    };
+    Ok(if out.is_empty() {
+        "no differences\n".into()
+    } else {
+        cap_output(out, "limit the diff with path")
+    })
+}
+
+// ---- git_log ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogInput {
+    n: Option<usize>,
+    path: Option<String>,
+    #[serde(default)]
+    oneline: bool,
+    rev: Option<String>,
+}
+
+git_tool!(
+    GitLog,
+    "git_log",
+    "Show commit history, newest first. n limits the count (default 20, max 200); path restricts to commits touching \
+     a file or directory; oneline gives `<id> <subject>` per commit; rev is the starting point (default HEAD).",
+    json!({
+        "type": "object",
+        "properties": {
+            "n": {"type": "integer", "minimum": 1, "maximum": MAX_LOG_COUNT, "description": "Number of commits (default 20)."},
+            "path": {"type": "string", "description": "Only commits that changed this file or directory."},
+            "oneline": {"type": "boolean", "description": "One line per commit."},
+            "rev": {"type": "string", "description": "Start from this revision (default HEAD)."}
+        },
+        "additionalProperties": false
+    }),
+    run_log
+);
+
+fn entry_id(
+    repo: &Repo,
+    commit: &gix::Commit<'_>,
+    scope: &str,
+) -> Result<Option<gix::ObjectId>, ToolError> {
+    let tree = commit.tree().map_err(|e| git_err("cannot read tree", e))?;
+    let _ = repo;
+    Ok(tree
+        .lookup_entry_by_path(scope)
+        .map_err(|e| git_err("cannot look up path", e))?
+        .map(|e| e.object_id()))
+}
+
+fn run_log(repo: &Repo, input: LogInput) -> Result<String, ToolError> {
+    let n = input.n.unwrap_or(DEFAULT_LOG_COUNT).clamp(1, MAX_LOG_COUNT);
+    let scope = match &input.path {
+        Some(p) => repo.rel(p)?,
+        None => String::new(),
+    };
+    let start = match input.rev.as_deref() {
+        Some(rev) => repo
+            .repo
+            .rev_parse_single(rev)
+            .map_err(|e| ToolError::Failed(format!("cannot resolve `{rev}`: {e}")))?
+            .detach(),
+        None => match repo.repo.head_id() {
+            Ok(id) => id.detach(),
+            Err(_) => return Ok("no commits yet\n".into()),
+        },
+    };
+    let walk = repo
+        .repo
+        .rev_walk([start])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(|e| git_err("cannot walk history", e))?;
+    let mut out = String::new();
+    let mut shown = 0;
+    for info in walk {
+        let info = info.map_err(|e| git_err("history walk failed", e))?;
+        let commit = repo
+            .repo
+            .find_commit(info.id)
+            .map_err(|e| git_err("cannot read commit", e))?;
+        if !scope.is_empty() {
+            let here = entry_id(repo, &commit, &scope)?;
+            let mut touched = true;
+            let mut has_parent = false;
+            for pid in commit.parent_ids() {
+                has_parent = true;
+                let parent = repo
+                    .repo
+                    .find_commit(pid.detach())
+                    .map_err(|e| git_err("cannot read parent", e))?;
+                if entry_id(repo, &parent, &scope)? == here {
+                    touched = false;
+                    break;
+                }
+            }
+            if !has_parent {
+                touched = here.is_some();
+            }
+            if !touched {
+                continue;
+            }
+        }
+        let msg = commit
+            .message()
+            .map_err(|e| git_err("bad commit message", e))?;
+        let subject = msg.summary().to_str_lossy().into_owned();
+        if input.oneline {
+            out.push_str(&format!("{} {subject}\n", repo.short(info.id)));
+        } else {
+            let author = commit.author().map_err(|e| git_err("bad author", e))?;
+            out.push_str(&format!(
+                "commit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
+                info.id,
+                author.name.to_str_lossy(),
+                author.email.to_str_lossy(),
+                author
+                    .time()
+                    .map_or_else(|_| "unknown".into(), |t| t.format_or_unix(ISO8601)),
+            ));
+            let full = msg.title.to_str_lossy().trim_end().to_string()
+                + &msg
+                    .body
+                    .map(|b| format!("\n\n{}", b.to_str_lossy().trim_end()))
+                    .unwrap_or_default();
+            for line in full.lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push_str(&format!("    {line}\n"));
+                }
+            }
+            out.push('\n');
+        }
+        shown += 1;
+        if shown >= n {
+            break;
+        }
+    }
+    Ok(if out.is_empty() {
+        "no commits\n".into()
+    } else {
+        cap_output(out, "lower n or narrow with path")
+    })
+}
+
+// ---- git_blame ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlameInput {
+    path: String,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    rev: Option<String>,
+}
+
+git_tool!(
+    GitBlame,
+    "git_blame",
+    "Show which commit and author last changed each line of a file (as committed at HEAD, or at rev). \
+     Use start_line/end_line (1-based, inclusive) to blame just a range.",
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File to blame, relative to the workspace root."},
+            "start_line": {"type": "integer", "minimum": 1, "description": "First line (default 1)."},
+            "end_line": {"type": "integer", "minimum": 1, "description": "Last line (default: end of file)."},
+            "rev": {"type": "string", "description": "Blame the file as of this revision (default HEAD)."}
+        },
+        "required": ["path"],
+        "additionalProperties": false
+    }),
+    run_blame
+);
+
+fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
+    let rel = repo.rel(&input.path)?;
+    let suspect = match input.rev.as_deref() {
+        Some(rev) => repo
+            .repo
+            .rev_parse_single(rev)
+            .map_err(|e| ToolError::Failed(format!("cannot resolve `{rev}`: {e}")))?
+            .detach(),
+        None => repo
+            .repo
+            .head_id()
+            .map_err(|_| ToolError::Failed("the repository has no commits yet".into()))?
+            .detach(),
+    };
+    let mut options = gix::repository::blame_file::Options::default();
+    if input.start_line.is_some() || input.end_line.is_some() {
+        let start = input.start_line.unwrap_or(1);
+        let end = input.end_line.unwrap_or(u32::MAX);
+        if start > end {
+            return Err(ToolError::InvalidInput(
+                "start_line is after end_line".into(),
+            ));
+        }
+        options.ranges = gix::blame::BlameRanges::from_one_based_inclusive_range(start..=end)
+            .map_err(|e| ToolError::InvalidInput(format!("bad line range: {e}")))?;
+    }
+    let outcome = repo
+        .repo
+        .blame_file(BStr::new(rel.as_bytes()), suspect, options)
+        .map_err(|e| ToolError::Failed(format!("cannot blame {}: {e}", input.path)))?;
+    let lines: Vec<&[u8]> = outcome.blob.split_inclusive(|&b| b == b'\n').collect();
+    let mut who: BTreeMap<gix::ObjectId, (String, String)> = BTreeMap::new();
+    let mut out = String::new();
+    for entry in &outcome.entries {
+        if let std::collections::btree_map::Entry::Vacant(slot) = who.entry(entry.commit_id) {
+            let commit = repo
+                .repo
+                .find_commit(entry.commit_id)
+                .map_err(|e| git_err("cannot read commit", e))?;
+            let a = commit.author().map_err(|e| git_err("bad author", e))?;
+            let name: String = a.name.to_str_lossy().chars().take(MAX_BLAME_NAME).collect();
+            let date = a.time().map_or_else(
+                |_| "unknown".into(),
+                |t| t.format_or_unix(gix::date::time::format::SHORT),
+            );
+            slot.insert((name, date));
+        }
+        let (name, date) = &who[&entry.commit_id];
+        for i in entry.range_in_blamed_file() {
+            let text = lines
+                .get(i)
+                .map_or(Cow::Borrowed(""), |l| String::from_utf8_lossy(l));
+            out.push_str(&format!(
+                "{} ({name:<w$} {date}) {:>5}) {}\n",
+                repo.short(entry.commit_id),
+                i + 1,
+                text.trim_end_matches(['\n', '\r']),
+                w = MAX_BLAME_NAME
+            ));
+        }
+    }
+    Ok(cap_output(
+        out,
+        "use start_line and end_line to blame a range",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Fixture;
+    use gix::objs::tree::EntryKind;
+
+    /// A repository created purely through gix, with the workspace at its root.
+    struct TestRepo {
+        fx: Fixture,
+        repo: gix::Repository,
+        clock: i64,
+    }
+
+    impl TestRepo {
+        fn new() -> TestRepo {
+            let fx = Fixture::new(&[]);
+            let repo = gix::init(fx.root()).unwrap();
+            TestRepo {
+                fx,
+                repo,
+                clock: 1_700_000_000,
+            }
+        }
+
+        /// Build a tree from HEAD's tree plus `changes` (`None` deletes).
+        fn tree_with(&self, changes: &[(&str, Option<&str>)]) -> gix::ObjectId {
+            let base = self
+                .repo
+                .head_commit()
+                .ok()
+                .map(|c| c.tree().unwrap())
+                .unwrap_or_else(|| self.repo.empty_tree());
+            let mut ed = base.edit().unwrap();
+            for (path, content) in changes {
+                match content {
+                    Some(c) => {
+                        let id = self.repo.write_blob(c.as_bytes()).unwrap();
+                        ed.upsert(*path, EntryKind::Blob, id).unwrap();
+                    }
+                    None => {
+                        ed.remove(*path).unwrap();
+                    }
+                }
+            }
+            ed.write().unwrap().detach()
+        }
+
+        fn write_index(&self, tree: gix::ObjectId) {
+            let mut index = self.repo.index_from_tree(&tree).unwrap();
+            index.write(Default::default(), Default::default()).unwrap();
+        }
+
+        /// Write files to the work tree, commit them and sync the index.
+        fn commit(&mut self, changes: &[(&str, Option<&str>)], msg: &str) -> gix::ObjectId {
+            for (p, c) in changes {
+                match c {
+                    Some(c) => self.fx.write(p, c.as_bytes()),
+                    None => std::fs::remove_file(self.fx.root().join(p)).unwrap(),
+                }
+            }
+            let tree = self.tree_with(changes);
+            self.clock += 60;
+            let sig = gix::actor::Signature {
+                name: "Test Author".into(),
+                email: "test@example.com".into(),
+                time: gix::date::Time::new(self.clock, 0),
+            };
+            let mut buf = gix::date::parse::TimeBuf::default();
+            let mut buf2 = gix::date::parse::TimeBuf::default();
+            let parents: Vec<gix::ObjectId> = self
+                .repo
+                .head_id()
+                .ok()
+                .map(|i| i.detach())
+                .into_iter()
+                .collect();
+            let id = self
+                .repo
+                .commit_as(
+                    sig.to_ref(&mut buf),
+                    sig.to_ref(&mut buf2),
+                    "HEAD",
+                    msg,
+                    tree,
+                    parents,
+                )
+                .unwrap()
+                .detach();
+            self.write_index(tree);
+            id
+        }
+    }
+
+    async fn run<T: Tool>(t: &TestRepo, tool: T, input: Value) -> Result<String, ToolError> {
+        t.fx.run(&tool, input).await
+    }
+
+    fn two_commit_repo() -> (TestRepo, gix::ObjectId, gix::ObjectId) {
+        let mut t = TestRepo::new();
+        let c1 = t.commit(
+            &[
+                ("a.txt", Some("one\ntwo\nthree\n")),
+                ("sub/b.txt", Some("b1\n")),
+                ("gone.txt", Some("bye\n")),
+            ],
+            "first commit",
+        );
+        let c2 = t.commit(
+            &[
+                ("a.txt", Some("one\nTWO\nthree\n")),
+                ("gone.txt", None),
+                ("c.txt", Some("c\n")),
+            ],
+            "second commit\n\nwith a body",
+        );
+        (t, c1, c2)
+    }
+
+    #[tokio::test]
+    async fn status_clean_modified_staged_untracked() {
+        let (t, _, _) = two_commit_repo();
+        let out = run(&t, GitStatus, json!({})).await.unwrap();
+        assert!(
+            out.contains("On branch main") || out.contains("On branch master"),
+            "{out}"
+        );
+        assert!(out.ends_with("Working tree clean\n"), "{out}");
+
+        t.fx.write("a.txt", b"one\nTWO!\nthree\n"); // unstaged edit
+        t.fx.write("new.txt", b"x\n"); // untracked
+        let staged = t.tree_with(&[("c.txt", Some("c2\n"))]);
+        t.write_index(staged); // index differs from HEAD, work tree has the old c.txt
+        t.fx.write("c.txt", b"c2\n");
+        let out = run(&t, GitStatus, json!({})).await.unwrap();
+        assert!(out.contains("Staged:\n  M c.txt\n"), "{out}");
+        assert!(out.contains("Unstaged:\n  M a.txt\n"), "{out}");
+        assert!(out.contains("Untracked:\n  ? new.txt\n"), "{out}");
+        // deterministic
+        assert_eq!(run(&t, GitStatus, json!({})).await.unwrap(), out);
+    }
+
+    #[tokio::test]
+    async fn diff_modes() {
+        let (t, c1, c2) = two_commit_repo();
+        assert_eq!(
+            run(&t, GitDiff, json!({})).await.unwrap(),
+            "no differences\n"
+        );
+
+        t.fx.write("a.txt", b"one\nTWO\nthree\nfour\n");
+        t.fx.write("sub/b.txt", b"b2\n");
+        let out = run(&t, GitDiff, json!({})).await.unwrap();
+        assert!(out.contains("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,4 @@\n one\n TWO\n three\n+four\n"), "{out}");
+        assert!(out.contains("-b1\n+b2\n"), "{out}");
+        // path limits
+        let out = run(&t, GitDiff, json!({"path": "sub"})).await.unwrap();
+        assert!(out.contains("sub/b.txt") && !out.contains("a.txt"), "{out}");
+        let out = run(&t, GitDiff, json!({"path": "a.txt"})).await.unwrap();
+        assert!(out.contains("a.txt") && !out.contains("sub/"), "{out}");
+
+        // staged: index vs HEAD
+        let idx = t.tree_with(&[("c.txt", Some("c staged\n")), ("new.txt", Some("n\n"))]);
+        t.write_index(idx);
+        let out = run(&t, GitDiff, json!({"staged": true})).await.unwrap();
+        assert!(out.contains("-c\n+c staged\n"), "{out}");
+        assert!(
+            out.contains("new file\n--- /dev/null\n+++ b/new.txt"),
+            "{out}"
+        );
+
+        // between revisions
+        let out = run(
+            &t,
+            GitDiff,
+            json!({"from": c1.to_string(), "to": c2.to_string()}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("-two\n+TWO\n"), "{out}");
+        assert!(
+            out.contains("deleted file\n--- a/gone.txt\n+++ /dev/null"),
+            "{out}"
+        );
+        assert!(
+            out.contains("new file\n--- /dev/null\n+++ b/c.txt"),
+            "{out}"
+        );
+        let out = run(&t, GitDiff, json!({"from": "HEAD~1"})).await.unwrap();
+        assert!(out.contains("-two\n+TWO"), "{out}");
+        let out = run(&t, GitDiff, json!({"from": "HEAD~1", "path": "c.txt"}))
+            .await
+            .unwrap();
+        assert!(out.contains("c.txt") && !out.contains("a.txt"), "{out}");
+
+        for (input, want) in [
+            (json!({"to": "HEAD"}), "requires `from`"),
+            (
+                json!({"from": "HEAD", "staged": true}),
+                "cannot be combined",
+            ),
+            (json!({"from": "no-such-rev"}), "cannot resolve"),
+            (json!({"path": "../x"}), "outside"),
+        ] {
+            let e = run(&t, GitDiff, input.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{input}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn log_formats_limits_and_path_filter() {
+        let (t, c1, c2) = two_commit_repo();
+        let out = run(&t, GitLog, json!({"oneline": true})).await.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{} second commit\n{} first commit\n",
+                &c2.to_string()[..8],
+                &c1.to_string()[..8]
+            )
+        );
+        let out = run(&t, GitLog, json!({"n": 1})).await.unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "commit {c2}\nAuthor: Test Author <test@example.com>\nDate:   2023-11-14 "
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains("    second commit\n\n    with a body\n"),
+            "{out}"
+        );
+        assert!(!out.contains("first commit"), "{out}");
+        // path filter: sub/b.txt only changed in the first commit
+        let out = run(&t, GitLog, json!({"oneline": true, "path": "sub/b.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(out, format!("{} first commit\n", &c1.to_string()[..8]));
+        let out = run(&t, GitLog, json!({"oneline": true, "path": "c.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(out, format!("{} second commit\n", &c2.to_string()[..8]));
+        let out = run(&t, GitLog, json!({"oneline": true, "rev": "HEAD~1"}))
+            .await
+            .unwrap();
+        assert_eq!(out, format!("{} first commit\n", &c1.to_string()[..8]));
+        let out = run(&t, GitLog, json!({"oneline": true, "path": "nothing"}))
+            .await
+            .unwrap();
+        assert_eq!(out, "no commits\n");
+    }
+
+    #[tokio::test]
+    async fn blame_attributes_lines_to_commits() {
+        let (t, c1, c2) = two_commit_repo();
+        let out = run(&t, GitBlame, json!({"path": "a.txt"})).await.unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(
+            lines[0].starts_with(&c1.to_string()[..8]) && lines[0].ends_with(") one"),
+            "{out}"
+        );
+        assert!(
+            lines[1].starts_with(&c2.to_string()[..8]) && lines[1].ends_with(") TWO"),
+            "{out}"
+        );
+        assert!(
+            lines[1].contains("Test Author") && lines[1].contains("2023-11-14"),
+            "{out}"
+        );
+        let out = run(
+            &t,
+            GitBlame,
+            json!({"path": "a.txt", "start_line": 2, "end_line": 2}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("    2) TWO"), "{out}");
+        let e = run(&t, GitBlame, json!({"path": "missing.txt"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot blame"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn not_a_repository_and_empty_repository() {
+        let fx = Fixture::new(&[]);
+        let e = fx.run(&GitStatus, json!({})).await.unwrap_err().to_string();
+        assert!(e.contains("not inside a git repository"), "{e}");
+        let t = TestRepo::new();
+        let out = run(&t, GitStatus, json!({})).await.unwrap();
+        assert!(out.contains("no commits yet"), "{out}");
+        assert_eq!(
+            run(&t, GitLog, json!({})).await.unwrap(),
+            "no commits yet\n"
+        );
+    }
+}

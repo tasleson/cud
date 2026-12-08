@@ -2,11 +2,14 @@
 //! then add one line to [`register_builtin`].
 
 mod apply_patch;
+mod diff;
 mod edit;
 mod env;
 mod fsutil;
+mod git;
 mod glob;
 mod grep;
+mod limits;
 mod list_dir;
 mod path;
 mod read_file;
@@ -17,9 +20,11 @@ mod walk;
 mod write;
 
 pub use apply_patch::ApplyPatch;
+pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
 pub use fsutil::{atomic_write, resolve_for_write};
+pub use git::{GitBlame, GitDiff, GitLog, GitStatus};
 pub use glob::Glob;
 pub use grep::Grep;
 pub use list_dir::ListDir;
@@ -51,7 +56,12 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
         .register(Edit::new(env.clone()))
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
-        .register(ApplyPatch::new(env.clone()));
+        .register(ApplyPatch::new(env.clone()))
+        .register(Diff)
+        .register(GitStatus)
+        .register(GitDiff)
+        .register(GitLog)
+        .register(GitBlame);
 }
 
 #[cfg(test)]
@@ -69,7 +79,12 @@ mod tests {
             names,
             [
                 "apply_patch",
+                "diff",
                 "edit",
+                "git_blame",
+                "git_diff",
+                "git_log",
+                "git_status",
                 "glob",
                 "grep",
                 "list_dir",

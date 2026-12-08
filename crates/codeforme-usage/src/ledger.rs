@@ -51,16 +51,16 @@ const RFC3339_LOCAL: &str = "%Y-%m-%dT%H:%M:%S%:z";
 /// Each entry also stores its full RFC 3339 timestamp (with offset), so the data stays
 /// unambiguous if the time zone changes.
 pub fn today() -> String {
-    local_date(&jiff::Zoned::now())
+    local_date(&jiff::ZonedDateTime::now())
 }
 
-fn local_date(t: &jiff::Zoned) -> String {
+fn local_date(t: &jiff::ZonedDateTime) -> String {
     t.date().to_string()
 }
 
 impl LedgerEntry {
     pub fn now(session: &str, record: &RequestRecord) -> LedgerEntry {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         LedgerEntry {
             ts: now.timestamp().as_second(),
             date: local_date(&now),
