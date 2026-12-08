@@ -1,6 +1,6 @@
 //! The [`ToolGate`] that applies a [`Policy`] and asks the user when needed.
 
-use crate::request::{Request, describe};
+use crate::request::{Request, describe_with};
 use crate::rules::{Decision, Policy, ReviewLock};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate};
@@ -43,8 +43,12 @@ impl Prompter for UnavailablePrompter {
     }
 }
 
+/// Says which language server command a file would start, for the prompt.
+pub type LspCommandLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub struct PermissionGate {
     policy: Policy,
+    lsp_command: Option<LspCommandLookup>,
     prompter: Arc<dyn Prompter>,
     /// Calls of one turn run concurrently; prompts must not interleave.
     prompt_lock: Mutex<()>,
@@ -55,8 +59,15 @@ impl PermissionGate {
         PermissionGate {
             policy,
             prompter,
+            lsp_command: None,
             prompt_lock: Mutex::new(()),
         }
+    }
+
+    /// Name the language server program in the prompts of the `lsp_*` tools.
+    pub fn with_lsp_command(mut self, lookup: LspCommandLookup) -> PermissionGate {
+        self.lsp_command = Some(lookup);
+        self
     }
 
     pub fn review_lock(&self) -> ReviewLock {
@@ -105,8 +116,9 @@ impl PermissionGate {
 #[async_trait]
 impl ToolGate for PermissionGate {
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String> {
-        self.check(&describe(tool, input, &ctx.workspace_root), &ctx.cancel)
-            .await
+        let lookup = |path: &str| self.lsp_command.as_ref().and_then(|f| f(path));
+        let request = describe_with(tool, input, &ctx.workspace_root, &lookup);
+        self.check(&request, &ctx.cancel).await
     }
 
     fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter> {

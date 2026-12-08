@@ -459,6 +459,132 @@ fn shown_locations_outside_the_workspace_carry_no_source() {
 }
 
 #[test]
+fn server_paths_are_resolved_before_they_are_read_or_shown() {
+    let mut f = Fixture::new(&[("a.rs", MAIN), ("secret/s.rs", "fn hidden() {}\n")]);
+    f.deny(&["secret/**"]);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("o.rs"), "pub fn leaked() {}\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("o.rs"), f.root().join("link.rs")).unwrap();
+    std::os::unix::fs::symlink(f.root().join("secret"), f.root().join("alias")).unwrap();
+    let ctx = f.ctx();
+    let root = f.root().canonicalize().unwrap();
+    let vis = Visibility::new(&root, &ctx);
+    let mut s = Shower::new(&root, &vis, Encoding::Utf16);
+    let at = Position::new(0, 4);
+    let render = |s: &mut Shower<'_>, p: PathBuf| s.show(&p, at).map(|s| s.render());
+    // a `..` that leaves the workspace and comes back is still the workspace's file
+    assert_eq!(
+        render(&mut s, root.join("secret/../a.rs")).as_deref(),
+        Some("a.rs:1:5: fn foo() {}")
+    );
+    // a `..` that ends outside shows the place but not the source
+    let escape = root
+        .join("../")
+        .join(outside.path().file_name().unwrap())
+        .join("o.rs");
+    let shown = render(&mut s, escape).unwrap();
+    assert!(
+        shown.ends_with("(outside the workspace)") && !shown.contains("leaked"),
+        "{shown}"
+    );
+    // a link in the workspace to a file outside is outside, and is not read
+    let shown = render(&mut s, root.join("link.rs")).unwrap();
+    assert!(
+        shown.ends_with("(outside the workspace)") && !shown.contains("leaked"),
+        "{shown}"
+    );
+    // a denied directory is hidden however it is reached
+    for hidden in ["secret/s.rs", "secret/../secret/s.rs", "alias/s.rs"] {
+        assert_eq!(render(&mut s, root.join(hidden)), None, "{hidden}");
+    }
+    assert!(s.is_hidden(&root.join("alias/s.rs")));
+}
+
+#[tokio::test]
+async fn hover_text_from_a_hidden_definition_is_withheld() {
+    let mut r = rig(
+        &[
+            ("a.rs", "fn main() { hidden(); }\n"),
+            ("secret/s.rs", "fn hidden() {}\n"),
+        ],
+        Options::default(),
+    );
+    // the server learns of the secret file while it is allowed
+    r.hover(json!({"path": "secret/s.rs", "line": 1, "symbol": "hidden"}))
+        .await
+        .unwrap();
+    let out = r
+        .hover(json!({"path": "a.rs", "line": 1, "symbol": "hidden"}))
+        .await
+        .unwrap();
+    assert!(out.contains("hidden at 0:"), "{out}");
+    r.f.deny(&["secret/**"]);
+    let out = r
+        .hover(json!({"path": "a.rs", "line": 1, "symbol": "hidden"}))
+        .await
+        .unwrap();
+    assert!(
+        out.contains("withheld")
+            && !out.contains("hidden at")
+            && out.contains("hidden by permission rules)"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn the_unsandboxed_note_is_in_every_result_not_just_the_first() {
+    let r = rig(&[("a.rs", MAIN)], Options::default());
+    r.lsp
+        .0
+        .notes
+        .lock()
+        .unwrap()
+        .push(unsandboxed_note("Landlock is not available"));
+    let input = json!({"path": "a.rs", "line": 1, "symbol": "foo"});
+    for _ in 0..2 {
+        for out in [
+            r.def(input.clone()).await.unwrap(),
+            r.hover(input.clone()).await.unwrap(),
+            r.refs(input.clone()).await.unwrap(),
+            r.diag(json!({"path": "a.rs"})).await.unwrap(),
+        ] {
+            assert!(
+                out.starts_with("[sandbox: Landlock is not available; the language server runs WITHOUT write restrictions]\n"),
+                "{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_server_command_is_known_from_the_configuration() {
+    let lsp = Lsp::new(ToolEnv::detached(), SandboxConfig::default(), fake_config());
+    assert_eq!(
+        lsp.server_command("src/a.rs").as_deref(),
+        Some("fake-server")
+    );
+    assert_eq!(lsp.server_command("a.unknownext"), None);
+    assert_eq!(lsp.server_command("Makefile"), None);
+    let off = LspConfig {
+        servers: BTreeMap::from([(
+            "fake".to_string(),
+            ServerEntry {
+                command: Some("fake-server".into()),
+                args: Some(vec!["--stdio".into()]),
+                extensions: Some(vec!["zz".into()]),
+                ..ServerEntry::default()
+            },
+        )]),
+        ..LspConfig::default()
+    };
+    let lsp = Lsp::new(ToolEnv::detached(), SandboxConfig::default(), off);
+    assert_eq!(
+        lsp.server_command("x.zz").as_deref(),
+        Some("fake-server --stdio")
+    );
+}
+
+#[test]
 fn the_tools_are_registered_with_object_schemas() {
     let lsp = Lsp::new(
         ToolEnv::detached(),

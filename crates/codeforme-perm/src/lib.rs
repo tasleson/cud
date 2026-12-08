@@ -26,9 +26,12 @@ mod request;
 mod rules;
 mod shell;
 
-pub use gate::{Answer, PermissionGate, Prompter, UnavailablePrompter};
+pub use gate::{Answer, LspCommandLookup, PermissionGate, Prompter, UnavailablePrompter};
 pub use hard_deny::{bash_hard_deny, write_hard_deny};
-pub use request::{Request, ToolClass, classify, describe, escape_control, runs_project_code};
+pub use request::{
+    LspCommandFor, Request, ToolClass, classify, describe, describe_with, escape_control,
+    runs_project_code,
+};
 pub use rules::{
     Action, Decision, LintAccess, Mode, PermissionsConfig, Policy, PolicyError, ReviewLock, Rule,
 };

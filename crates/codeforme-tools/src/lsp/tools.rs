@@ -173,6 +173,33 @@ pub(super) struct Shower<'a> {
     texts: HashMap<PathBuf, Option<String>>,
 }
 
+/// What a path the server named is to the workspace.
+enum Place {
+    Outside,
+    /// A permission rule hides it.
+    Hidden,
+    Inside {
+        /// Workspace-relative, `/`-separated, after resolving links.
+        rel: String,
+        canonical: PathBuf,
+    },
+}
+
+/// `path` with `.` and `..` components folded away, without touching the file system.
+fn lexically_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// One location, ready to sort and print.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Shown {
@@ -224,26 +251,51 @@ impl<'a> Shower<'a> {
             .as_deref()
     }
 
+    /// Where a file the server named really is. The path comes from the server, so `..`
+    /// and symlinks are resolved first: a link inside the workspace to a file outside is
+    /// outside, and a path under a denied directory is hidden however it is spelled.
+    fn place(&self, path: &Path) -> Place {
+        let lexical = lexically_clean(path);
+        let canonical = path.canonicalize().unwrap_or_else(|_| lexical.clone());
+        let Ok(inside) = canonical.strip_prefix(self.root) else {
+            return Place::Outside;
+        };
+        let rel = shown(self.root, &self.root.join(inside));
+        // a rule written against the link's own name counts too
+        let named = lexical
+            .strip_prefix(self.root)
+            .map(|r| shown(self.root, &self.root.join(r)));
+        if self.vis.hide_rel(&rel) || named.is_ok_and(|n| self.vis.hide_rel(&n)) {
+            return Place::Hidden;
+        }
+        Place::Inside { rel, canonical }
+    }
+
+    /// Whether a permission rule hides the file at `path`.
+    pub(super) fn is_hidden(&self, path: &Path) -> bool {
+        matches!(self.place(path), Place::Hidden)
+    }
+
     /// `None` when a permission rule hides the file.
     pub(super) fn show(&mut self, path: &Path, start: Position) -> Option<Shown> {
         let line = start.line + 1;
-        let Ok(rel) = path.strip_prefix(self.root) else {
+        let (rel, canonical) = match self.place(path) {
+            Place::Hidden => return None,
             // a dependency or the standard library: where, but not what (the file is not
             // the workspace's to read)
-            return Some(Shown {
-                path: path.display().to_string(),
-                line,
-                column: start.character as usize + 1,
-                source: String::new(),
-                outside: true,
-            });
+            Place::Outside => {
+                return Some(Shown {
+                    path: path.display().to_string(),
+                    line,
+                    column: start.character as usize + 1,
+                    source: String::new(),
+                    outside: true,
+                });
+            }
+            Place::Inside { rel, canonical } => (rel, canonical),
         };
-        let rel = shown(self.root, &self.root.join(rel));
-        if self.vis.hide_rel(&rel) {
-            return None;
-        }
         let encoding = self.encoding;
-        let (column, source) = match self.text(path) {
+        let (column, source) = match self.text(&canonical) {
             Some(text) => {
                 let line_text = Lines::new(text).get(start.line as usize).unwrap_or("");
                 (
@@ -290,9 +342,9 @@ fn asked(input_path: &str, line: usize, spot: &Spot, symbol: Option<&str>) -> St
     }
 }
 
-/// The footer for output that the server's notes belong to (sandbox not applied).
+/// The lines every result carries when the sandbox could not be applied to the servers.
 fn notes(lsp: &Lsp) -> String {
-    lsp.take_notes().iter().map(|n| format!("{n}\n")).collect()
+    lsp.notes().iter().map(|n| format!("{n}\n")).collect()
 }
 
 pub struct LspDefinition {
@@ -483,13 +535,39 @@ impl Tool for LspHover {
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: PlainInput = ToolError::parse_input(input)?;
         let file = Target::resolve(ctx, Some(&input.path))?;
-        let op: Op<Option<String>> = Arc::new(|server, uri, pos, cancel| {
-            Box::pin(async move { server.hover(&uri, pos, &cancel).await })
+        // The hover text quotes the definition, which may be in a file a rule hides; where
+        // it is comes from a second question, and a failure to answer it does not stop
+        // the hover.
+        let op: Op<(Option<String>, Vec<Location>)> = Arc::new(|server, uri, pos, cancel| {
+            Box::pin(async move {
+                let text = server.hover(&uri, pos, &cancel).await?;
+                let defined = if text.is_some() && server.capabilities().definition {
+                    server
+                        .definition(&uri, pos, &cancel)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok((text, defined))
+            })
         });
         let q = query(&self.lsp, ctx, &file, input.line, input.at(), op).await?;
         let what = asked(&input.path, input.line, &q.spot, input.symbol.as_deref());
         let mut out = notes(&self.lsp);
-        match &q.value {
+        let (text, defined) = &q.value;
+        let shower = Shower::new(&file.root, &file.vis, q.encoding);
+        let withheld = defined
+            .iter()
+            .filter_map(|l| uri_to_path(&l.uri))
+            .any(|p| shower.is_hidden(&p));
+        match text {
+            Some(_) if withheld => {
+                let _ = writeln!(
+                    out,
+                    "hover text for {what} withheld: it comes from a file hidden by permission rules."
+                );
+            }
             Some(text) => {
                 let _ = write!(out, "{what}:\n{text}\n");
             }
@@ -500,6 +578,7 @@ impl Tool for LspHover {
                 );
             }
         }
+        out.push_str(&file.vis.note());
         Ok(ToolOutput::text(cap_output(
             out,
             "ask about a smaller symbol",
@@ -758,11 +837,16 @@ impl LspDiagnostics {
     fn touched(&self, target: &Target, manager: &codeforme_lsp::Manager) -> (Vec<PathBuf>, usize) {
         let mut all: BTreeSet<PathBuf> = self.lsp.env().written_files().into_iter().collect();
         all.extend(manager.open_files());
+        // links are resolved: a file written through a link to somewhere else is not the
+        // workspace's, and the rules apply to where it really is
         let usable: Vec<PathBuf> = all
             .into_iter()
+            .filter_map(|p| p.canonicalize().ok())
             .filter(|p| p.strip_prefix(&target.root).is_ok() && p.is_file())
             .filter(|p| !target.vis.hide(p))
             .filter(|p| manager.spec_for(p).is_ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let skipped = usable.len().saturating_sub(MAX_FILES);
         (usable.into_iter().take(MAX_FILES).collect(), skipped)

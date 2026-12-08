@@ -297,7 +297,13 @@ fn lint_summary(input: &Value, root: &Path) -> String {
 }
 
 /// The prompt line for a language server tool.
-fn lsp_summary(tool: &str, input: &Value, root: &Path, shown: &dyn Fn(&str) -> String) -> String {
+fn lsp_summary(
+    tool: &str,
+    input: &Value,
+    root: &Path,
+    shown: &dyn Fn(&str) -> String,
+    lsp_command: LspCommandFor<'_>,
+) -> String {
     let at = match (
         input.get("path").and_then(Value::as_str),
         input.get("line").and_then(Value::as_u64),
@@ -313,14 +319,34 @@ fn lsp_summary(tool: &str, input: &Value, root: &Path, shown: &dyn Fn(&str) -> S
     if outside {
         return format!("{tool} {at}: outside the workspace");
     }
+    let server = input
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(lsp_command)
+        .map_or(String::new(), |c| {
+            format!(" `{}`", escape_control(&c, false))
+        });
     format!(
-        "{tool} {at}: asks the language server for the file's language, starting it if needed; it runs project code (build scripts, proc macros, plugins) in the shell sandbox"
+        "{tool} {at}: asks the language server{server} for the file's language, starting it if needed; it runs project code (build scripts, proc macros, plugins) in the shell sandbox"
     )
 }
+
+/// Names the program of the language server that would handle a file, when known.
+pub type LspCommandFor<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Build the [`Request`] for a call. Never fails: malformed input yields a request with
 /// what could be extracted (the tool itself will reject the input afterwards).
 pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
+    describe_with(tool, input, root, &|_| None)
+}
+
+/// [`describe`], with the means to say which language server command a file would start.
+pub fn describe_with(
+    tool: &str,
+    input: &Value,
+    root: &Path,
+    lsp_command: LspCommandFor<'_>,
+) -> Request {
     let str_field = |k: &str| input.get(k).and_then(Value::as_str);
     // text from the model that ends up in the one-line summary
     let shown = |k: &str| escape_control(str_field(k).unwrap_or("?"), false);
@@ -399,7 +425,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
             }
         }
         LINT_TOOL => lint_summary(input, root),
-        t if is_lsp_tool(t) => lsp_summary(t, input, root, &shown),
+        t if is_lsp_tool(t) => lsp_summary(t, input, root, &shown, lsp_command),
         "audit_dependencies" => {
             let target = str_field("path").map_or("Cargo.lock".into(), |_| shown("path"));
             let when = if input.get("refresh").and_then(Value::as_bool) == Some(true) {
@@ -620,6 +646,20 @@ mod tests {
             r.summary
                 .starts_with("lsp_references src/a.rs:7: asks the language server")
                 && r.summary.contains("runs project code"),
+            "{}",
+            r.summary
+        );
+        // the server's program is named when it is known, and cannot rewrite the prompt
+        let r = describe_with(
+            "lsp_hover",
+            &json!({"path": "src/a.rs", "line": 1}),
+            root,
+            &|p| p.ends_with(".rs").then(|| "rust-analyzer\n--x".to_string()),
+        );
+        assert!(
+            r.summary.starts_with(
+                "lsp_hover src/a.rs:1: asks the language server `rust-analyzer\\x0a--x` for"
+            ),
             "{}",
             r.summary
         );

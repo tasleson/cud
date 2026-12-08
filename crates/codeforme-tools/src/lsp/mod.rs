@@ -102,6 +102,10 @@ impl Launcher for SandboxLauncher {
         };
         let prepared = prepare(&self.sandbox, &self.workspace);
         let sandboxed = matches!(prepared, Prepared::Enforced(_));
+        let reason = match &prepared {
+            Prepared::Unavailable(why) => why.clone(),
+            _ => String::new(),
+        };
         let (mut child, note) = spawn_with_stdin(&spec, prepared, Stdio::piped(), true).map_err(|e| {
             if sandboxed && e.raw_os_error() == Some(RESTRICT_FAILED_ERRNO) {
                 std::io::Error::other(format!(
@@ -111,10 +115,10 @@ impl Launcher for SandboxLauncher {
                 e
             }
         })?;
-        if let Some(note) = note {
+        if note.is_some() {
             let mut notes = self.notes.lock().unwrap();
-            if !notes.contains(&note) {
-                notes.push(note);
+            if notes.is_empty() {
+                notes.push(unsandboxed_note(&reason));
             }
         }
         Ok(Transport {
@@ -124,6 +128,11 @@ impl Launcher for SandboxLauncher {
             child: Some(child),
         })
     }
+}
+
+/// The line every language server tool result carries when Landlock could not be applied.
+fn unsandboxed_note(reason: &str) -> String {
+    format!("[sandbox: {reason}; the language server runs WITHOUT write restrictions]")
 }
 
 struct Service {
@@ -215,9 +224,24 @@ impl Lsp {
             .map_err(|e| ToolError::Failed(e.clone()))
     }
 
-    /// Notes that belong in the next tool result, once.
-    fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.notes.lock().unwrap())
+    /// Notes that belong in every tool result (the sandbox could not be applied).
+    fn notes(&self) -> Vec<String> {
+        self.0.notes.lock().unwrap().clone()
+    }
+
+    /// The command line of the server that would handle the file at `path` (relative to
+    /// the workspace or absolute): the first enabled server for its extension, installed
+    /// or not. For the permission prompt, which names what is about to be started.
+    pub fn server_command(&self, path: &str) -> Option<String> {
+        let ext = Path::new(path).extension()?.to_str()?;
+        let specs = self.0.config.specs().ok()?;
+        let spec = specs.iter().find(|s| s.enabled && s.handles(ext))?;
+        Some(
+            std::iter::once(spec.command.as_str())
+                .chain(spec.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     fn env(&self) -> &ToolEnv {

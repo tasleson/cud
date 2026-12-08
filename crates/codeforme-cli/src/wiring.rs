@@ -112,7 +112,10 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
     let registry = registry_with_lsp(env, sandbox, &lsp);
     let policy = Policy::new(opts.permissions, opts.mode)?;
-    let permissions = PermissionGate::new(policy, opts.prompter);
+    let permissions = PermissionGate::new(policy, opts.prompter).with_lsp_command(Arc::new({
+        let lsp = lsp.clone();
+        move |path: &str| lsp.server_command(path)
+    }));
     let review_lock = permissions.review_lock();
     let gate = Arc::new(CliGate {
         permissions,
