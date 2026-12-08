@@ -29,7 +29,7 @@
 use crate::limits::cap_output;
 use crate::syntax::sources::{TIME_BUDGET, collect_sources};
 use crate::syntax::{self, Func, LangSpec, Role, children};
-use crate::walk::{Target, Visibility, clamp_results, shown};
+use crate::walk::{Target, Visibility, clamp_results};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
@@ -461,38 +461,29 @@ fn measure_tree(
     totals.unreadable = sources.unreadable;
     sources.check_budget()?;
 
-    let started = Instant::now();
-    let deadline = started + TIME_BUDGET;
     let mut entries = Vec::new();
-    for (file, spec) in sources.files {
-        if started.elapsed() > TIME_BUDGET {
-            totals.timed_out = true;
-            break;
-        }
-        let Ok(source) = std::fs::read(&file) else {
-            totals.unreadable += 1;
-            continue;
-        };
-        let Ok((funcs, syntax_error)) = analyze(spec, &source, deadline) else {
+    let pass = sources.for_each(root, |path, spec, source, deadline| {
+        let Ok((funcs, syntax_error)) = analyze(spec, source, deadline) else {
             totals.failed += 1;
-            continue;
+            return;
         };
         totals.files += 1;
         totals.syntax_errors += usize::from(syntax_error);
         totals.functions += funcs.len();
-        let path = shown(root, &file);
         let listed = |func: &Measured| {
             input.mode == Mode::All || !exceeded(&func.metrics, &limits).is_empty()
         };
         for func in funcs.into_iter().filter(listed) {
             entries.push(Entry {
-                path: path.clone(),
+                path: path.to_string(),
                 score: score(&func.metrics, &limits),
                 over: exceeded(&func.metrics, &limits),
                 func,
             });
         }
-    }
+    });
+    totals.unreadable += pass.unreadable;
+    totals.timed_out = pass.timed_out;
     entries.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)

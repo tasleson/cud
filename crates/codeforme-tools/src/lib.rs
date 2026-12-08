@@ -10,6 +10,7 @@ mod diff;
 mod edit;
 mod env;
 mod find_duplicates;
+mod find_symbol;
 mod fsutil;
 mod git;
 mod gitwatch;
@@ -46,6 +47,7 @@ pub use diff::Diff;
 pub use edit::{Edit, MultiEdit};
 pub use env::{FileStamp, NoRecorder, NoticeSink, PathGuard, Recorder, SavedFile, ToolEnv};
 pub use find_duplicates::FindDuplicates;
+pub use find_symbol::FindSymbol;
 pub use fsutil::{atomic_write, atomic_write_with_mode, resolve_for_read, resolve_for_write};
 pub use git::{
     ChangeScope, ChangedFile, Changes, GitBlame, GitDiff, GitLog, GitStatus, changed_files,
@@ -91,6 +93,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(ScanSecrets)
         .register(CodeMetrics)
         .register(Outline)
+        .register(FindSymbol)
         .register(AuditDependencies::default())
         .register(Lint::new(sandbox.clone()))
         .register(Edit::new(env.clone()))
@@ -126,6 +129,7 @@ mod tests {
                 "diff",
                 "edit",
                 "find_duplicates",
+                "find_symbol",
                 "git_blame",
                 "git_diff",
                 "git_log",

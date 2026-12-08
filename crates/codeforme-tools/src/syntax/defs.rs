@@ -32,6 +32,21 @@ const METHOD_OWNERS: [DefKind; 5] = [
 ];
 
 impl DefKind {
+    pub(crate) const ALL: [DefKind; 12] = [
+        DefKind::Function,
+        DefKind::Method,
+        DefKind::Struct,
+        DefKind::Class,
+        DefKind::Enum,
+        DefKind::Trait,
+        DefKind::Interface,
+        DefKind::Impl,
+        DefKind::Module,
+        DefKind::Const,
+        DefKind::TypeAlias,
+        DefKind::Macro,
+    ];
+
     /// The name tools print and accept.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -48,6 +63,10 @@ impl DefKind {
             DefKind::TypeAlias => "type",
             DefKind::Macro => "macro",
         }
+    }
+
+    pub(crate) fn from_label(label: &str) -> Option<DefKind> {
+        Self::ALL.into_iter().find(|k| k.label() == label)
     }
 }
 
@@ -425,5 +444,13 @@ mod tests {
         for c in CASES {
             assert_eq!(listed(c.ext, c.source), c.expect, "{}", c.label);
         }
+    }
+
+    #[test]
+    fn kind_labels_round_trip() {
+        for k in DefKind::ALL {
+            assert_eq!(DefKind::from_label(k.label()), Some(k));
+        }
+        assert_eq!(DefKind::from_label("nope"), None);
     }
 }
