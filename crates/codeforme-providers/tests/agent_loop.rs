@@ -380,6 +380,16 @@ async fn cancelled_run_still_records_partial_usage_in_the_ledger() {
     .expect("cancellation did not stop the run")
     .unwrap();
     assert_eq!(outcome.finish, FinishReason::Cancelled);
+    // what the user saw is kept as plain assistant text, so a resume shows the same
+    assert_eq!(
+        messages,
+        vec![
+            Message::user_text("go"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "partial".into()
+            }])
+        ]
+    );
     // Reported input is kept; the output placeholder (1) is below what was streamed
     // ("partial" = 7 chars = 2 tokens), so output is estimated and flagged.
     let want = TokenUsage {
@@ -392,6 +402,29 @@ async fn cancelled_run_still_records_partial_usage_in_the_ledger() {
     let entries = ledger.read_all().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].usage, want);
+}
+
+/// Unsigned reasoning and half-streamed tool calls are not kept when a turn is cancelled:
+/// they could not be sent back, and an assistant message of only that would be rejected.
+#[tokio::test]
+async fn cancelled_stream_without_text_adds_no_message() {
+    let provider = Arc::new(
+        MockProvider::new(vec![vec![
+            StreamEvent::ThinkingDelta("pondering".into()),
+            StreamEvent::ToolUseStart {
+                id: "t1".into(),
+                name: "read_file".into(),
+            },
+            StreamEvent::InputJsonDelta("{\"pa".into()),
+        ]])
+        .hanging(),
+    );
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10).with_cancel(token.clone());
+    let mut messages = vec![Message::user_text("go")];
+    let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    assert_eq!(messages, vec![Message::user_text("go")]);
 }
 
 #[tokio::test]

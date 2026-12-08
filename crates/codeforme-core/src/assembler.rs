@@ -154,6 +154,19 @@ impl Assembler {
         }
     }
 
+    /// The text streamed so far, if there is any: what a cancelled turn showed the user.
+    pub fn partial_text(&self) -> Option<String> {
+        let text: String = self
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     pub fn usage(&self) -> TokenUsage {
         self.usage
     }

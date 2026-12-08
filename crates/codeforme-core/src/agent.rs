@@ -274,6 +274,15 @@ impl Agent {
                     _ = self.cancel.cancelled() => {
                         // The request was billed even though we stopped listening.
                         self.record_settled(&asm, &sent, true, on_event);
+                        // What the user already saw is kept, as plain text only: unsigned
+                        // thinking and half-streamed tool calls cannot be sent back. The
+                        // next prompt then follows an assistant message, as usual.
+                        if let Some(text) = asm.partial_text() {
+                            self.push(
+                                messages,
+                                Message::assistant(vec![ContentBlock::Text { text }]),
+                            );
+                        }
                         return Ok(cancelled);
                     }
                     next = stream.next() => next,
