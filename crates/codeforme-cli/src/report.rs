@@ -17,8 +17,14 @@ fn count(n: u64) -> String {
     out
 }
 
-/// Explains the `~` marker.
+/// Explains the `~` marker on this run's figures (and the usage table's).
 pub const ESTIMATE_NOTE: &str = "~ = estimated (about 4 characters per token): a request was interrupted or failed, or the server reported no usage";
+
+/// Explains the `~` marker when only today's total carries it.
+pub const TODAY_ESTIMATE_NOTE: &str = "~ = today's total includes estimated records from earlier requests (about 4 characters per token)";
+
+/// Shown in place of a today figure that cannot be priced but contains estimates.
+const TODAY_UNKNOWN_ESTIMATED: &str = "unknown (includes estimates)";
 
 /// `count` with a `~` prefix for estimated figures.
 fn count_est(n: u64, estimated: bool) -> String {
@@ -60,15 +66,23 @@ pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
             )
         );
     }
+    // The note is only for a `~` that was actually printed. Run tokens always get one when
+    // estimated; today's figure only when it is a price (an unpriced one says so in words).
+    let mut today_marked = false;
     if let Some(t) = today {
-        let _ = write!(
-            s,
-            " | today: {}",
-            cost_label(t.cost, t.unpriced_requests, t.requests, t.usage.estimated)
-        );
+        let label = cost_label(t.cost, t.unpriced_requests, t.requests, t.usage.estimated);
+        today_marked = label.starts_with('~');
+        let label = if t.usage.estimated && label == "unknown" {
+            TODAY_UNKNOWN_ESTIMATED.to_string()
+        } else {
+            label
+        };
+        let _ = write!(s, " | today: {label}");
     }
-    if run.usage.estimated || today.is_some_and(|t| t.usage.estimated) {
+    if run.usage.estimated {
         let _ = write!(s, "\n{ESTIMATE_NOTE}");
+    } else if today_marked {
+        let _ = write!(s, "\n{TODAY_ESTIMATE_NOTE}");
     }
     s
 }
@@ -169,5 +183,90 @@ mod tests {
             ..run
         };
         assert!(!run_summary(&exact, None).contains('~'));
+    }
+
+    #[test]
+    fn summary_marks_and_explains_only_what_it_printed() {
+        let run = |estimated| ModelTotals {
+            requests: 1,
+            usage: TokenUsage {
+                input: 100,
+                output: 5,
+                estimated,
+                ..Default::default()
+            },
+            cost: Cost(1_500_000_000),
+            unpriced_requests: 0,
+        };
+        let today = |estimated, unpriced| Totals {
+            requests: 3,
+            usage: TokenUsage {
+                input: 300,
+                estimated,
+                ..Default::default()
+            },
+            cost: Cost(2_000_000_000_000),
+            unpriced_requests: if unpriced { 3 } else { 0 },
+        };
+        // (run estimated, today estimated, today unpriced) -> (fragments, note shown)
+        type Case = (
+            bool,
+            bool,
+            bool,
+            &'static [&'static str],
+            Option<&'static str>,
+        );
+        let cases: [Case; 6] = [
+            (
+                false,
+                false,
+                false,
+                &["input 100", "cost: $0.0015 | today: $2.0000"],
+                None,
+            ),
+            (false, false, true, &["today: unknown"], None),
+            (
+                false,
+                true,
+                false,
+                &["input 100", "cost: $0.0015 | today: ~$2.0000"],
+                Some(TODAY_ESTIMATE_NOTE),
+            ),
+            (
+                false,
+                true,
+                true,
+                &[
+                    "input 100",
+                    "cost: $0.0015 | today: unknown (includes estimates)",
+                ],
+                None,
+            ),
+            (
+                true,
+                false,
+                false,
+                &["input ~100", "cost: ~$0.0015 | today: $2.0000"],
+                Some(ESTIMATE_NOTE),
+            ),
+            (
+                true,
+                true,
+                false,
+                &["input ~100", "cost: ~$0.0015 | today: ~$2.0000"],
+                Some(ESTIMATE_NOTE),
+            ),
+        ];
+        for (run_est, today_est, unpriced, fragments, note) in cases {
+            let s = run_summary(&run(run_est), Some(&today(today_est, unpriced)));
+            for f in fragments {
+                assert!(s.contains(f), "missing {f:?} in:\n{s}");
+            }
+            for n in [ESTIMATE_NOTE, TODAY_ESTIMATE_NOTE] {
+                assert_eq!(s.contains(n), note == Some(n), "note {n:?} in:\n{s}");
+            }
+            // No note without a printed `~`, and never a `~` outside the cases above.
+            assert_eq!(s.contains('~'), run_est || note.is_some(), "{s}");
+        }
     }
 }
