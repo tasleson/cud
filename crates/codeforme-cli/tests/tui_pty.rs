@@ -11,7 +11,8 @@
 //! dev-dependency turns on for its tests; a release build does not have it. A second test
 //! drives a real server and only runs when `CODEFORME_PTY_LIVE_CONFIG` names a config file
 //! (and `CODEFORME_PTY_LIVE_ARGS` the `chat` arguments, e.g. `--provider lm --model m`);
-//! otherwise it prints a `SKIP` line and passes without testing anything.
+//! without them it fails on purpose, so skip it (`--skip live_one_prompt`) for the offline
+//! suite.
 
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -208,7 +209,13 @@ fn codeforme_pid(tui: &Tui) -> String {
 #[test]
 #[ignore = "needs a pty"]
 fn external_signals_restore_the_terminal() {
-    for signal in ["TERM", "HUP", "INT", "QUIT"] {
+    // (signal, exit status: 128 plus the signal number)
+    for (signal, exit) in [
+        ("TERM", "EXIT=143"),
+        ("HUP", "EXIT=129"),
+        ("INT", "EXIT=130"),
+        ("QUIT", "EXIT=131"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut tui, _ws) = start_with_script(dir.path(), "[]");
         tui.wait_for("ready", Duration::from_secs(20));
@@ -218,9 +225,29 @@ fn external_signals_restore_the_terminal() {
             .status()
             .expect("run kill");
         assert!(status.success(), "kill -{signal} {pid}");
-        assert_restored(&tui, "EXIT=0");
+        assert_restored(&tui, exit);
         let _ = tui.child.wait();
     }
+}
+
+/// Signals sent back to back must still end the process with the signal's status and the
+/// terminal restored, whether the orderly shutdown or the forced exit of the second one
+/// gets there first. (A loop that is really stuck cannot be arranged from outside; the
+/// repeat decision itself is unit tested.)
+#[test]
+#[ignore = "needs a pty"]
+fn two_signals_in_a_row_still_restore_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, _ws) = start_with_script(dir.path(), "[]");
+    tui.wait_for("ready", Duration::from_secs(20));
+    let pid = codeforme_pid(&tui);
+    // the second may find the process gone already, which is fine
+    let _ = std::process::Command::new("sh")
+        .args(["-c", &format!("kill -TERM {pid}; kill -TERM {pid}")])
+        .status()
+        .expect("run kill");
+    assert_restored(&tui, "EXIT=143");
+    let _ = tui.child.wait();
 }
 
 /// A turn whose task panics must not take the terminal down (the panic is not on the UI

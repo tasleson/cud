@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::report::run_summary;
 use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
 use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
-use crate::terminal::{Terminal, TerminalGuard};
+use crate::terminal::{Terminal, TerminalGuard, restore};
 use crate::usage_cmd::usage_text;
 use anyhow::{Result, bail};
 use codeforme_core::{CancellationToken, FinishReason, plural};
@@ -21,6 +21,7 @@ use codeforme_usage::{Cost, Ledger};
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -38,7 +39,10 @@ enum Msg {
     },
     /// The turn's task died without reporting back.
     TurnLost(String),
-    Quit,
+    /// A signal (its number) asked the process to end.
+    Terminated(i32),
+    /// A thread the UI cannot work without died; the text says what.
+    Fatal(String),
 }
 
 enum Slot {
@@ -60,6 +64,10 @@ struct Chat {
     /// The session the running turn belongs to, to reopen it if the turn dies.
     running_session: Option<String>,
     replies: Arc<Replies>,
+    /// What the process exits with: 0, or 128 plus the signal that ended it.
+    exit_code: u8,
+    /// Why the session ended against the user's wishes, to report once the terminal is back.
+    fatal: Option<String>,
 }
 
 pub fn is_interactive() -> bool {
@@ -172,6 +180,8 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         cancel: None,
         running_session: None,
         replies,
+        exit_code: 0,
+        fatal: None,
     };
     let signals = SignalWatcher::register()?;
     let (guard, mut terminal) = TerminalGuard::enter()?;
@@ -185,19 +195,48 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
     if let Some(line) = last? {
         eprintln!("{line}");
     }
-    Ok(ExitCode::SUCCESS)
+    if let Some(why) = chat.fatal {
+        bail!(why);
+    }
+    Ok(ExitCode::from(chat.exit_code))
+}
+
+/// Tells the loop to end the session when the thread or task holding it dies by panic, so
+/// the UI never stays up without its input or its clock.
+struct DeathNotice {
+    tx: UnboundedSender<Msg>,
+    what: &'static str,
+}
+
+impl Drop for DeathNotice {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.tx.send(Msg::Fatal(format!(
+                "the {} stopped unexpectedly",
+                self.what
+            )));
+        }
+    }
 }
 
 fn spawn_input_thread(tx: UnboundedSender<Msg>) {
     // Blocking reads on their own thread; it ends with the process.
     std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            let ev = match ev {
-                TermEvent::Key(k) => Event::Key(k),
-                TermEvent::Mouse(m) => Event::Mouse(m),
-                TermEvent::Paste(p) => Event::Paste(p),
-                TermEvent::Resize(w, h) => Event::Resize(w, h),
-                _ => continue,
+        let _notice = DeathNotice {
+            tx: tx.clone(),
+            what: "keyboard input thread",
+        };
+        loop {
+            let ev = match event::read() {
+                Ok(TermEvent::Key(k)) => Event::Key(k),
+                Ok(TermEvent::Mouse(m)) => Event::Mouse(m),
+                Ok(TermEvent::Paste(p)) => Event::Paste(p),
+                Ok(TermEvent::Resize(w, h)) => Event::Resize(w, h),
+                Ok(_) => continue,
+                Err(e) => {
+                    let _ = tx.send(Msg::Fatal(format!("cannot read the terminal: {e}")));
+                    break;
+                }
             };
             if tx.send(Msg::Ui(ev)).is_err() {
                 break;
@@ -208,6 +247,10 @@ fn spawn_input_thread(tx: UnboundedSender<Msg>) {
 
 fn spawn_ticker(tx: UnboundedSender<Msg>) {
     tokio::spawn(async move {
+        let _notice = DeathNotice {
+            tx: tx.clone(),
+            what: "ticker",
+        };
         let mut interval = tokio::time::interval(TICK);
         loop {
             interval.tick().await;
@@ -220,8 +263,26 @@ fn spawn_ticker(tx: UnboundedSender<Msg>) {
 
 /// Signals that end the session cleanly, which also puts the terminal back. SIGINT and
 /// SIGQUIT only arrive from outside (`kill`): Ctrl-C and Ctrl-\\ are plain keys in raw mode.
+/// The first one asks the loop to quit; a second one exits at once, for a loop that is stuck.
 struct SignalWatcher {
-    streams: Vec<tokio::signal::unix::Signal>,
+    streams: Vec<(i32, tokio::signal::unix::Signal)>,
+}
+
+/// The process exit status for death by signal, by the Unix convention.
+fn signal_exit_code(signal: i32) -> u8 {
+    const SIGNAL_EXIT_BASE: i32 = 128;
+    u8::try_from(SIGNAL_EXIT_BASE + signal).unwrap_or(u8::MAX)
+}
+
+/// Remembers that a signal was already seen.
+#[derive(Default)]
+struct Escalation(AtomicBool);
+
+impl Escalation {
+    /// Whether this is a repeat, which must end the process without waiting.
+    fn is_repeat(&self) -> bool {
+        self.0.swap(true, Ordering::SeqCst)
+    }
 }
 
 impl SignalWatcher {
@@ -236,17 +297,27 @@ impl SignalWatcher {
             SignalKind::quit(),
         ]
         .into_iter()
-        .map(signal)
+        .map(|kind| Ok((kind.as_raw_value(), signal(kind)?)))
         .collect::<std::io::Result<_>>()?;
         Ok(SignalWatcher { streams })
     }
 
     fn spawn(self, tx: UnboundedSender<Msg>) {
-        for mut stream in self.streams {
-            let tx = tx.clone();
+        let escalation = Arc::new(Escalation::default());
+        for (number, mut stream) in self.streams {
+            let (tx, escalation) = (tx.clone(), escalation.clone());
             tokio::spawn(async move {
-                stream.recv().await;
-                let _ = tx.send(Msg::Quit);
+                let _notice = DeathNotice {
+                    tx: tx.clone(),
+                    what: "signal handler",
+                };
+                while stream.recv().await.is_some() {
+                    if escalation.is_repeat() {
+                        restore();
+                        std::process::exit(i32::from(signal_exit_code(number)));
+                    }
+                    let _ = tx.send(Msg::Terminated(number));
+                }
             });
         }
     }
@@ -323,7 +394,14 @@ impl Chat {
     /// Returns whether the screen needs redrawing.
     fn handle(&mut self, msg: Msg, app: &mut App, quit: &mut bool) -> bool {
         match msg {
-            Msg::Quit => *quit = true,
+            Msg::Terminated(signal) => {
+                self.exit_code = signal_exit_code(signal);
+                *quit = true;
+            }
+            Msg::Fatal(why) => {
+                self.fatal = Some(why);
+                *quit = true;
+            }
             Msg::Ui(Event::Tick) => {
                 let busy = app.is_busy();
                 app.update(Event::Tick);
@@ -679,6 +757,52 @@ mod tests {
 
     const ANTH: &str = "anthropic";
     const LOCAL: &str = "local";
+
+    #[test]
+    fn a_panicking_helper_asks_the_loop_to_end_the_session() {
+        let (tx, mut rx) = unbounded_channel::<Msg>();
+        // a helper that finishes normally says nothing
+        let quiet = tx.clone();
+        std::thread::spawn(move || {
+            let _notice = DeathNotice {
+                tx: quiet,
+                what: "quiet",
+            };
+        })
+        .join()
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        let dying = tx.clone();
+        let result = std::thread::spawn(move || {
+            let _notice = DeathNotice {
+                tx: dying,
+                what: "test helper",
+            };
+            panic!("boom");
+        })
+        .join();
+        assert!(result.is_err());
+        match rx.try_recv() {
+            Ok(Msg::Fatal(why)) => assert_eq!(why, "the test helper stopped unexpectedly"),
+            _ => panic!("expected Msg::Fatal"),
+        }
+    }
+
+    #[test]
+    fn signals_exit_with_128_plus_their_number() {
+        // (signal, exit status)
+        for (signal, code) in [(1, 129), (2, 130), (3, 131), (15, 143)] {
+            assert_eq!(signal_exit_code(signal), code);
+        }
+    }
+
+    #[test]
+    fn only_a_second_signal_forces_the_exit() {
+        let e = Escalation::default();
+        assert!(!e.is_repeat());
+        assert!(e.is_repeat());
+        assert!(e.is_repeat());
+    }
 
     fn facts<'a>(
         before: (&'a str, &'a str, &'a str),

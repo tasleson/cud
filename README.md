@@ -255,9 +255,13 @@ is out of view. Cancelling the turn closes it. Warnings that `run` prints to std
 (for example that a shell command changed `.git/hooks`) appear in the transcript.
 
 The terminal is restored when the UI thread panics and on SIGTERM, SIGHUP, SIGINT and
-SIGQUIT. A panic inside a turn does not end the UI: the turn is reported as crashed,
-the session is reopened from what was saved, and you send the message again. SIGKILL
-cannot be handled and leaves the terminal as it was.
+SIGQUIT, and the process then exits with 128 plus the signal number (143, 129, 130,
+131), like `run`; leaving with /quit or Ctrl-D exits 0. A second signal while it is
+still shutting down exits at once. A panic inside a turn does not end the UI: the turn
+is reported as crashed, the session is reopened from what was saved, and you send the
+message again. If the input thread dies the session ends with an error after the
+terminal is restored, rather than staying up unable to read keys. SIGKILL cannot be
+handled and leaves the terminal as it was.
 
 A session is used by one process at a time. It is locked while open, so resuming it a
 second time, or running `codeforme undo` on it, is refused with the pid that holds it

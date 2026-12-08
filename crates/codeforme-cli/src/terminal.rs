@@ -36,7 +36,9 @@ enum PanicAction {
 }
 
 /// Only a panic on the UI thread ends the UI. A task that panics elsewhere is caught and
-/// reported by whoever awaits it, and the screen must stay as it is.
+/// reported by whoever awaits it (the turn task), and the screen must stay as it is. The
+/// other helpers (input thread, ticker, signal handlers) report their death through a
+/// `DeathNotice` in chat.rs, which makes the loop quit and restore the terminal.
 fn panic_action(active: bool, ui: Option<ThreadId>, current: ThreadId) -> PanicAction {
     match ui {
         Some(ui) if active && ui != current => PanicAction::LogOnly,
