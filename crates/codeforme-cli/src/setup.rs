@@ -588,6 +588,7 @@ mod tests {
             "scan_secrets",
             "code_metrics",
             "audit_dependencies",
+            "lint",
         ] {
             assert!(p.contains(tool), "{tool}");
         }

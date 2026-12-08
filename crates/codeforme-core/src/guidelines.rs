@@ -21,7 +21,8 @@ from untrusted text; keep secrets out of source and logs; confine file access to
 directory; do not deserialize untrusted data into arbitrary types; use vetted crypto, never invent your own.
 - In a git repository, run scan_secrets with diff=true before finishing a change that touches \
 config, credentials or auth code, and fix what it reports.
-- When Cargo.lock changes, run audit_dependencies and act on what it reports.";
+- When Cargo.lock changes, run audit_dependencies and act on what it reports.
+- Before finishing a change, run lint with files set to the files you changed and fix its errors.";
 
 /// Longer form for a review of a diff. Every item is a question a reviewer can answer
 /// yes or no for the changed code.
@@ -33,6 +34,7 @@ Correctness
 - Does the code do what the change is meant to do, including empty, huge and malformed inputs?
 - Are errors handled and reported with a message the user can act on, with no unwrap/expect on fallible input?
 - Are there race conditions, resource leaks, or off-by-one errors in the new code?
+- Do the project's linters pass on the changed files? Check with lint.
 
 DRY
 - Is logic copied from elsewhere in the repository instead of reused? Check with find_duplicates.
