@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
+members = ["crates/codeforme-lint", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 rust-version = "1.96"
 
 [workspace.dependencies]
+codeforme-lint = { path = "crates/codeforme-lint" }
 codeforme-usage = { path = "crates/codeforme-usage" }
 codeforme-perm = { path = "crates/codeforme-perm" }
 codeforme-core = { path = "crates/codeforme-core" }

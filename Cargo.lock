@@ -371,6 +371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeforme-lint"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codeforme-perm"
 version = "0.1.0"
 dependencies = [
