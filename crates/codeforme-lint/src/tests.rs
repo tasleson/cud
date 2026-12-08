@@ -431,3 +431,73 @@ fn long_file_lists_are_summarized_in_the_prompt_line() {
     );
     assert_eq!(p.runs[0].args.len(), 2 + 12);
 }
+
+#[test]
+fn clippy_places_findings_from_macro_expansions_at_the_call_site() {
+    // the lint fires in a macro_rules body (src/macros.rs), expanded in two steps: the inner
+    // macro is invoked from the outer one, which the user invoked at src/lib.rs:12
+    let nested = r#"{"reason":"compiler-message","message":{"message":"needless","code":{"code":"clippy::needless_return"},"level":"warning","spans":[{"file_name":"src/macros.rs","line_start":3,"column_start":5,"is_primary":true,"expansion":{"span":{"file_name":"src/macros.rs","line_start":8,"column_start":9,"is_primary":false,"expansion":{"span":{"file_name":"src/lib.rs","line_start":12,"column_start":1,"is_primary":false,"expansion":null},"macro_decl_name":"outer!"}},"macro_decl_name":"inner!"}}]}}"#;
+    // a dependency's macro: the span is outside the workspace, the call site is not
+    let external = r#"{"reason":"compiler-message","message":{"message":"x","code":null,"level":"warning","spans":[{"file_name":"/rustc/abc/library/core/src/macros.rs","line_start":1,"column_start":1,"is_primary":true,"expansion":{"span":{"file_name":"src/main.rs","line_start":4,"column_start":5,"is_primary":false,"expansion":null},"macro_decl_name":"assert!"}}]}}"#;
+    assert_eq!(
+        parsers::clippy(&[nested, external].join("\n")).unwrap(),
+        [
+            d(
+                "src/lib.rs",
+                12,
+                1,
+                Severity::Warning,
+                "clippy::needless_return",
+                "needless"
+            ),
+            d("src/main.rs", 4, 5, Severity::Warning, "", "x"),
+        ]
+    );
+}
+
+#[test]
+fn cargo_paths_are_relative_to_the_cargo_workspace_root() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let write = |rel: &str, text: &str| {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+    write("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
+    write("lone/Cargo.toml", "[package]\nname = \"lone\"\n");
+    write(
+        "dotted/Cargo.toml",
+        "[workspace.package]\nversion = \"1\"\n",
+    );
+    write(
+        "pkg/Cargo.toml",
+        "[package]\nname = \"p\"\n[dependencies]\nworkspace = \"1\"\n",
+    );
+    // a member: paths come relative to the root, and only that package is checked
+    let p = plan_in(&t, "crates/a", &[], &[]).unwrap();
+    assert_eq!(p.runs[0].paths_from, root);
+    assert_eq!(p.runs[0].cwd, root.join("crates/a"));
+    assert_eq!(
+        p.runs[0].display(),
+        "cargo clippy --message-format=json --all-targets"
+    );
+    // the workspace root itself lints the whole workspace
+    let p = plan_in(&t, ".", &[], &[]).unwrap();
+    assert_eq!(p.runs[0].paths_from, root);
+    assert!(p.runs[0].display().contains("--workspace"));
+    // a `[workspace.*]` table also makes a root; a package that merely names a key does not
+    assert_eq!(
+        cargo_workspace_root(&root.join("dotted")),
+        root.join("dotted")
+    );
+    assert_eq!(cargo_workspace_root(&root.join("lone")), root);
+    assert!(!declares_workspace("[package]\nworkspace = \"x\"\n"));
+    assert!(declares_workspace("  [workspace]  \n"));
+    // paths printed relative to the root resolve against it, not against the member
+    assert_eq!(
+        workspace_path(&root, &p.runs[0].paths_from, "crates/a/src/lib.rs").as_deref(),
+        Some("crates/a/src/lib.rs")
+    );
+}

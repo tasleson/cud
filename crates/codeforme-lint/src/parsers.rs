@@ -25,10 +25,28 @@ fn json(out: &str) -> Result<Option<Value>, String> {
         .map_err(|e| format!("its output is not JSON ({e})"))
 }
 
+/// Most macro expansions a span is followed through.
+const MAX_EXPANSION_DEPTH: usize = 32;
+
+/// Where a span was written by the user: for code a macro produced, the outermost call site
+/// (the span of the invocation, which is in the user's file even when the macro and the
+/// lint are not), else the span itself.
+fn call_site(span: &Value) -> &Value {
+    let mut cur = span;
+    for _ in 0..MAX_EXPANSION_DEPTH {
+        match cur.get("expansion").and_then(|e| e.get("span")) {
+            Some(next) if next.is_object() => cur = next,
+            _ => break,
+        }
+    }
+    cur
+}
+
 /// `cargo clippy --message-format=json`: one JSON object per line; the compiler messages
 /// carry the findings. A message needs a primary span to point at a place, so the
-/// "N warnings emitted" and "aborting" summaries are dropped. Several targets that compile
-/// the same file report the same finding more than once.
+/// "N warnings emitted" and "aborting" summaries are dropped. A finding inside a macro's
+/// expansion is placed at the macro's call site. Several targets that compile the same
+/// file report the same finding more than once.
 pub(crate) fn clippy(out: &str) -> Result<Vec<RawDiagnostic>, String> {
     let mut found: Vec<RawDiagnostic> = Vec::new();
     for line in out.lines().filter(|l| l.starts_with('{')) {
@@ -49,7 +67,9 @@ pub(crate) fn clippy(out: &str) -> Result<Vec<RawDiagnostic>, String> {
             s.iter()
                 .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
         });
-        let Some(span) = primary else { continue };
+        let Some(span) = primary.map(call_site) else {
+            continue;
+        };
         let d = RawDiagnostic {
             path: text(span, "file_name"),
             line: number(span, "line_start"),

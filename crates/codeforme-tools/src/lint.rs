@@ -343,7 +343,7 @@ fn select(
 ) -> Vec<Diagnostic> {
     raw.into_iter()
         .filter_map(|mut r| {
-            r.path = codeforme_lint::workspace_path(root, &run.cwd, &r.path)?;
+            r.path = codeforme_lint::workspace_path(root, &run.paths_from, &r.path)?;
             (run.only.is_empty() || run.only.contains(&r.path)).then_some(r)
         })
         .filter(|r| !vis.hide_rel(&r.path))
@@ -562,6 +562,51 @@ exit 1
         assert_eq!(
             f.read("args.txt").trim(),
             "check --output-format=json --no-cache app/a.py"
+        );
+    }
+
+    #[tokio::test]
+    async fn clippy_paths_are_relative_to_the_cargo_workspace_root_not_the_member() {
+        let f = Fixture::new(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("crates/a/src/lib.rs", ""),
+        ]);
+        // cargo run in the member prints paths from the workspace root
+        let body = r#"echo "$@" > args.txt
+echo '{"reason":"compiler-message","message":{"message":"m","code":{"code":"clippy::x"},"level":"warning","spans":[{"file_name":"crates/a/src/lib.rs","line_start":3,"column_start":1,"is_primary":true}]}}'
+"#;
+        let tool = lint_with(&f, "clippy", body);
+        let out = run(&f, &tool, json!({"path": "crates/a"})).await;
+        assert!(
+            out.contains("crates/a/src/lib.rs:3:1 warning [clippy/clippy::x] m"),
+            "{out}"
+        );
+        // only the member is checked, not the whole workspace
+        assert_eq!(
+            f.read("crates/a/args.txt").trim(),
+            "clippy --message-format=json --all-targets"
+        );
+        // files filters on the same workspace-relative names
+        let out = run(
+            &f,
+            &tool,
+            json!({"path": "crates/a", "files": ["crates/a/src/lib.rs"]}),
+        )
+        .await;
+        assert!(out.contains("1 finding "), "{out}");
+        let out = run(
+            &f,
+            &tool,
+            json!({"path": "crates/a", "files": ["other.rs"]}),
+        )
+        .await;
+        assert!(!out.contains("lib.rs:3"), "{out}");
+        // from the workspace root the whole workspace is checked
+        run(&f, &tool, json!({})).await;
+        assert_eq!(
+            f.read("args.txt").trim(),
+            "clippy --message-format=json --workspace --all-targets"
         );
     }
 

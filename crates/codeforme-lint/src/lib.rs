@@ -114,6 +114,9 @@ pub struct Linter {
     pub missing_stderr: Option<&'static str>,
     /// A project-local program preferred over the one on `PATH`, relative to the project.
     pub local_program: Option<&'static str>,
+    /// A cargo subcommand: it reports paths relative to the cargo workspace root, which is
+    /// not always the directory it runs in (see [`cargo_workspace_root`]).
+    pub cargo: bool,
     pub parse: Parser,
 }
 
@@ -135,6 +138,7 @@ pub const LINTERS: &[Linter] = &[
         ok_exit_codes: &[0],
         missing_stderr: Some("no such command"),
         local_program: None,
+        cargo: true,
         parse: parsers::clippy,
     },
     Linter {
@@ -148,6 +152,7 @@ pub const LINTERS: &[Linter] = &[
         ok_exit_codes: &[0, 1],
         missing_stderr: None,
         local_program: None,
+        cargo: false,
         parse: parsers::ruff,
     },
     Linter {
@@ -175,6 +180,7 @@ pub const LINTERS: &[Linter] = &[
         ok_exit_codes: &[0, 1],
         missing_stderr: None,
         local_program: Some(ESLINT_LOCAL),
+        cargo: false,
         parse: parsers::eslint,
     },
     Linter {
@@ -189,6 +195,7 @@ pub const LINTERS: &[Linter] = &[
         ok_exit_codes: &[0, 1],
         missing_stderr: None,
         local_program: None,
+        cargo: false,
         parse: parsers::golangci,
     },
     Linter {
@@ -202,6 +209,7 @@ pub const LINTERS: &[Linter] = &[
         ok_exit_codes: &[0, 1],
         missing_stderr: None,
         local_program: None,
+        cargo: false,
         parse: parsers::shellcheck,
     },
 ];
@@ -220,6 +228,9 @@ pub struct Run {
     pub fallback_args: Option<Vec<String>>,
     /// The directory it runs in.
     pub cwd: PathBuf,
+    /// The directory the paths it prints are relative to: `cwd`, except for cargo, which
+    /// reports them relative to the root of the cargo workspace.
+    pub paths_from: PathBuf,
     /// Workspace-relative files the report is limited to (empty: everything). File-scoped
     /// linters get them as arguments too; the report is filtered either way.
     pub only: Vec<String>,
@@ -381,6 +392,16 @@ pub fn plan(req: &Request<'_>) -> Result<Plan, String> {
             .filter(|p| p.is_file())
             .map(|p| p.display().to_string());
         let mut args: Vec<String> = l.args.iter().map(|a| a.to_string()).collect();
+        let paths_from = if l.cargo {
+            cargo_workspace_root(req.dir)
+        } else {
+            req.dir.to_path_buf()
+        };
+        // Run from a member of a larger workspace, `--workspace` would lint all of it
+        // (and take far longer than the directory asked for): check just that package.
+        if l.cargo && paths_from != req.dir {
+            args.retain(|a| a != "--workspace");
+        }
         let fallback = l
             .fallback_args
             .map(|a| a.iter().map(|a| a.to_string()).collect::<Vec<_>>());
@@ -407,12 +428,35 @@ pub fn plan(req: &Request<'_>) -> Result<Plan, String> {
             args,
             fallback_args: fallback,
             cwd: req.dir.to_path_buf(),
+            paths_from,
             only: relevant.iter().map(|(f, _)| (*f).clone()).collect(),
             files_truncated: truncated,
             file_args,
         });
     }
     Ok(plan)
+}
+
+/// Whether the `Cargo.toml` text has a `[workspace]` table (also implied by a
+/// `[workspace.*]` subtable).
+fn declares_workspace(manifest: &str) -> bool {
+    manifest.lines().any(|l| {
+        l.trim()
+            .strip_prefix("[workspace")
+            .is_some_and(|r| r.starts_with(']') || r.starts_with('.'))
+    })
+}
+
+/// The root of the cargo workspace `dir` belongs to: the nearest directory at or above it
+/// whose `Cargo.toml` has a `[workspace]` table (cargo's own rule), else `dir` itself. Cargo
+/// prints the paths in its messages relative to this directory, not to where it ran.
+pub fn cargo_workspace_root(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|d| {
+            std::fs::read_to_string(d.join("Cargo.toml")).is_ok_and(|m| declares_workspace(&m))
+        })
+        .unwrap_or(dir)
+        .to_path_buf()
 }
 
 /// A workspace-relative, `/`-separated form of a path a linter printed, or `None` when it
