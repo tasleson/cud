@@ -120,3 +120,16 @@ CODEFORME_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
 5. **Code intelligence and scale.** Tree-sitter outlines and symbol search, an
    LSP client for definitions, references and diagnostics, an MCP client,
    context compaction, and subagents with separately attributed cost.
+6. **Web research.** `web_search` and `web_fetch` tools so the agent can look
+   up answers online. Pages are fetched with `reqwest` (already a dependency).
+   The main content is extracted with `dom_smoothie`, a port of Mozilla's
+   Readability, and returned as Markdown. `htmd` converts whole pages when
+   Readability finds no article. Search goes through a pluggable backend
+   (self-hosted SearXNG, or a hosted API such as Brave Search). With the
+   Anthropic provider the server-side `web_search` and `web_fetch` tools can be
+   used instead. Pages that need JavaScript can be rendered with
+   `chromiumoxide`, behind an optional `browser` feature. Every fetch honours
+   robots.txt (`texting_robots`) and has size and time limits. Requests to
+   private and loopback addresses are blocked unless allowed. Results are
+   cached on disk. Fetched text is passed to the model as untrusted data, never
+   as instructions.
