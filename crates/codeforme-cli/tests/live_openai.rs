@@ -142,6 +142,9 @@ async fn grep_then_edit_then_undo() {
         ) -> Result<(), String> {
             self.0.authorize(t, i, c).await
         }
+        fn path_filter(&self, tool: &str) -> std::sync::Arc<dyn codeforme_core::PathFilter> {
+            self.0.path_filter(tool)
+        }
         fn begin_turn(&self) {
             self.1.begin_turn();
         }

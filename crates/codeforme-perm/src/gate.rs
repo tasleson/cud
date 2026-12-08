@@ -105,7 +105,7 @@ impl ToolGate for PermissionGate {
             .await
     }
 
-    fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+    fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter> {
         self.policy.path_filter(tool)
     }
 }

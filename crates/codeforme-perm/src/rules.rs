@@ -3,7 +3,7 @@
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
 use crate::request::{Request, ToolClass};
 use crate::shell;
-use codeforme_core::PathFilter;
+use codeforme_core::{AllowAllPaths, PathFilter};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -523,9 +523,9 @@ impl Policy {
     }
 
     /// The paths `tool` must not reveal when it walks directories or reads history: the
-    /// patterns of the configured `deny` rules that apply to it. `None` when no rule does.
+    /// patterns of the configured `deny` rules that apply to it. Hides nothing when no rule does.
     /// Rules without a pattern deny the whole tool and are handled by [`Self::decide`].
-    pub fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+    pub fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter> {
         let matchers: Vec<GlobMatcher> = self
             .config
             .rules
@@ -539,7 +539,11 @@ impl Policy {
                     .map(|g| g.compile_matcher())
             })
             .collect();
-        (!matchers.is_empty()).then(|| Arc::new(DenyFilter { matchers }) as Arc<dyn PathFilter>)
+        if matchers.is_empty() {
+            Arc::new(AllowAllPaths)
+        } else {
+            Arc::new(DenyFilter { matchers })
+        }
     }
 
     /// What answering "always" to `req` would permit for the rest of the session, in words
@@ -1100,11 +1104,11 @@ mod tests {
             ("glob", "keys/a.pem", false),
             ("git_diff", "secrets/deep/k", true),
         ] {
-            let f = p.path_filter(tool).unwrap();
+            let f = p.path_filter(tool);
             assert_eq!(f.is_denied(path), want, "{tool} {path}");
         }
         let none = Policy::new(cfg(&[("bash", Some("rm *"), Deny)], Ask), Mode::Normal).unwrap();
-        assert!(none.path_filter("grep").is_none());
+        assert!(!none.path_filter("grep").is_denied("secrets/k"));
     }
 
     /// Ways of spelling `rm x` that a deny rule `rm *` must still see.

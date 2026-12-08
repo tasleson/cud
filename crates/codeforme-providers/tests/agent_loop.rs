@@ -2,9 +2,9 @@
 
 use async_trait::async_trait;
 use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, AllowAllGate, CancellationToken, ContentBlock, FinishReason,
-    Message, PathFilter, Role, StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate,
-    ToolOutput, ToolRegistry,
+    Agent, AgentConfig, AgentEvent, AllowAllGate, AllowAllPaths, CancellationToken, ContentBlock,
+    FinishReason, Message, PathFilter, Role, StopReason, StreamEvent, Tool, ToolContext, ToolError,
+    ToolGate, ToolOutput, ToolRegistry,
 };
 use codeforme_providers::MockProvider;
 use codeforme_usage::{Cost, PricingTable, TokenUsage, UsageTracker};
@@ -540,6 +540,9 @@ impl ToolGate for TestGate {
             Ok(())
         }
     }
+    fn path_filter(&self, _: &str) -> Arc<dyn PathFilter> {
+        Arc::new(AllowAllPaths)
+    }
     fn begin_turn(&self) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -578,6 +581,9 @@ struct DenyAll;
 impl ToolGate for DenyAll {
     async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
         Err("permission denied: everything".into())
+    }
+    fn path_filter(&self, _: &str) -> Arc<dyn PathFilter> {
+        Arc::new(AllowAllPaths)
     }
 }
 
@@ -620,8 +626,12 @@ async fn the_gates_path_filter_reaches_the_tool() {
         async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
             Ok(())
         }
-        fn path_filter(&self, _: &str) -> Option<Arc<dyn PathFilter>> {
-            self.0.then(|| Arc::new(Secrets) as Arc<dyn PathFilter>)
+        fn path_filter(&self, _: &str) -> Arc<dyn PathFilter> {
+            if self.0 {
+                Arc::new(Secrets)
+            } else {
+                Arc::new(AllowAllPaths)
+            }
         }
     }
     for (filtering, want) in [(true, "denied:true"), (false, "denied:false")] {

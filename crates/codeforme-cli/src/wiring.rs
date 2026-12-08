@@ -44,7 +44,7 @@ impl ToolGate for CliGate {
         self.permissions.authorize(tool, input, ctx).await
     }
 
-    fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+    fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter> {
         self.permissions.path_filter(tool)
     }
 

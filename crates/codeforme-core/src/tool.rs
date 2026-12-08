@@ -48,7 +48,9 @@ impl PathFilter for AllowAllPaths {
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub workspace_root: PathBuf,
-    /// Paths the calling tool must leave out of listings, searches and diffs.
+    /// Paths the calling tool must leave out of listings, searches and diffs. A context
+    /// built with [`ToolContext::new`] hides nothing, explicitly ([`AllowAllPaths`]); the
+    /// agent loop replaces it with the gate's filter for every call.
     pub path_filter: Arc<dyn PathFilter>,
     /// Cancelled when the user interrupts the run; long-running tools should stop.
     pub cancel: CancellationToken,
@@ -77,11 +79,10 @@ pub trait ToolGate: Send + Sync {
     /// result. Called concurrently for the calls of one turn.
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String>;
 
-    /// The paths `tool` must not reveal while walking directories or reading history,
-    /// or `None` when nothing is hidden. Consulted after `authorize` succeeded.
-    fn path_filter(&self, _tool: &str) -> Option<Arc<dyn PathFilter>> {
-        None
-    }
+    /// The paths `tool` must not reveal while walking directories or reading history.
+    /// Consulted after `authorize` succeeded. Required, so that a gate cannot forget
+    /// it: one that hides nothing says so with [`AllowAllPaths`].
+    fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter>;
 
     /// A model message with tool calls is about to run; its calls form one turn.
     fn begin_turn(&self) {}
@@ -96,6 +97,10 @@ pub struct AllowAllGate;
 impl ToolGate for AllowAllGate {
     async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
         Ok(())
+    }
+
+    fn path_filter(&self, _: &str) -> Arc<dyn PathFilter> {
+        Arc::new(AllowAllPaths)
     }
 }
 
