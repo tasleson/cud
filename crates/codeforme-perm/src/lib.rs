@@ -5,8 +5,8 @@
 //! 1. Hard denies (writes into `.git`, writes outside the workspace, a short denylist of
 //!    destructive shell commands). Nothing overrides these, not even `--yes`.
 //! 2. Read-only mode refuses every write tool and the shell; so does a review turn (see
-//!    [`ReviewLock`]). `lint` runs project code, so a review turn refuses it unless it was
-//!    opted into ([`LintAccess`]).
+//!    [`ReviewLock`]). `lint` and the language server tools (`lsp_*`) run project code, so a
+//!    review turn refuses them unless that was opted into ([`LintAccess`]).
 //! 3. Configured `deny` rules. They come before any allow, so no session grant or
 //!    earlier allow rule can unlock what the configuration forbids.
 //! 4. Session grants ("always"). They are narrow: a shell program and subcommand (never
@@ -28,7 +28,7 @@ mod shell;
 
 pub use gate::{Answer, PermissionGate, Prompter, UnavailablePrompter};
 pub use hard_deny::{bash_hard_deny, write_hard_deny};
-pub use request::{Request, ToolClass, classify, describe, escape_control};
+pub use request::{Request, ToolClass, classify, describe, escape_control, runs_project_code};
 pub use rules::{
     Action, Decision, LintAccess, Mode, PermissionsConfig, Policy, PolicyError, ReviewLock, Rule,
 };

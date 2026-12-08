@@ -1,7 +1,7 @@
 //! Rules, defaults and the decision procedure.
 
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
-use crate::request::{Request, ToolClass};
+use crate::request::{Request, ToolClass, is_lsp_tool, runs_project_code};
 use crate::shell;
 use codeforme_core::{AllowAllPaths, PathFilter};
 use globset::{GlobBuilder, GlobMatcher};
@@ -109,9 +109,9 @@ impl PathFilter for DenyFilter {
     }
 }
 
-/// How `lint` is treated during a review turn. `lint` runs the project's own code (cargo
-/// build scripts and proc macros, local eslint plugins) inside the shell sandbox, so a
-/// reviewed change could use it to run code of its own.
+/// How `lint` and the language server tools are treated during a review turn. They run the
+/// project's own code (cargo build scripts and proc macros, local eslint plugins) inside the
+/// shell sandbox, so a reviewed change could use them to run code of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LintAccess {
     /// Refused, whatever the rules and `--yes` say: the person who started the review did
@@ -146,8 +146,8 @@ impl LintAccess {
 /// Switches a review turn on and off while the session keeps running. During one the model
 /// may inspect and report but not change files or run commands of its choosing: the edit
 /// tools and `bash` are denied, whatever the rules, `--yes` or earlier "always" answers say.
-/// The inspection tools and the network tools keep their usual rules and prompts. `lint` is
-/// the exception that can run project code (inside the shell sandbox, which restricts writes
+/// The inspection tools and the network tools keep their usual rules and prompts. `lint` and
+/// the language server tools are the exception that can run project code (inside the shell sandbox, which restricts writes
 /// but not reads or the network); [`LintAccess`] says how it is handled, and a linter's
 /// build output (`target/`, caches) can still be written inside the workspace. Cheap to
 /// clone; all clones share the switch.
@@ -175,14 +175,12 @@ impl ReviewLock {
 fn review_allows(req: &Request) -> bool {
     match req.class {
         ToolClass::ReadOnly | ToolClass::Network => true,
-        // `lint` is the only shell-class tool without a command line the model can choose;
-        // `LintAccess` decides about it
-        ToolClass::Shell => req.tool == LINT_TOOL,
+        // `lint` and the language server tools are the only shell-class tools without a
+        // command line the model can choose; `LintAccess` decides about them
+        ToolClass::Shell => runs_project_code(&req.tool),
         ToolClass::Write | ToolClass::Other => false,
     }
 }
-
-const LINT_TOOL: &str = "lint";
 
 pub struct Policy {
     config: PermissionsConfig,
@@ -410,6 +408,8 @@ fn prefix_grant_allowed(words: &[String]) -> bool {
 /// granted in a bounded way (a compound shell command).
 fn grants_for(req: &Request) -> Vec<Grant> {
     match req.class {
+        // asked about on every query otherwise, and a server is kept for the session
+        ToolClass::Shell if is_lsp_tool(&req.tool) => vec![Grant::Tool(req.tool.clone())],
         ToolClass::Shell => {
             let Some(words) = req.command.as_deref().and_then(shell::simple_words) else {
                 return Vec::new();
@@ -567,15 +567,15 @@ impl Policy {
                     .into(),
             );
         }
-        if access == Some(LintAccess::Denied) && req.tool == LINT_TOOL {
-            return Decision::Deny(
-                "lint is not available in this review: it runs the project's own code (build scripts, \
-                 linter plugins) and the review was not started with --lint. Do not retry it; say in \
-                 the report that lint was not run"
-                    .into(),
-            );
+        if access == Some(LintAccess::Denied) && runs_project_code(&req.tool) {
+            return Decision::Deny(format!(
+                "{0} is not available in this review: it runs the project's own code (build scripts, \
+                 linter plugins, language servers) and the review was not started with --lint. Do not \
+                 retry it; say in the report that {0} was not run",
+                req.tool
+            ));
         }
-        let ask_every_time = access == Some(LintAccess::AlwaysAsk) && req.tool == LINT_TOOL;
+        let ask_every_time = access == Some(LintAccess::AlwaysAsk) && runs_project_code(&req.tool);
         // Network tools only read and still prompt, so --read-only leaves them be.
         if self.mode == Mode::ReadOnly
             && !matches!(req.class, ToolClass::ReadOnly | ToolClass::Network)
@@ -652,7 +652,7 @@ impl Policy {
     }
 
     fn lint_asks_every_time(&self, req: &Request) -> bool {
-        req.tool == LINT_TOOL && self.review.lint_access() == Some(LintAccess::AlwaysAsk)
+        runs_project_code(&req.tool) && self.review.lint_access() == Some(LintAccess::AlwaysAsk)
     }
 
     /// What answering "always" to `req` would permit for the rest of the session, in words
@@ -1148,6 +1148,63 @@ mod tests {
             p.decide(&req("grep", json!({"pattern": "x"}))),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn language_server_tools_are_gated_like_lint() {
+        for tool in [
+            "lsp_definition",
+            "lsp_references",
+            "lsp_hover",
+            "lsp_diagnostics",
+        ] {
+            let call = req(tool, json!({"path": "src/a.rs", "line": 3, "symbol": "x"}));
+            let other = req(tool, json!({"path": "docs/b.rs", "line": 9, "symbol": "y"}));
+            assert_eq!(call.class, ToolClass::Shell, "{tool}");
+            let normal = || Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+            assert_eq!(
+                normal().decide(&call),
+                Decision::Ask,
+                "{tool} asks by default"
+            );
+            let yes = Policy::new(PermissionsConfig::default(), Mode::AutoYes).unwrap();
+            assert_eq!(yes.decide(&call), Decision::Allow, "{tool}");
+            let ro = Policy::new(PermissionsConfig::default(), Mode::ReadOnly).unwrap();
+            assert!(
+                matches!(ro.decide(&call), Decision::Deny(m) if m.contains("read-only")),
+                "{tool}"
+            );
+            // "always" covers the tool, not one directory: the server is kept for the session
+            let p = normal();
+            assert!(
+                p.always_scope(&call)
+                    .unwrap()
+                    .contains(&format!("every `{tool}` call"))
+            );
+            p.allow_always(&call);
+            assert_eq!(p.decide(&other), Decision::Allow, "{tool}");
+            // a deny rule on paths still wins over the grant
+            let denied = Policy::new(
+                cfg(&[(tool, Some("src/**"), Action::Deny)], Action::Ask),
+                Mode::AutoYes,
+            )
+            .unwrap();
+            assert!(matches!(denied.decide(&call), Decision::Deny(_)), "{tool}");
+            assert_eq!(denied.decide(&other), Decision::Allow, "{tool}");
+            // reviews: refused unless --lint, asked every time in the TUI
+            let p = normal();
+            p.review_lock().set(Some(LintAccess::Denied));
+            assert!(
+                matches!(p.decide(&call), Decision::Deny(m) if m.contains("--lint") && m.contains(&format!("{tool} was not run"))),
+                "{tool}"
+            );
+            let p = Policy::new(PermissionsConfig::default(), Mode::AutoYes).unwrap();
+            p.review_lock().set(Some(LintAccess::AlwaysAsk));
+            assert_eq!(p.decide(&call), Decision::Ask, "{tool}");
+            assert_eq!(p.always_scope(&call), None);
+            p.review_lock().set(Some(LintAccess::ByMode));
+            assert_eq!(p.decide(&call), Decision::Allow, "{tool}");
+        }
     }
 
     #[test]

@@ -46,6 +46,25 @@ const SHELL_TOOL: &str = "bash";
 /// Runs project-controlled code (build scripts, linter plugins) under the shell sandbox, so
 /// it is classed with the shell although it has no command line of its own.
 const LINT_TOOL: &str = "lint";
+/// Talk to a language server, which also runs project-controlled code (cargo build scripts
+/// and proc macros, plugins) under the shell sandbox. Classed like `lint`.
+const LSP_TOOLS: &[&str] = &[
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_diagnostics",
+];
+
+/// Whether `tool` runs the project's own code without a command line the model chose
+/// (`lint`, the language server tools): refused in a review unless `--lint` was given.
+pub fn runs_project_code(tool: &str) -> bool {
+    tool == LINT_TOOL || is_lsp_tool(tool)
+}
+
+/// Whether `tool` is one of the language server tools.
+pub fn is_lsp_tool(tool: &str) -> bool {
+    LSP_TOOLS.contains(&tool)
+}
 
 pub fn classify(tool: &str) -> ToolClass {
     if READ_ONLY_TOOLS.contains(&tool) {
@@ -54,7 +73,7 @@ pub fn classify(tool: &str) -> ToolClass {
         ToolClass::Write
     } else if NETWORK_TOOLS.contains(&tool) {
         ToolClass::Network
-    } else if tool == SHELL_TOOL || tool == LINT_TOOL {
+    } else if tool == SHELL_TOOL || runs_project_code(tool) {
         ToolClass::Shell
     } else {
         ToolClass::Other
@@ -277,6 +296,28 @@ fn lint_summary(input: &Value, root: &Path) -> String {
     )
 }
 
+/// The prompt line for a language server tool.
+fn lsp_summary(tool: &str, input: &Value, root: &Path, shown: &dyn Fn(&str) -> String) -> String {
+    let at = match (
+        input.get("path").and_then(Value::as_str),
+        input.get("line").and_then(Value::as_u64),
+    ) {
+        (Some(_), Some(line)) => format!("{}:{line}", shown("path")),
+        (Some(_), None) => shown("path"),
+        (None, _) => "the files changed this session".to_string(),
+    };
+    let outside = input
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !canonicalize_lossy(&root.join(p)).starts_with(canonicalize_lossy(root)));
+    if outside {
+        return format!("{tool} {at}: outside the workspace");
+    }
+    format!(
+        "{tool} {at}: asks the language server for the file's language, starting it if needed; it runs project code (build scripts, proc macros, plugins) in the shell sandbox"
+    )
+}
+
 /// Build the [`Request`] for a call. Never fails: malformed input yields a request with
 /// what could be extracted (the tool itself will reject the input afterwards).
 pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
@@ -358,6 +399,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
             }
         }
         LINT_TOOL => lint_summary(input, root),
+        t if is_lsp_tool(t) => lsp_summary(t, input, root, &shown),
         "audit_dependencies" => {
             let target = str_field("path").map_or("Cargo.lock".into(), |_| shown("path"));
             let when = if input.get("refresh").and_then(Value::as_bool) == Some(true) {
@@ -565,6 +607,44 @@ mod tests {
     }
 
     #[test]
+    fn lsp_summary_names_the_file_and_the_risk() {
+        let root = Path::new("/ws");
+        let r = describe(
+            "lsp_references",
+            &json!({"path": "src/a.rs", "line": 7, "symbol": "go"}),
+            root,
+        );
+        assert_eq!(r.class, ToolClass::Shell);
+        assert_eq!(r.paths, ["src/a.rs"]);
+        assert!(
+            r.summary
+                .starts_with("lsp_references src/a.rs:7: asks the language server")
+                && r.summary.contains("runs project code"),
+            "{}",
+            r.summary
+        );
+        let r = describe("lsp_diagnostics", &json!({}), root);
+        assert!(
+            r.summary.contains("the files changed this session"),
+            "{}",
+            r.summary
+        );
+        let r = describe("lsp_hover", &json!({"path": "../x.rs", "line": 1}), root);
+        assert!(
+            r.summary.ends_with("outside the workspace"),
+            "{}",
+            r.summary
+        );
+        // control characters in the path cannot rewrite the prompt
+        let r = describe(
+            "lsp_hover",
+            &json!({"path": "a\x1b[2K.rs", "line": 1}),
+            root,
+        );
+        assert!(!r.summary.contains('\x1b'), "{:?}", r.summary);
+    }
+
+    #[test]
     fn lint_summary_lists_the_exact_commands() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -628,6 +708,10 @@ mod tests {
             ("apply_patch", ToolClass::Write),
             ("bash", ToolClass::Shell),
             ("lint", ToolClass::Shell),
+            ("lsp_definition", ToolClass::Shell),
+            ("lsp_references", ToolClass::Shell),
+            ("lsp_hover", ToolClass::Shell),
+            ("lsp_diagnostics", ToolClass::Shell),
             ("audit_dependencies", ToolClass::Network),
             ("web_fetch", ToolClass::Other),
         ] {
