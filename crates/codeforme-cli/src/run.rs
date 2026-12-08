@@ -8,7 +8,7 @@ use crate::wiring::TtyPrompter;
 use crate::{AgentArgs, RunArgs};
 use anyhow::Result;
 use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
-use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
+use codeforme_perm::{LintAccess, Mode, Prompter, UnavailablePrompter};
 use codeforme_usage::Cost;
 use serde_json::json;
 use std::io::Write;
@@ -39,8 +39,9 @@ pub struct Job<'a> {
     pub agent: &'a AgentArgs,
     pub mode: Mode,
     pub resume: Resume,
-    /// The turn may only inspect: no edits, no shell (see `ReviewLock`).
-    pub review: bool,
+    /// `Some` makes the turn inspect-only: no edits, no shell, and `lint` as given (see
+    /// `ReviewLock`).
+    pub review: Option<LintAccess>,
 }
 
 /// How a [`Job`] ended.
@@ -64,7 +65,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         agent: &args.agent,
         mode,
         resume: Resume::from_flags(args.continue_latest, args.resume.as_deref()),
-        review: false,
+        review: None,
     };
     Ok(ExitCode::from(execute(config, job).await?.code))
 }

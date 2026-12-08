@@ -11,7 +11,7 @@ use crate::terminal::{Terminal, TerminalGuard, restore};
 use crate::usage_cmd::usage_text;
 use anyhow::{Result, bail};
 use codeforme_core::{CancellationToken, FinishReason, plural};
-use codeforme_perm::Mode;
+use codeforme_perm::{LintAccess, Mode};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel, UndoPreview};
 use codeforme_tui::prompter::{Emit, Replies, TuiPrompter};
@@ -682,7 +682,7 @@ impl Chat {
     /// `/review`: start a turn that may only inspect, or say at once that there is nothing
     /// to review (no model call).
     fn start_review(&mut self, range: Option<String>, app: &mut App) {
-        match prepare_here(&self.config, range.as_deref()) {
+        match prepare_here(&self.config, range.as_deref(), true) {
             Ok(ReviewPrepared::Ready(prompt)) => self.start_turn(prompt, true, app),
             Ok(ReviewPrepared::Nothing(message)) => {
                 app.push_notice(NoticeLevel::Info, message);
@@ -724,7 +724,9 @@ impl Chat {
             app.push_notice(NoticeLevel::Warning, w);
         }
         self.running_session = Some(session.id.clone());
-        session.review_lock.set(review);
+        session
+            .review_lock
+            .set(review.then_some(LintAccess::AlwaysAsk));
         let cancel = CancellationToken::new();
         session.set_cancel(cancel.clone());
         self.cancel = Some(cancel);

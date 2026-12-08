@@ -171,6 +171,37 @@ fn the_review_turn_cannot_edit_even_with_yes() {
 }
 
 #[test]
+fn lint_needs_the_lint_flag_even_with_yes() {
+    let rig = Rig::new(&[("a.txt", "x\n")]);
+    let call = serde_json::json!({"tools": [["t1", "lint", "{}"]]});
+    let script = || {
+        rig.script(&[
+            call.clone(),
+            review_text(r#"{"blocker":0,"important":0,"nit":0}"#),
+        ])
+    };
+    let out = rig.review(Some(&script()), &["--yes", "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("lint is not available in this review"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("no linters detected"), "{stdout}");
+    assert!(
+        text(&out.stderr).contains("lint was skipped"),
+        "{}",
+        text(&out.stderr)
+    );
+    // opted in, `--yes` approves it as usual (nothing here for a linter to look at)
+    let out = rig.review(Some(&script()), &["--yes", "--lint", "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("no linters detected"), "{stdout}");
+    assert!(!text(&out.stderr).contains("lint was skipped"));
+}
+
+#[test]
 fn a_bad_range_is_an_error() {
     let rig = Rig::new(&[("a.txt", "x\n")]);
     for (arg, want) in [

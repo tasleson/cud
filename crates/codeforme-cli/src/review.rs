@@ -8,7 +8,7 @@ use crate::run::{Job, execute};
 use crate::setup::Resume;
 use anyhow::Result;
 use codeforme_core::{PathFilter, REVIEW_CHECKLIST, ToolContext};
-use codeforme_perm::{Mode, Policy, escape_control};
+use codeforme_perm::{LintAccess, Mode, Policy, escape_control};
 use codeforme_tools::{ChangeScope, ChangedFile, changed_files};
 use serde::Deserialize;
 use std::fmt::Write;
@@ -214,8 +214,14 @@ fn quoted_list(files: &[&ChangedFile]) -> String {
 }
 
 /// The prompt for a review turn. Pure, so it can be tested without a repository.
-/// `base` is the id the revisions are compared against (see `Changes::base`).
-pub fn build_prompt(scope: &Scope, files: &[ChangedFile], base: Option<&str>) -> String {
+/// `base` is the id the revisions are compared against (see `Changes::base`). Without
+/// `lint_allowed` the model is told not to call `lint` and to say it was skipped.
+pub fn build_prompt(
+    scope: &Scope,
+    files: &[ChangedFile],
+    base: Option<&str>,
+    lint_allowed: bool,
+) -> String {
     let mut p = format!(
         "Review {}. This is a review only: do not edit, create or delete any files (the edit tools and bash are disabled for this turn). \
          Report what you find and how to fix it; do not fix it.\n\n",
@@ -266,7 +272,12 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile], base: Option<&str>) ->
         ),
     }
     p.push_str("- code_metrics on the changed source files.\n");
-    if alive.is_empty() {
+    if !lint_allowed {
+        p.push_str(
+            "- lint: not available in this review (it runs the project's own code and the review was not started with --lint). \
+             Do not call it; say in the report that lint was not run.\n",
+        );
+    } else if alive.is_empty() {
         p.push_str("- lint: skip it, no file remains.\n");
     } else {
         let listed: Vec<&ChangedFile> = alive.iter().take(MAX_LISTED_FILES).copied().collect();
@@ -295,7 +306,11 @@ pub fn build_prompt(scope: &Scope, files: &[ChangedFile], base: Option<&str>) ->
 
 /// Look at what changed and build the prompt, or report that there is nothing to review.
 /// The check is local (git), so no tokens are spent on an empty change.
-pub fn prepare(ctx: &ToolContext, range: Option<&str>) -> Result<Prepared, String> {
+pub fn prepare(
+    ctx: &ToolContext,
+    range: Option<&str>,
+    lint_allowed: bool,
+) -> Result<Prepared, String> {
     let scope = Scope::parse(range)?;
     let changes = changed_files(ctx, scope.as_change_scope()).map_err(|e| match &scope {
         Scope::WorkTree => e.to_string(),
@@ -313,22 +328,31 @@ pub fn prepare(ctx: &ToolContext, range: Option<&str>) -> Result<Prepared, Strin
         &scope,
         &changes.files,
         changes.base.as_deref(),
+        lint_allowed,
     )))
 }
 
 /// [`prepare`] for the current directory, hiding what the permission rules deny.
-pub fn prepare_here(config: &Config, range: Option<&str>) -> Result<Prepared, String> {
+pub fn prepare_here(
+    config: &Config,
+    range: Option<&str>,
+    lint_allowed: bool,
+) -> Result<Prepared, String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let policy =
         Policy::new(config.permissions.clone(), Mode::Normal).map_err(|e| e.to_string())?;
     let filter: Arc<dyn PathFilter> = policy.path_filter("git_diff");
-    prepare(&ToolContext::new(root).with_path_filter(filter), range)
+    prepare(
+        &ToolContext::new(root).with_path_filter(filter),
+        range,
+        lint_allowed,
+    )
 }
 
 /// `codeforme review`: the same turn as `/review`, run like `codeforme run` and with the
 /// verdict as exit status. Nothing to review ends at once, without calling the model.
 pub async fn review(config: Config, args: ReviewArgs) -> Result<ExitCode> {
-    let prompt = match prepare_here(&config, args.range.as_deref()) {
+    let prompt = match prepare_here(&config, args.range.as_deref(), args.lint) {
         Ok(Prepared::Ready(prompt)) => prompt,
         Ok(Prepared::Nothing(message)) => {
             println!("{message}");
@@ -346,9 +370,18 @@ pub async fn review(config: Config, args: ReviewArgs) -> Result<ExitCode> {
         agent: &args.agent,
         mode,
         resume: Resume::New,
-        review: true,
+        review: Some(if args.lint {
+            LintAccess::ByMode
+        } else {
+            LintAccess::Denied
+        }),
     };
     let done = execute(config, job).await?;
+    if !args.lint {
+        eprintln!(
+            "review: lint was skipped because it runs the project's own code; pass --lint to allow it"
+        );
+    }
     if done.code != 0 {
         return Ok(ExitCode::from(done.code));
     }
@@ -439,7 +472,7 @@ mod tests {
             file("old.rs", 'D'),
             file("notes.txt", 'A'),
         ];
-        let p = build_prompt(&Scope::WorkTree, &files, None);
+        let p = build_prompt(&Scope::WorkTree, &files, None, true);
         for want in [
             "Review the uncommitted changes in the working tree",
             "do not edit, create or delete any files",
@@ -460,7 +493,7 @@ mod tests {
         // a range uses revisions; a lockfile change asks for the audit
         let range = Scope::parse(Some("main..HEAD")).unwrap();
         let base = "0123456789abcdef0123456789abcdef01234567";
-        let p = build_prompt(&range, &[file("Cargo.lock", 'M')], Some(base));
+        let p = build_prompt(&range, &[file("Cargo.lock", 'M')], Some(base), true);
         for want in [
             "Review the changes on `HEAD` that `main` does not have (git `main..HEAD`",
             "merge base with `main` (`0123456789ab`)",
@@ -472,8 +505,14 @@ mod tests {
             assert!(p.contains(want), "missing {want:?} in:\n{p}");
         }
         assert!(!p.contains("scan_secrets with diff=true"));
+        // without --lint the model is told not to call it
+        let p = build_prompt(&range, &[file("a.rs", 'M')], Some(base), false);
+        assert!(p.contains("- lint: not available in this review"), "{p}");
+        assert!(
+            p.contains("say in the report that lint was not run") && !p.contains("lint with files")
+        );
         // only deleted files: nothing to lint
-        let p = build_prompt(&range, &[file("gone.rs", 'D')], Some(base));
+        let p = build_prompt(&range, &[file("gone.rs", 'D')], Some(base), true);
         assert!(p.contains("- lint: skip it, no file remains."), "{p}");
     }
 
@@ -482,11 +521,16 @@ mod tests {
         let many: Vec<ChangedFile> = (0..MAX_LISTED_FILES + 7)
             .map(|i| file(&format!("f{i}.rs"), 'M'))
             .collect();
-        let p = build_prompt(&Scope::WorkTree, &many, None);
+        let p = build_prompt(&Scope::WorkTree, &many, None, true);
         assert!(p.contains(&format!("Changed files ({}):", many.len())));
         assert!(p.contains("... and 7 more"), "{p}");
         assert!(!p.contains(&format!("f{}.rs", MAX_LISTED_FILES)));
-        let p = build_prompt(&Scope::WorkTree, &[file("a\x1b[2K\nb\"c\\d.rs", 'M')], None);
+        let p = build_prompt(
+            &Scope::WorkTree,
+            &[file("a\x1b[2K\nb\"c\\d.rs", 'M')],
+            None,
+            true,
+        );
         assert!(!p.contains('\x1b') && !p.contains("a\x1b"), "{p:?}");
         assert!(p.contains("a\\x1b[2K\\x0ab\\\"c\\\\d.rs"), "{p}");
     }
@@ -588,7 +632,7 @@ mod tests {
     #[test]
     fn nothing_to_review_in_a_non_repository_is_an_error_not_a_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let e = prepare(&ToolContext::new(dir.path()), None).unwrap_err();
+        let e = prepare(&ToolContext::new(dir.path()), None, true).unwrap_err();
         assert!(e.contains("not inside a git repository"), "{e}");
     }
 
@@ -597,7 +641,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         gix::init(dir.path()).unwrap();
         for range in ["HEAD", "..HEAD"] {
-            let e = prepare(&ToolContext::new(dir.path()), Some(range)).unwrap_err();
+            let e = prepare(&ToolContext::new(dir.path()), Some(range), true).unwrap_err();
             assert!(
                 e.starts_with(&format!("cannot review `{range}`")) && e.contains("no commits yet"),
                 "{e}"
