@@ -3,7 +3,7 @@
 //! code changes are needed. Use `tree-sitter parse` or the grammar's `node-types.json`
 //! to find the kind names.
 
-use super::{LangSpec, Role};
+use super::{DefKind, LangSpec, Role};
 
 use Role::{
     Arm, Catch, Closure, Elif, Else, Function, If, Jump, LabeledJump, LetElse, Loop, Switch,
@@ -103,6 +103,76 @@ const CPP_EXTRA: &[(&str, Role)] = &[
 
 const COMMENTS: &[&str] = &["comment", "line_comment", "block_comment"];
 
+use DefKind as K;
+
+const RUST_DEFS: &[(&str, DefKind)] = &[
+    ("function_item", K::Function),
+    ("function_signature_item", K::Function),
+    ("struct_item", K::Struct),
+    ("union_item", K::Struct),
+    ("enum_item", K::Enum),
+    ("trait_item", K::Trait),
+    ("impl_item", K::Impl),
+    ("mod_item", K::Module),
+    ("const_item", K::Const),
+    ("static_item", K::Const),
+    ("type_item", K::TypeAlias),
+    ("macro_definition", K::Macro),
+];
+
+const PYTHON_DEFS: &[(&str, DefKind)] = &[
+    ("function_definition", K::Function),
+    ("class_definition", K::Class),
+];
+
+/// JavaScript, which TypeScript extends. A `const f = () => ...` or class field holding a
+/// function is a definition; any other value is not.
+const JAVASCRIPT_DEFS: &[(&str, DefKind)] = &[
+    ("function_declaration", K::Function),
+    ("generator_function_declaration", K::Function),
+    ("class_declaration", K::Class),
+    ("method_definition", K::Method),
+    ("variable_declarator", K::Function),
+    ("field_definition", K::Method),
+];
+
+const TYPESCRIPT_DEFS: &[(&str, DefKind)] = &[
+    ("abstract_class_declaration", K::Class),
+    ("interface_declaration", K::Interface),
+    ("type_alias_declaration", K::TypeAlias),
+    ("enum_declaration", K::Enum),
+    ("internal_module", K::Module),
+    ("function_signature", K::Function),
+    ("method_signature", K::Method),
+    ("abstract_method_signature", K::Method),
+    ("public_field_definition", K::Method),
+];
+
+const GO_DEFS: &[(&str, DefKind)] = &[
+    ("function_declaration", K::Function),
+    ("method_declaration", K::Method),
+    // refined to a struct or an interface by what it declares
+    ("type_spec", K::TypeAlias),
+    ("type_alias", K::TypeAlias),
+    ("const_spec", K::Const),
+];
+
+const C_DEFS: &[(&str, DefKind)] = &[
+    ("function_definition", K::Function),
+    ("struct_specifier", K::Struct),
+    ("union_specifier", K::Struct),
+    ("enum_specifier", K::Enum),
+    ("type_definition", K::TypeAlias),
+    ("preproc_def", K::Macro),
+    ("preproc_function_def", K::Macro),
+];
+
+const CPP_DEFS: &[(&str, DefKind)] = &[
+    ("class_specifier", K::Class),
+    ("namespace_definition", K::Module),
+    ("alias_declaration", K::TypeAlias),
+];
+
 pub(crate) static LANGS: &[LangSpec] = &[
     LangSpec {
         name: "Rust",
@@ -120,6 +190,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ],
         receiver_names: &[],
         wildcard_default: true,
+        defs: &[RUST_DEFS],
+        scope_sep: "::",
     },
     LangSpec {
         name: "Python",
@@ -131,6 +203,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: &["comment", "keyword_separator", "positional_separator"],
         receiver_names: &["self", "cls"],
         wildcard_default: true,
+        defs: &[PYTHON_DEFS],
+        scope_sep: ".",
     },
     LangSpec {
         name: "JavaScript",
@@ -142,6 +216,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[JAVASCRIPT_DEFS],
+        scope_sep: ".",
     },
     LangSpec {
         name: "TypeScript",
@@ -153,6 +229,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[JAVASCRIPT_DEFS, TYPESCRIPT_DEFS],
+        scope_sep: ".",
     },
     LangSpec {
         name: "TSX",
@@ -164,6 +242,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[JAVASCRIPT_DEFS, TYPESCRIPT_DEFS],
+        scope_sep: ".",
     },
     LangSpec {
         name: "Go",
@@ -175,6 +255,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[GO_DEFS],
+        scope_sep: ".",
     },
     LangSpec {
         name: "C",
@@ -186,6 +268,8 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[C_DEFS],
+        scope_sep: "::",
     },
     LangSpec {
         name: "C++",
@@ -198,5 +282,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         ignored_params: COMMENTS,
         receiver_names: &[],
         wildcard_default: false,
+        defs: &[C_DEFS, CPP_DEFS],
+        scope_sep: "::",
     },
 ];

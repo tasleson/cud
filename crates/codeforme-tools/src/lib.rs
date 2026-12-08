@@ -19,6 +19,7 @@ mod limits;
 mod lint;
 mod list_dir;
 mod lock;
+mod outline;
 mod path;
 mod process;
 mod read_file;
@@ -54,6 +55,7 @@ pub use grep::Grep;
 pub use lint::Lint;
 pub use list_dir::ListDir;
 pub use lock::{LOCK_FILE, SessionLock};
+pub use outline::Outline;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
 pub use sandbox::{SandboxConfig, SandboxMode, supported as landlock_supported};
@@ -88,6 +90,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(FindDuplicates)
         .register(ScanSecrets)
         .register(CodeMetrics)
+        .register(Outline)
         .register(AuditDependencies::default())
         .register(Lint::new(sandbox.clone()))
         .register(Edit::new(env.clone()))
@@ -132,6 +135,7 @@ mod tests {
                 "lint",
                 "list_dir",
                 "multi_edit",
+                "outline",
                 "read_file",
                 "scan_secrets",
                 "write"

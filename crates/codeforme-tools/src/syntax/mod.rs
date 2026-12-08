@@ -1,15 +1,18 @@
-//! Tree-sitter parsing shared by the code analysis tools (`code_metrics` today; outlines
-//! and symbol search later). It lives here, in the tools crate, because those tools are its
+//! Tree-sitter parsing shared by the code analysis tools (`code_metrics`, `outline` and the
+//! symbol and risk searches). It lives here, in the tools crate, because those tools are its
 //! only users and it needs no types of its own beyond the language table, so a separate
 //! crate would only add a layer.
 //!
-//! [`LANGS`] describes each supported language as data: file extensions, the grammar, and
-//! the node kinds that play a [`Role`]. [`parse`] gives a syntax tree and [`functions`]
-//! lists the functions in it with their name, parameter count and line range.
+//! [`LANGS`] describes each supported language as data: file extensions, the grammar, the
+//! node kinds that play a [`Role`] and those that declare a [`DefKind`]. [`parse`] gives a
+//! syntax tree, [`functions`] lists the functions in it with their name, parameter count and
+//! line range and [`definitions`] everything an outline lists.
 
+mod defs;
 mod langs;
 pub(crate) mod sources;
 
+pub(crate) use defs::{Definition, definitions};
 pub(crate) use langs::LANGS;
 
 use std::ops::ControlFlow;
@@ -83,9 +86,38 @@ pub(crate) struct LangSpec {
     /// A match arm or `case` whose pattern is a lone `_` is the default one (Rust, Python;
     /// in C or JavaScript `_` is an ordinary name).
     pub wildcard_default: bool,
+    /// Node kinds that declare something worth listing in an outline, by kind of
+    /// definition; several sets so a dialect can extend its parent's.
+    pub defs: &'static [&'static [(&'static str, DefKind)]],
+    /// What joins the names of the enclosing definitions in a scope (`Type::method`).
+    pub scope_sep: &'static str,
+}
+
+/// What a definition declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefKind {
+    Function,
+    Method,
+    Struct,
+    Class,
+    Enum,
+    Trait,
+    Interface,
+    Impl,
+    Module,
+    Const,
+    TypeAlias,
+    Macro,
 }
 
 impl LangSpec {
+    pub(crate) fn def_kind(&self, kind: &str) -> Option<DefKind> {
+        self.defs
+            .iter()
+            .flat_map(|set| set.iter())
+            .find_map(|(k, d)| (*k == kind).then_some(*d))
+    }
+
     pub(crate) fn role(&self, kind: &str) -> Option<Role> {
         self.roles
             .iter()
@@ -202,13 +234,13 @@ fn describe<'t>(node: Node<'t>, spec: &LangSpec, source: &[u8]) -> Func<'t> {
     }
 }
 
-fn text<'a>(node: Node<'_>, source: &'a [u8]) -> std::borrow::Cow<'a, str> {
+pub(super) fn text<'a>(node: Node<'_>, source: &'a [u8]) -> std::borrow::Cow<'a, str> {
     String::from_utf8_lossy(&source[node.start_byte()..node.end_byte()])
 }
 
 /// The declarator that carries the parameter list, for C-like grammars where it is nested
 /// in `declarator` fields (`int *f(int a)`).
-fn declarator_with_params(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn declarator_with_params(node: Node<'_>) -> Option<Node<'_>> {
     let mut cur = node;
     while let Some(d) = cur.child_by_field_name("declarator") {
         if d.child_by_field_name("parameters").is_some() {

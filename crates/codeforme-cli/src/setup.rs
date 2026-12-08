@@ -40,6 +40,7 @@ that old_string is unique. Prefer edit over write for existing files.
 - find_duplicates: find duplicated code blocks, within and across files.
 - scan_secrets: find hard-coded credentials in files, or in the added lines of the uncommitted changes (diff=true).
 - code_metrics: cyclomatic and cognitive complexity, length, nesting and parameter count per function.
+- outline: nested list of the definitions in a file (functions, types, modules) with line ranges; use it before reading a long file.
 - audit_dependencies: check Cargo.lock against the RustSec advisory database (downloads it; the user is asked first).
 - bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
 so never use it for searching or editing.
