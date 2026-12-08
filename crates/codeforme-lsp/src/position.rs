@@ -52,7 +52,16 @@ pub enum PositionError {
     Unspecified(usize),
 }
 
-/// The lines of a text as the protocol sees them: `\n`, `\r\n` and a lone `\r` end a line.
+/// The UTF-8 byte order mark: not a character of the first line, for the model or the servers.
+pub const BOM: &str = "\u{feff}";
+
+/// `text` without a leading byte order mark.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix(BOM).unwrap_or(text)
+}
+
+/// The lines of a text as language servers see them: `\n` and `\r\n` end a line (a lone `\r`
+/// does not, as in rust-analyzer), and a leading byte order mark belongs to no line.
 pub struct Lines<'a> {
     text: &'a str,
     /// Byte range of each line, terminator excluded.
@@ -63,23 +72,15 @@ impl<'a> Lines<'a> {
     pub fn new(text: &'a str) -> Lines<'a> {
         let bytes = text.as_bytes();
         let mut ranges = Vec::new();
-        let (mut start, mut i) = (0, 0);
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\n' => {
-                    ranges.push((start, i));
-                    start = i + 1;
-                }
-                b'\r' => {
-                    ranges.push((start, i));
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        i += 1;
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-            i += 1;
+        let mut start = text.len() - strip_bom(text).len();
+        for (i, _) in bytes.iter().enumerate().filter(|&(_, &b)| b == b'\n') {
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            ranges.push((start, end));
+            start = i + 1;
         }
         ranges.push((start, bytes.len()));
         Lines { text, ranges }
@@ -271,14 +272,38 @@ mod tests {
 
     #[test]
     fn lines_split_like_the_protocol() {
-        let l = Lines::new("a\nb\r\nc\rd\n");
-        assert_eq!(l.count(), 5);
-        assert_eq!(
-            (0..5).map(|i| l.get(i).unwrap()).collect::<Vec<_>>(),
-            ["a", "b", "c", "d", ""]
-        );
-        assert_eq!(l.get(5), None);
-        assert_eq!(Lines::new("").count(), 1);
+        // (text, its lines)
+        for (text, want) in [
+            ("a\nb\r\nc\rd\n", &["a", "b", "c\rd", ""][..]),
+            ("", &[""]),
+            ("\r\n\n", &["", "", ""]),
+            ("a\r", &["a\r"]),
+            ("\u{feff}a\nb", &["a", "b"]),
+            ("\u{feff}", &[""]),
+            ("a\u{feff}\nb", &["a\u{feff}", "b"]),
+        ] {
+            let l = Lines::new(text);
+            let got: Vec<&str> = (0..l.count()).map(|i| l.get(i).unwrap()).collect();
+            assert_eq!(got, want, "{text:?}");
+            assert_eq!(l.get(want.len()), None);
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_shift_columns() {
+        let text = "\u{feff}fn main() {}\n";
+        let (col, line) = resolve(
+            text,
+            1,
+            Target {
+                symbol: Some("fn"),
+                ..Target::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((col, line), (1, "fn main() {}"));
+        assert_eq!(strip_bom(text), "fn main() {}\n");
+        assert_eq!(strip_bom("x"), "x");
     }
 
     #[test]
