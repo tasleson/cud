@@ -306,7 +306,8 @@ its result, with a colored diff for edits), a multi-line input, and a status bar
 - context use as `N/M` and a percentage, shown in the warning color above 80%. The
   figure describes the last request, against the window of the model that served it.
   The window size comes from the built-in table or `[models."name"] context_window = N`
-  in the config file;
+  in the config file. After a compaction it shows the estimated new size (with a `~`)
+  until the next request reports the real one;
 - the budget remaining when `--budget` is set (see "Budget"), and a spinner with what
   the agent is doing.
 
@@ -327,7 +328,7 @@ Keys:
 
 Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions`,
 `/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/review [RANGE]`,
-`/clear` (new session) and `/quit`. `/review` runs the review described under Run as
+`/compact [FOCUS]` (see "Context compaction"), `/clear` (new session) and `/quit`. `/review` runs the review described under Run as
 an ordinary turn (the transcript shows `/review ...`; the model's review streams in),
 on the uncommitted changes or on a range such as `main..HEAD`. Edits and the shell are
 refused during it, `audit_dependencies` asks as usual, `lint` asks on every call (no
@@ -384,6 +385,54 @@ note before the user's text saying which files were restored, and the note is
 marked in `log.jsonl` so it is sent once. Sessions from before this change have no
 `conversation.jsonl`; `sessions` shows them without a message count and they cannot
 be resumed.
+
+## Context compaction
+
+When the conversation nears the model's context window, the older turns are replaced
+by a summary the model writes, so a long session keeps working. `/compact [FOCUS]` does
+it on demand in the TUI (the optional text says what to keep in detail); it runs like a
+turn and Ctrl-C cancels it. Automatically, before each request, codeforme takes the
+prompt size the server last reported, adds an estimate for the messages added since
+(about 4 characters per token), and compacts when that reaches `compact_threshold_pct`
+of the window. This needs a known window (the built-in table, or
+`[models."name"] context_window = N`), and works the same in `run` and `review`, where
+it prints `[compacted] ~before -> ~after tokens (N messages summarized)` on stderr next
+to the tool lines (with `--json` it is a `compacted` event). `auto_compact = false`
+turns the automatic kind off; `/compact` still works.
+
+The latest `compact_keep_turns` prompts, with everything that followed them, stay
+verbatim. The cut never separates a tool call from its result, so the kept part is
+valid for both the Anthropic and the OpenAI-style message formats; when the kept
+turns already cover the whole conversation (one long run of tool calls) the cut is made
+inside the last turn and its latest messages stay. The summary becomes a user message
+that says it is a record, not an instruction, followed by a short assistant reply so
+that roles keep alternating. A summary that is not shorter than what it replaces is
+not applied. The summary is an ordinary request to the same provider and model with
+its own prompt (goals, decisions, files touched, current state, outstanding work, user
+preferences) and no tools; the old turns go in as text, with long tool results clipped
+and reasoning left out. It is recorded in the ledger with kind `compaction`, so it
+counts in `usage` (shown as "of which compaction"), in the run summary and against the
+budget, which is checked before the request. A compaction changes the start of the
+prompt, so the provider's prompt cache for the conversation is rebuilt by the next
+request.
+
+If the summary request fails, comes back empty or is cut off by the output limit, the
+history is kept as it is, a warning says why and the turn goes on; automatic compaction
+is not tried again in that run. Cancelling during the request also keeps the history. A
+cancelled or failed request is still billed. `undo` is not affected: checkpoints belong
+to tool calls, not to messages, and the note about undone files is added to the next
+prompt as before.
+
+In `conversation.jsonl` a compaction is one more appended line, shaped like the
+summary's user message with a `compaction` object after `content` (`kept`, the number
+of latest messages that stayed, the token counts, and whether it was automatic).
+Nothing before it is changed, so the full history stays in the file and `sessions`
+counts it. On load each such line turns the conversation so far into the summary plus
+its last `kept` messages, which is what `--continue` and `--resume` send, and a
+resumed transcript shows a marker where the summary stands. The file has no version
+number. Files from before compaction load as they always did, and a build from before it
+ignores the extra key: it reads the whole history with the summary as a user message at
+the end, so it still works, without the saving. `log.jsonl` gets a `compaction` event.
 
 ## Undo and sessions
 
@@ -492,6 +541,9 @@ effort = "high"          # low | medium | high | xhigh | max
 budget_usd = 5.0         # stop before a new request once spend reaches this (see "Budget")
 max_iterations = 50
 max_tokens = 8192        # optional output cap; Anthropic defaults to 64000, others to the server default
+auto_compact = true      # summarize older turns near the context window (see "Context compaction")
+compact_threshold_pct = 80  # percent of the window at which that starts (above 0, at most 100)
+compact_keep_turns = 2   # latest prompts, with their replies and tool calls, kept verbatim (at least 1)
 sandbox = "landlock"     # landlock | off (shell write restrictions, Linux)
 sandbox_write_paths = [] # extra directories the sandboxed shell may write to
 
@@ -516,7 +568,9 @@ output = 0.0
 cache_read = 0.0
 ```
 
-Usage is appended to `$XDG_DATA_HOME/codeforme/usage.jsonl`. Days (and
+Usage is appended to `$XDG_DATA_HOME/codeforme/usage.jsonl`. A compaction's summary
+request is a record like any other with `"kind":"compaction"` added (older readers ignore
+the field), and `usage` prints the compaction part of the table as its own row. Days (and
 `usage --today`) use your local date; each record also stores an RFC 3339
 timestamp with its UTC offset. Older records without one keep their stored date
 (UTC).
