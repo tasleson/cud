@@ -173,6 +173,85 @@ const CPP_DEFS: &[(&str, DefKind)] = &[
     ("alias_declaration", K::TypeAlias),
 ];
 
+const RUST_RISKS: &[(&str, &str)] = &[
+    ("unsafe", "(unsafe_block) @risk"),
+    (
+        "unsafe",
+        "(function_item (function_modifiers \"unsafe\")) @risk",
+    ),
+    ("unsafe", "(impl_item \"unsafe\") @risk"),
+    ("unsafe", "(trait_item \"unsafe\") @risk"),
+    (
+        "unwrap",
+        "(call_expression function: (field_expression field: (field_identifier) @risk) (#eq? @risk \"unwrap\"))",
+    ),
+    (
+        "expect",
+        "(call_expression function: (field_expression field: (field_identifier) @risk) (#eq? @risk \"expect\"))",
+    ),
+    (
+        "panic",
+        "(macro_invocation macro: (identifier) @risk (#eq? @risk \"panic\"))",
+    ),
+    (
+        "todo",
+        "(macro_invocation macro: (identifier) @risk (#eq? @risk \"todo\"))",
+    ),
+    (
+        "unimplemented",
+        "(macro_invocation macro: (identifier) @risk (#eq? @risk \"unimplemented\"))",
+    ),
+    (
+        "unreachable",
+        "(macro_invocation macro: (identifier) @risk (#eq? @risk \"unreachable\"))",
+    ),
+];
+
+const PYTHON_RISKS: &[(&str, &str)] = &[
+    ("bare-except", "(except_clause . (block)) @risk"),
+    (
+        "eval",
+        "(call function: (identifier) @risk (#eq? @risk \"eval\"))",
+    ),
+    (
+        "exec",
+        "(call function: (identifier) @risk (#eq? @risk \"exec\"))",
+    ),
+];
+
+/// JavaScript, and TypeScript which only adds types.
+const JAVASCRIPT_RISKS: &[(&str, &str)] = &[
+    (
+        "eval",
+        "(call_expression function: (identifier) @risk (#eq? @risk \"eval\"))",
+    ),
+    (
+        "new-function",
+        "(new_expression constructor: (identifier) @risk (#eq? @risk \"Function\"))",
+    ),
+    (
+        "inner-html",
+        "(assignment_expression left: (member_expression property: (property_identifier) @risk (#match? @risk \"^(innerHTML|outerHTML)$\")))",
+    ),
+];
+
+const GO_RISKS: &[(&str, &str)] = &[
+    (
+        "panic",
+        "(call_expression function: (identifier) @risk (#eq? @risk \"panic\"))",
+    ),
+    (
+        "unsafe",
+        "(selector_expression operand: (identifier) @risk (#eq? @risk \"unsafe\"))",
+    ),
+];
+
+/// C library calls that cannot be told how much room they have; C++ shares them.
+const C_RISKS: &[(&str, &str)] = &[(
+    "unsafe-call",
+    "(call_expression function: (identifier) @risk (#match? @risk \"^(gets|strcpy|strcat|sprintf|vsprintf)$\"))",
+)];
+
 pub(crate) static LANGS: &[LangSpec] = &[
     LangSpec {
         name: "Rust",
@@ -192,6 +271,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: true,
         defs: &[RUST_DEFS],
         scope_sep: "::",
+        risks: &[RUST_RISKS],
     },
     LangSpec {
         name: "Python",
@@ -205,6 +285,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: true,
         defs: &[PYTHON_DEFS],
         scope_sep: ".",
+        risks: &[PYTHON_RISKS],
     },
     LangSpec {
         name: "JavaScript",
@@ -218,6 +299,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[JAVASCRIPT_DEFS],
         scope_sep: ".",
+        risks: &[JAVASCRIPT_RISKS],
     },
     LangSpec {
         name: "TypeScript",
@@ -231,6 +313,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[JAVASCRIPT_DEFS, TYPESCRIPT_DEFS],
         scope_sep: ".",
+        risks: &[JAVASCRIPT_RISKS],
     },
     LangSpec {
         name: "TSX",
@@ -244,6 +327,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[JAVASCRIPT_DEFS, TYPESCRIPT_DEFS],
         scope_sep: ".",
+        risks: &[JAVASCRIPT_RISKS],
     },
     LangSpec {
         name: "Go",
@@ -257,6 +341,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[GO_DEFS],
         scope_sep: ".",
+        risks: &[GO_RISKS],
     },
     LangSpec {
         name: "C",
@@ -270,6 +355,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[C_DEFS],
         scope_sep: "::",
+        risks: &[C_RISKS],
     },
     LangSpec {
         name: "C++",
@@ -284,5 +370,6 @@ pub(crate) static LANGS: &[LangSpec] = &[
         wildcard_default: false,
         defs: &[C_DEFS, CPP_DEFS],
         scope_sep: "::",
+        risks: &[C_RISKS],
     },
 ];

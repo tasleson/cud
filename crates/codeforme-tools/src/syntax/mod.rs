@@ -18,7 +18,7 @@ pub(crate) use langs::LANGS;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, Node, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Query, Tree};
 
 /// Longest a single file may take to parse; tree-sitter checks it while parsing.
 const PARSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,6 +91,9 @@ pub(crate) struct LangSpec {
     pub defs: &'static [&'static [(&'static str, DefKind)]],
     /// What joins the names of the enclosing definitions in a scope (`Type::method`).
     pub scope_sep: &'static str,
+    /// Tree-sitter queries for risky constructs as `(kind, pattern)`; every pattern
+    /// captures the node to report as `@risk`.
+    pub risks: &'static [&'static [(&'static str, &'static str)]],
 }
 
 /// What a definition declares.
@@ -118,6 +121,15 @@ impl LangSpec {
             .find_map(|(k, d)| (*k == kind).then_some(*d))
     }
 
+    /// One query holding every risk pattern, and the kind of each pattern by its index.
+    pub(crate) fn risk_query(&self) -> Result<(Query, Vec<&'static str>), String> {
+        let patterns: Vec<&(&str, &str)> = self.risks.iter().flat_map(|set| set.iter()).collect();
+        let source: String = patterns.iter().map(|(_, p)| format!("{p}\n")).collect();
+        let query = Query::new(&(self.language)(), &source)
+            .map_err(|e| format!("{} risk query unusable: {e}", self.name))?;
+        Ok((query, patterns.iter().map(|(k, _)| *k).collect()))
+    }
+
     pub(crate) fn role(&self, kind: &str) -> Option<Role> {
         self.roles
             .iter()
@@ -133,6 +145,21 @@ impl LangSpec {
         let op = node.child_by_field_name("operator")?.kind();
         self.bool_ops.contains(&op).then_some(op)
     }
+}
+
+/// Every kind of risk some language reports, in table order without repeats.
+pub(crate) fn risk_kinds() -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for (kind, _) in LANGS
+        .iter()
+        .flat_map(|l| l.risks.iter())
+        .flat_map(|set| set.iter())
+    {
+        if !kinds.contains(kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
 }
 
 /// The language for a file, by extension.
