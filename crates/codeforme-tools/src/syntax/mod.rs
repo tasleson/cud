@@ -8,6 +8,7 @@
 //! lists the functions in it with their name, parameter count and line range.
 
 mod langs;
+pub(crate) mod sources;
 
 pub(crate) use langs::LANGS;
 

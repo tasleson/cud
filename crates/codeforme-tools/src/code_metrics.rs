@@ -27,26 +27,19 @@
 //! comprehension `for` clauses and Rust `?` are not counted.
 
 use crate::limits::cap_output;
-use crate::syntax::{self, Func, LangSpec, Role, children, lang_for_path};
-use crate::walk::{
-    Target, Visibility, WalkOpts, check_budget, clamp_results, collect_files, is_scannable, shown,
-};
+use crate::syntax::sources::{TIME_BUDGET, collect_sources};
+use crate::syntax::{self, Func, LangSpec, Role, children};
+use crate::walk::{Target, Visibility, clamp_results, shown};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Instant;
 use tree_sitter::Node;
 
 pub const DEFAULT_MAX_RESULTS: usize = 30;
 pub const MAX_MAX_RESULTS: usize = 500;
-/// Most files one call parses.
-const MAX_FILES: usize = 5000;
-/// Most bytes of source one call parses.
-const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-/// A call stops reading further files after this long and says so.
-const TIME_BUDGET: Duration = Duration::from_secs(60);
 
 /// A function is reported when a metric is strictly above its threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,18 +456,20 @@ fn measure_tree(
     let limits = input.thresholds();
     let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
     let mut totals = Totals::default();
-    let (paths, specs) = supported_files(base, input, vis, &mut totals)?;
-    check_budget(&paths, MAX_FILES, MAX_TOTAL_BYTES)?;
+    let sources = collect_sources(base, &input.include, &input.exclude, vis)?;
+    totals.unsupported = sources.unsupported;
+    totals.unreadable = sources.unreadable;
+    sources.check_budget()?;
 
     let started = Instant::now();
     let deadline = started + TIME_BUDGET;
     let mut entries = Vec::new();
-    for (file, spec) in paths.iter().zip(specs) {
+    for (file, spec) in sources.files {
         if started.elapsed() > TIME_BUDGET {
             totals.timed_out = true;
             break;
         }
-        let Ok(source) = std::fs::read(file) else {
+        let Ok(source) = std::fs::read(&file) else {
             totals.unreadable += 1;
             continue;
         };
@@ -485,7 +480,7 @@ fn measure_tree(
         totals.files += 1;
         totals.syntax_errors += usize::from(syntax_error);
         totals.functions += funcs.len();
-        let path = shown(root, file);
+        let path = shown(root, &file);
         let listed = |func: &Measured| {
             input.mode == Mode::All || !exceeded(&func.metrics, &limits).is_empty()
         };
@@ -508,33 +503,6 @@ fn measure_tree(
         render(&entries, &totals, &limits, input.mode, limit),
         "lower max_results or narrow path",
     ))
-}
-
-/// The files under `base` in a supported language, with their languages; the others are
-/// counted in `totals`.
-fn supported_files<'a>(
-    base: &Path,
-    input: &Input,
-    vis: &Visibility,
-    totals: &mut Totals,
-) -> Result<(Vec<PathBuf>, Vec<&'a LangSpec>), ToolError> {
-    let files = collect_files(
-        base,
-        WalkOpts::default(),
-        &input.include,
-        &input.exclude,
-        vis,
-    )
-    .map_err(ToolError::InvalidInput)?;
-    let mut supported = Vec::new();
-    for file in files {
-        match lang_for_path(&file) {
-            None => totals.unsupported += 1,
-            Some(_) if !is_scannable(&file) => totals.unreadable += 1,
-            Some(spec) => supported.push((file, spec)),
-        }
-    }
-    Ok(supported.into_iter().unzip())
 }
 
 fn summary_line(totals: &Totals, over: usize, limits: &Thresholds) -> String {
@@ -613,7 +581,9 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::lang_for_path;
     use crate::testutil::Fixture;
+    use std::time::Duration;
 
     /// name, cyclomatic, cognitive, nesting, params, length
     type Expect = (&'static str, usize, usize, usize, usize, usize);
