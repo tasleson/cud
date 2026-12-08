@@ -179,6 +179,21 @@ mod tests {
             "echo `rm -rf /`",
             "(rm -rf /)",
             "rm -rf 'unterminated /",
+            // wrappers with options, program paths, xargs and find -exec
+            "env -i rm -rf /",
+            "nice -n 5 git push -f",
+            "sudo -u root rm -rf /",
+            "timeout 5 rm -rf ~",
+            "setsid stdbuf -oL rm -rf /",
+            "/bin/rm -rf /",
+            "./git push --force",
+            "busybox rm -rf /",
+            "xargs rm -rf /",
+            "find . -exec rm -rf / \\;",
+            // ANSI-C and locale quoting
+            "bash -c $'rm -rf /'",
+            "echo $'\\''; rm -rf /; echo $'x'",
+            "bash -c $\"git push -f\"",
         ];
         let allowed = [
             "rm -rf target",
@@ -203,6 +218,9 @@ mod tests {
             "find /var/log -name x",
             "bash -c 'ls /'",
             "echo hi; git push origin main",
+            "env -i ls /",
+            "xargs rm -rf target",
+            "sudo -u root ls /",
         ];
         for c in denied {
             assert!(bash_hard_deny(c).is_some(), "should deny: {c}");

@@ -109,9 +109,18 @@ How rules match:
   Quotes are removed before matching, so `cargo 'build'` is `cargo build`.
 - A `deny` (or `ask`) rule applies to every command of the line: it is split on
   `;`, `&&`, `||`, `|`, `&`, newlines, `$(`, backticks and `(`, and also looks inside
-  `sh -c '...'` and `eval`. `git push*` denies `echo hi; git push origin x`. If the
-  line cannot be parsed, the pattern is tried against the whole string with a
-  leading `*`.
+  `sh -c '...'` and `eval`. `git push*` denies `echo hi; git push origin x`. Before
+  matching, the program is reduced to its basename (`/bin/rm`, `./rm` are `rm`) and
+  wrappers are stripped together with their options and arguments: `env` (`-i`,
+  `-u NAME`, `-S`, `NAME=val`), `sudo`/`doas` (`-u user`, `-g group`, ...), `nice -n N`,
+  `timeout [opts] DURATION`, `setsid`, `stdbuf -oL`, `nohup`, `time`, `command`, `exec`,
+  `busybox`, `watch`, `ionice` and `xargs`. The command after `xargs` and after
+  `find -exec`/`-execdir`/`-ok`/`-okdir` is checked as a command of its own, so `rm *`
+  denies `xargs rm` and `find . -exec rm {} +`. `$'...'` (with backslash escapes) and
+  `$"..."` are decoded like the shell does. Finally the pattern is also tried against the
+  whole string with a leading `*`, so a deny pattern that merely appears as text
+  (`echo git push`) is denied as well; that is deliberate, and it is also the fallback
+  when the line cannot be parsed.
 - File tools: an `allow` rule needs every path of the call to match; a `deny` or
   `ask` rule applies when any path matches. Paths are matched both as written and
   with symlinks resolved, so a link into a denied directory does not get around a
@@ -150,8 +159,12 @@ Hard denies apply regardless of configuration: writes into `.git/`, writes
 outside the workspace, and a short list of destructive shell patterns (`rm -rf /`
 or `~` or `$HOME` in its many spellings, `git push --force`, `mkfs`, `dd of=/dev/...`,
 `find / -delete`, fork bombs, ...). They are checked on every command of a line and
-on the script of `sh -c` and `eval`. The shell list is a seatbelt against blunders,
-not security: it is bypassed by a determined command.
+on the script of `sh -c` and `eval`, after the same wrapper and basename normalization as
+deny rules. The shell list and the shell `deny` rules are a seatbelt against blunders,
+not security: a determined command gets around them. Known limits: variable
+tricks such as `rm${IFS}x` or `X=rm; $X x`, a command assembled at run time and fed to a
+shell (`echo cm0geA== | base64 -d | sh`), scripts and programs that run the command
+themselves (`make`, `python -c`), and wrappers not listed above.
 
 ## Undo and sessions
 

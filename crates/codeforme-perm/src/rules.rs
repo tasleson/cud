@@ -121,19 +121,18 @@ fn glob_matches(pattern: &str, subject: &str) -> bool {
 }
 
 /// Does a pattern for the shell match any command `cmd` would run? Used by deny and ask
-/// rules, which must see through `;`, `&&`, pipes, substitutions and `sh -c`.
+/// rules, which must see through `;`, `&&`, pipes, substitutions, `sh -c` and wrappers
+/// such as `sudo` or `env`. The pattern is also tried, with a leading `*`, against the whole
+/// string: a seatbelt for whatever the lexer misreads, at the price of also matching a
+/// pattern that merely appears as text (`echo git push`).
 fn bash_any_segment_matches(pattern: &str, cmd: &str) -> bool {
-    let anywhere = || glob_matches(&format!("*{pattern}"), cmd);
-    match shell::parse(cmd) {
-        Ok(parsed) => {
+    glob_matches(&format!("*{pattern}"), cmd)
+        || shell::parse(cmd).is_ok_and(|parsed| {
             parsed
                 .segments
                 .iter()
                 .any(|words| glob_matches(pattern, &words.join(" ")))
-                || (parsed.fuzzy && anywhere())
-        }
-        Err(_) => anywhere(),
-    }
+        })
 }
 
 /// Does a pattern for the shell allow `cmd`? Only a simple command qualifies, matched
@@ -601,15 +600,12 @@ mod tests {
         ] {
             assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
         }
-        for cmd in [
-            "git pull",
-            "echo git push",
-            "git status; ls",
-            "ls 'git push'",
-        ] {
-            // "echo git push" is plain words for echo, but the segment still reads
-            // `echo git push`, which `git push*` does not match
+        for cmd in ["git pull", "git status; ls", "ls 'pull'"] {
             assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // the whole-string match is deliberately broad: the pattern as plain text counts
+        for cmd in ["echo git push", "ls 'git push'"] {
+            assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
         }
     }
 
@@ -947,5 +943,65 @@ mod tests {
         }
         let none = Policy::new(cfg(&[("bash", Some("rm *"), Deny)], Ask), Mode::Normal).unwrap();
         assert!(none.path_filter("grep").is_none());
+    }
+
+    /// Ways of spelling `rm x` that a deny rule `rm *` must still see.
+    #[test]
+    fn deny_rules_see_through_wrappers_paths_and_quoting() {
+        let p = Policy::new(
+            cfg(&[("bash", Some("rm *"), Action::Deny)], Action::Allow),
+            Mode::Normal,
+        )
+        .unwrap();
+        let bash = |c: &str| req("bash", json!({"command": c}));
+        for cmd in [
+            "env -i rm x",
+            "env -u HOME -C /tmp A=b rm x",
+            "env -S 'rm x'",
+            "nice -n 5 rm x",
+            "nice -5 rm x",
+            "sudo -u root rm x",
+            "sudo -g wheel -u root -- rm x",
+            "doas -u root rm x",
+            "timeout 5 rm x",
+            "timeout -s KILL -k 2 5 rm x",
+            "setsid rm x",
+            "setsid -w rm x",
+            "stdbuf -oL rm x",
+            "stdbuf -i 0 -o L rm x",
+            "nohup rm x",
+            "time -p rm x",
+            "command rm x",
+            "exec rm x",
+            "exec -a name rm x",
+            "busybox rm x",
+            "/bin/rm x",
+            "./rm x",
+            "xargs rm",
+            "xargs -n 1 -I {} rm {}",
+            "find . -exec rm {} +",
+            "find . -type f -execdir rm {} \\;",
+            "find . -ok rm {} ;",
+            "sudo env nice -n 1 timeout 5 /bin/rm x",
+            "echo $'\\'';rm x;echo $'y'",
+            "echo $'\\'; rm x; echo '",
+            "bash -c $'rm x'",
+            "bash -c $\"rm x\"",
+            "sh -c 'xargs rm'",
+            "echo hi; busybox sh -c 'sudo rm x'",
+        ] {
+            assert!(matches!(p.decide(&bash(cmd)), Decision::Deny(_)), "{cmd:?}");
+        }
+        for cmd in [
+            "ls x",
+            "env -i ls x",
+            "nice -n 5 ls",
+            "timeout 5 ls rm",
+            "echo $'rm' x", // the word is `rm`, but `echo` runs
+            "find . -name rm",
+            "xargs ls",
+        ] {
+            assert_eq!(p.decide(&bash(cmd)), Decision::Allow, "{cmd:?}");
+        }
     }
 }
