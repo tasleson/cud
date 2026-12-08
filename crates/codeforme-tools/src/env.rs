@@ -9,6 +9,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::UNIX_EPOCH;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+/// A file as it was before a shell command changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    pub content: Vec<u8>,
+    /// Permission bits.
+    pub mode: u32,
+}
+
 /// Observes mutations. The CLI implements this to checkpoint files for undo.
 pub trait Recorder: Send + Sync {
     /// Called with the absolute path right before a tool replaces or creates it.
@@ -19,6 +27,11 @@ pub trait Recorder: Send + Sync {
     fn after_delete(&self, _path: &Path) {}
     /// Called after the tool created the directory `path` (parents before children).
     fn created_dir(&self, _path: &Path) {}
+    /// A shell command changed `path`, one of the watched files of the workspace's `.git`
+    /// (hooks, config, info, HEAD). `before` is its previous state, `None` when the command
+    /// created it; `after` is the content now, `None` when the command deleted it. Lets
+    /// the recorder keep `before` so that undo can restore it.
+    fn git_file_changed(&self, _path: &Path, _before: Option<&SavedFile>, _after: Option<&[u8]>) {}
     /// Free-form side effect that cannot be undone (e.g. a shell command ran).
     fn note(&self, _event: &str) {}
 }

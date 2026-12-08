@@ -1,6 +1,7 @@
 //! `bash`: run a shell command. The only built-in tool that spawns a process.
 
 use crate::env::ToolEnv;
+use crate::gitwatch::{GitSnapshot, warnings};
 use crate::path::resolve_in_workspace;
 use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare};
 use async_trait::async_trait;
@@ -196,7 +197,7 @@ impl Tool for Bash {
          times out or is cancelled its process group is killed; a process that starts its own session (setsid) \
          escapes that and may keep running. Long output keeps its start and end. Writes are restricted to the \
          workspace, /tmp and a few other places where the OS supports it, but that includes the workspace's \
-         .git directory. File changes made by the shell cannot be undone."
+         .git directory (changes there are reported in the output). Other file changes made by the shell cannot be undone."
     }
 
     fn input_schema(&self) -> Value {
@@ -241,6 +242,7 @@ impl Tool for Bash {
             None => root.clone(),
         };
         self.env.recorder().note(&format!("bash: {command}"));
+        let git_before = GitSnapshot::take(&root);
 
         let mut spawned = None;
         let mut last_err = None;
@@ -338,6 +340,20 @@ impl Tool for Bash {
             text.push_str(&e);
             if !e.ends_with('\n') {
                 text.push('\n');
+            }
+        }
+        // The sandbox cannot keep the shell out of `.git`; say so when it got in.
+        let git_changes = git_before.changes();
+        for w in warnings(&root, &git_changes) {
+            text.push_str(&w);
+            text.push('\n');
+        }
+        for c in &git_changes {
+            let rec = self.env.recorder();
+            let shown = c.path.strip_prefix(&root).unwrap_or(&c.path).display();
+            rec.note(&format!("bash modified {shown} ({:?})", c.what));
+            if c.restorable {
+                rec.git_file_changed(&c.path, c.before.as_ref(), c.after.as_deref());
             }
         }
         match ended {

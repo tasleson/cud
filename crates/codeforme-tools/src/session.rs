@@ -14,8 +14,9 @@
 //! turn restores that state. The git index is never touched. Shell commands can change
 //! files in ways that cannot be captured; they are only noted in `log.jsonl`.
 
-use crate::env::Recorder;
+use crate::env::{Recorder, SavedFile};
 use crate::fsutil::atomic_write;
+use crate::gitwatch::{GIT_DIR as WATCH_GIT_DIR, WATCHED_DIRS, WATCHED_FILES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -85,6 +86,11 @@ struct Entry {
     /// [`AFTER_ABSENT`]. Undo compares it with the file's current state.
     #[serde(default)]
     after: Option<String>,
+    /// Set for a watched `.git` file that a shell command changed (see
+    /// [`Recorder::git_file_changed`]). Only such entries may name a path inside `.git`,
+    /// and only the watched ones.
+    #[serde(default)]
+    git: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -243,6 +249,7 @@ impl Recorder for Checkpoints {
                     blob: Some(name),
                     mode,
                     after: None,
+                    git: false,
                 }
             }
             Ok(_) => {
@@ -257,6 +264,7 @@ impl Recorder for Checkpoints {
                 blob: None,
                 mode: None,
                 after: None,
+                git: false,
             },
             Err(e) => return Err(e),
         };
@@ -282,6 +290,45 @@ impl Recorder for Checkpoints {
         if !st.index.dirs.iter().any(|d| d == path) {
             st.index.dirs.push(path.to_path_buf());
             let _ = self.save_index(&st);
+        }
+    }
+
+    fn git_file_changed(&self, path: &Path, before: Option<&SavedFile>, after: Option<&[u8]>) {
+        let after = after.map_or_else(|| AFTER_ABSENT.to_string(), fingerprint);
+        let mut st = self.state.lock().unwrap();
+        Self::ensure_turn(&mut st);
+        if !st.seen.insert(path.to_path_buf()) {
+            // an earlier command of this turn already saved the original state
+            drop(st);
+            self.set_after(path, after);
+            return;
+        }
+        let blobs = self.turn_dir(st.turn).join(BLOBS_DIR);
+        let name = st.index.entries.len().to_string();
+        let saved = create_private_dir_all(&blobs)
+            .and_then(|()| match before {
+                Some(b) => fs::write(blobs.join(&name), &b.content),
+                None => Ok(()),
+            })
+            .and_then(|()| {
+                st.index.entries.push(Entry {
+                    path: path.to_path_buf(),
+                    existed: before.is_some(),
+                    blob: before.map(|_| name.clone()),
+                    mode: before.map(|b| b.mode),
+                    after: Some(after),
+                    git: true,
+                });
+                self.save_index(&st)
+            });
+        let (turn, shown) = (st.turn, path.display().to_string());
+        drop(st);
+        match saved {
+            Ok(()) => self.log(
+                "checkpoint",
+                &format!("turn {turn}: {shown} (changed by bash)"),
+            ),
+            Err(e) => self.log("checkpoint-failed", &format!("{shown}: {e}")),
         }
     }
 
@@ -501,7 +548,16 @@ impl SessionStore {
                 dirs.push(d);
             }
             for e in index.entries {
-                confine(&e.path)?;
+                if e.git {
+                    check_git_file(&e.path, &meta.workspace_root, &root).map_err(|why| {
+                        SessionError::Msg(format!(
+                            "corrupt checkpoint: {} {why}; refusing to undo anything",
+                            e.path.display()
+                        ))
+                    })?;
+                } else {
+                    confine(&e.path)?;
+                }
                 let blob = match (e.existed, &e.blob) {
                     (true, Some(name)) => Some(check_blob(&dir, name).map_err(|why| {
                         SessionError::Msg(format!(
@@ -676,6 +732,57 @@ fn check_confined(path: &Path, workspace: &Path, root_canon: &Path) -> Result<()
             }
             Err(e) => return Err(format!("cannot be resolved ({e})")),
         }
+    }
+}
+
+/// The only way a path inside `.git` may enter an undo plan: one of the watched files
+/// (`config`, `HEAD`, a file directly in `hooks/` or `info/`) of the workspace's own
+/// `.git` directory. The directory holding it is resolved, so a link cannot redirect the
+/// write; the file itself is replaced, never followed.
+fn check_git_file(path: &Path, workspace: &Path, root_canon: &Path) -> Result<(), String> {
+    let rel = path
+        .strip_prefix(workspace)
+        .ok()
+        .filter(|_| path.is_absolute())
+        .ok_or("is outside the session's workspace")?;
+    let names: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err("is not a plain path"),
+        })
+        .collect::<Result<_, _>>()?;
+    let watched = match names.as_slice() {
+        [g, f] => *g == WATCH_GIT_DIR && WATCHED_FILES.iter().any(|w| f == w),
+        [g, d, _] => *g == WATCH_GIT_DIR && WATCHED_DIRS.iter().any(|w| d == w),
+        _ => false,
+    };
+    if !watched {
+        return Err("is inside .git but is not a file undo may restore there".into());
+    }
+    let (parent, name) = (
+        path.parent().ok_or("has no parent")?,
+        names[names.len() - 1],
+    );
+    let mut existing = parent;
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                rest.push(existing.file_name().ok_or("has no existing ancestor")?);
+                existing = existing.parent().ok_or("has no existing ancestor")?;
+            }
+            Err(e) => return Err(format!("cannot be resolved ({e})")),
+        }
+    };
+    let mut full = real;
+    full.extend(rest.iter().rev());
+    full.push(name);
+    if full == root_canon.join(rel) {
+        Ok(())
+    } else {
+        Err("does not resolve to the workspace's own .git".into())
     }
 }
 
@@ -1119,5 +1226,170 @@ mod tests {
             .map(|s| s.meta.id)
             .collect();
         assert_eq!(ids, ["new", "mid", "old"]);
+    }
+
+    fn git_repo_in(r: &Rig) {
+        for d in ["hooks", "info"] {
+            fs::create_dir_all(r.ws.join(".git").join(d)).unwrap();
+        }
+        fs::write(r.ws.join(".git/config"), "[core]\n").unwrap();
+        fs::write(r.ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(r.ws.join(".git/info/exclude"), "target\n").unwrap();
+        fs::write(r.ws.join(".git/hooks/commit-msg"), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn shell_changes_to_git_files_are_warned_about_and_undone() {
+        use crate::bash::Bash;
+        use crate::sandbox::{SandboxConfig, SandboxMode};
+        use std::os::unix::fs::PermissionsExt;
+        let r = Rig::new(&[("a.txt", "a\n")]);
+        git_repo_in(&r);
+        fs::set_permissions(
+            r.ws.join(".git/hooks/commit-msg"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let bash = Bash::new(
+            r.env.clone(),
+            SandboxConfig {
+                mode: SandboxMode::Off,
+                extra_write_paths: Vec::new(),
+            },
+        );
+        r.cp.begin_turn();
+        let out = bash
+            .call(
+                json!({"command": "printf '#!/bin/sh\\nid\\n' > .git/hooks/pre-commit; \
+                    chmod +x .git/hooks/pre-commit; echo '[alias]' >> .git/config; \
+                    rm .git/info/exclude; echo changed > .git/hooks/commit-msg; \
+                    chmod 600 .git/hooks/commit-msg; echo plain > a.txt"}),
+                &r.ctx,
+            )
+            .await
+            .unwrap()
+            .content;
+        for w in [
+            "[warning: this command created .git/hooks/pre-commit]",
+            "[warning: this command modified .git/config]",
+            "[warning: this command deleted .git/info/exclude]",
+            "[warning: this command modified .git/hooks/commit-msg]",
+        ] {
+            assert!(out.contains(w), "{w} missing from:\n{out}");
+        }
+        assert!(!out.contains("a.txt]"), "{out}");
+        let log = fs::read_to_string(r.cp.session_dir().join(LOG_FILE)).unwrap();
+        assert!(log.contains("bash modified .git/hooks/pre-commit"), "{log}");
+
+        // a second command in the same turn changes the hook again: the original stays
+        bash.call(
+            json!({"command": "echo more >> .git/hooks/pre-commit"}),
+            &r.ctx,
+        )
+        .await
+        .unwrap();
+
+        let plan = r.store.plan_undo("s1", 1).unwrap();
+        assert_eq!(plan.files.len(), 4, "{:?}", plan.files);
+        assert_eq!(plan.conflicts().count(), 0);
+        r.store.apply_undo(&plan, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.ws.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert_eq!(
+            fs::read_to_string(r.ws.join(".git/info/exclude")).unwrap(),
+            "target\n"
+        );
+        assert!(!r.ws.join(".git/hooks/pre-commit").exists());
+        let hook = r.ws.join(".git/hooks/commit-msg");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // what the shell did elsewhere is still not undone
+        assert_eq!(r.read("a.txt"), "plain\n");
+    }
+
+    #[tokio::test]
+    async fn only_watched_git_files_can_enter_an_undo_plan() {
+        let r = Rig::new(&[("src/a.txt", "a\n")]);
+        git_repo_in(&r);
+        std::os::unix::fs::symlink(r.ws.join("src"), r.ws.join(".git/linked")).unwrap();
+        let out = r._dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        // (path, flagged as a git entry, expected error; None = accepted)
+        let cases: Vec<(PathBuf, bool, Option<&str>)> = vec![
+            (r.ws.join(".git/config"), true, None),
+            (r.ws.join(".git/HEAD"), true, None),
+            (r.ws.join(".git/hooks/pre-commit"), true, None),
+            (r.ws.join(".git/info/attributes"), true, None),
+            (
+                r.ws.join(".git/objects/ab"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join(".git/hooks/sub/x"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join(".git/hooks"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join(".git/index"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join("src/a.txt"),
+                true,
+                Some("not a file undo may restore"),
+            ),
+            (
+                r.ws.join(".git/hooks/../config"),
+                true,
+                Some("not a plain path"),
+            ),
+            (
+                r.ws.join(".git/../src/a.txt"),
+                true,
+                Some("not a plain path"),
+            ),
+            (
+                out.join(".git/config"),
+                true,
+                Some("outside the session's workspace"),
+            ),
+            // the unflagged route stays closed
+            (r.ws.join(".git/config"), false, Some("inside .git")),
+            (
+                r.ws.join(".git/hooks/pre-commit"),
+                false,
+                Some("inside .git"),
+            ),
+        ];
+        for (path, git, want) in cases {
+            let mut e = entry(&path, Some("0"), Some(0o644));
+            e["git"] = json!(git);
+            craft(&r, json!([e]), json!([]));
+            match (r.store.plan_undo("s1", 1), want) {
+                (Ok(_), None) => {}
+                (Err(e), Some(w)) => assert!(e.to_string().contains(w), "{path:?}: {e}"),
+                (got, want) => panic!("{path:?} git={git}: {got:?} vs {want:?}"),
+            }
+        }
+        // a hooks directory that is really a link elsewhere is refused
+        fs::remove_dir_all(r.ws.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(r.ws.join("src"), r.ws.join(".git/hooks")).unwrap();
+        let mut e = entry(&r.ws.join(".git/hooks/pre-commit"), Some("0"), Some(0o755));
+        e["git"] = json!(true);
+        craft(&r, json!([e]), json!([]));
+        let err = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        assert!(err.contains("workspace's own .git"), "{err}");
     }
 }
