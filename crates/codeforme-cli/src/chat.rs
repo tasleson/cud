@@ -10,7 +10,7 @@ use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose,
 use crate::terminal::{Terminal, TerminalGuard, restore};
 use crate::usage_cmd::usage_text;
 use anyhow::{Result, bail};
-use codeforme_core::{CancellationToken, FinishReason, plural};
+use codeforme_core::{CancellationToken, CompactError, FinishReason, plural};
 use codeforme_perm::{LintAccess, Mode};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel, UndoPreview};
@@ -30,6 +30,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const TICK: Duration = Duration::from_millis(100);
 /// How a session whose first turn is a review is listed.
 const REVIEW_LISTING: &str = "(review)";
+/// Said by `/compact` when there is no conversation yet.
+const NOTHING_TO_COMPACT: &str = "nothing to compact yet: the conversation is empty";
 /// How long quitting waits for a cancelled turn to record its usage.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
@@ -479,6 +481,7 @@ impl Chat {
         match effect {
             Effect::SendPrompt(text) => self.start_turn(text, false, app),
             Effect::Review { range } => self.start_review(range),
+            Effect::Compact { focus } => self.start_compaction(focus, app),
             Effect::CancelTurn => {
                 if let Some(c) = &self.cancel {
                     c.cancel();
@@ -737,6 +740,72 @@ impl Chat {
         });
     }
 
+    /// Open the session the next turn runs in (starting or resuming it), with a fresh
+    /// cancel token. `listing` is what the session list shows for a new session. On a
+    /// failure the app is told the turn is over and `None` comes back.
+    fn open_for_turn(
+        &mut self,
+        listing: &str,
+        app: &mut App,
+    ) -> Option<(Session, CancellationToken)> {
+        let opened = match std::mem::replace(&mut self.slot, Slot::Running) {
+            Slot::Ready(s) => Ok(*s),
+            Slot::Prepared(p) => p.open(&self.config, &self.options, listing),
+            Slot::Empty => prepare(&self.config, &self.requested, &Resume::New)
+                .and_then(|p| p.open(&self.config, &self.options, listing)),
+            Slot::Running => {
+                self.slot = Slot::Running;
+                return None;
+            }
+        };
+        let mut session = match opened {
+            Ok(s) => s,
+            Err(e) => {
+                self.slot = Slot::Empty;
+                app.update(Event::TurnFinished(Err(format!("{e:#}"))));
+                return None;
+            }
+        };
+        for w in std::mem::take(&mut session.warnings) {
+            app.push_notice(NoticeLevel::Warning, w);
+        }
+        self.running_session = Some(session.id.clone());
+        let cancel = CancellationToken::new();
+        session.set_cancel(cancel.clone());
+        self.cancel = Some(cancel.clone());
+        Some((session, cancel))
+    }
+
+    /// Run `work` on the session in a task of its own and report back with
+    /// [`Msg::TurnDone`] (or [`Msg::TurnLost`] if the task dies).
+    fn spawn_turn<F>(&self, mut session: Session, work: F)
+    where
+        F: for<'a> FnOnce(
+                &'a mut Session,
+                UnboundedSender<Msg>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<FinishReason, String>> + Send + 'a>,
+            > + Send
+            + 'static,
+    {
+        let events = self.tx.clone();
+        let handle = tokio::spawn(async move {
+            let result = work(&mut session, events).await;
+            (session, result)
+        });
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let msg = match handle.await {
+                Ok((session, result)) => Msg::TurnDone {
+                    session: Box::new(session),
+                    result,
+                },
+                Err(e) => Msg::TurnLost(e.to_string()),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
     /// Run `text` as the next turn. A `review` turn cannot edit files or use the shell.
     fn start_turn(&mut self, text: String, review: bool, app: &mut App) {
         // what the session listing shows for a session whose first turn this is
@@ -745,53 +814,61 @@ impl Chat {
         } else {
             text.as_str()
         };
-        let opened = match std::mem::replace(&mut self.slot, Slot::Running) {
-            Slot::Ready(s) => Ok(*s),
-            Slot::Prepared(p) => p.open(&self.config, &self.options, listing),
-            Slot::Empty => prepare(&self.config, &self.requested, &Resume::New)
-                .and_then(|p| p.open(&self.config, &self.options, listing)),
-            Slot::Running => {
-                self.slot = Slot::Running;
-                return;
-            }
+        let Some((session, _cancel)) = self.open_for_turn(listing, app) else {
+            return;
         };
-        let mut session = match opened {
-            Ok(s) => s,
-            Err(e) => {
-                self.slot = Slot::Empty;
-                app.update(Event::TurnFinished(Err(format!("{e:#}"))));
-                return;
-            }
-        };
-        for w in std::mem::take(&mut session.warnings) {
-            app.push_notice(NoticeLevel::Warning, w);
-        }
-        self.running_session = Some(session.id.clone());
         session
             .review_lock
             .set(review.then_some(LintAccess::AlwaysAsk));
-        let cancel = CancellationToken::new();
-        session.set_cancel(cancel.clone());
-        self.cancel = Some(cancel);
-        let events = self.tx.clone();
-        let handle = tokio::spawn(async move {
-            let result = session
-                .run_turn(&text, &mut |ev| {
-                    let _ = events.send(Msg::Ui(Event::Agent(ev)));
-                })
-                .await;
-            (session, result)
+        self.spawn_turn(session, move |session, events| {
+            Box::pin(async move {
+                session
+                    .run_turn(&text, &mut |ev| {
+                        let _ = events.send(Msg::Ui(Event::Agent(ev)));
+                    })
+                    .await
+                    .map(|o| o.finish)
+                    .map_err(|e| e.to_string())
+            })
         });
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let msg = match handle.await {
-                Ok((session, result)) => Msg::TurnDone {
-                    session: Box::new(session),
-                    result: result.map(|o| o.finish).map_err(|e| e.to_string()),
-                },
-                Err(e) => Msg::TurnLost(e.to_string()),
-            };
-            let _ = tx.send(msg);
+    }
+
+    /// `/compact`: ask the model for a summary of the older turns, on a task of its own so
+    /// that the screen stays alive and Ctrl-C can cancel it. It ends like a turn.
+    fn start_compaction(&mut self, focus: Option<String>, app: &mut App) {
+        let has_history = match &self.slot {
+            Slot::Ready(s) => !s.messages.is_empty(),
+            Slot::Prepared(p) => p.previous.as_ref().is_some_and(|(_, m)| !m.is_empty()),
+            Slot::Running | Slot::Empty => false,
+        };
+        if !has_history {
+            app.push_notice(NoticeLevel::Info, NOTHING_TO_COMPACT);
+            app.update(Event::TurnFinished(Ok(FinishReason::EndTurn)));
+            return;
+        }
+        let Some((session, _cancel)) = self.open_for_turn("", app) else {
+            return;
+        };
+        self.spawn_turn(session, move |session, events| {
+            Box::pin(async move {
+                let result = session
+                    .compact(focus.as_deref(), &mut |ev| {
+                        let _ = events.send(Msg::Ui(Event::Agent(ev)));
+                    })
+                    .await;
+                match result {
+                    Ok(_) => Ok(FinishReason::EndTurn),
+                    Err(CompactError::Cancelled) => Ok(FinishReason::Cancelled),
+                    Err(e @ CompactError::NothingToCompact) => {
+                        let _ = events.send(Msg::Ui(Event::Notice(Notice::new(
+                            NoticeLevel::Info,
+                            e.to_string(),
+                        ))));
+                        Ok(FinishReason::EndTurn)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            })
         });
     }
 

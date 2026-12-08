@@ -9,8 +9,10 @@ use crate::render::RenderCache;
 use crate::status::Status;
 use codeforme_core::{
     AgentEvent, ContentBlock, FinishReason, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX,
+    is_summary_ack, is_summary_text, plural,
 };
 use codeforme_perm::{Answer, describe};
+use codeforme_usage::count;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
@@ -91,6 +93,10 @@ pub enum Entry {
     Notice(Notice),
 }
 
+/// What a resumed, compacted conversation shows where its summary is.
+const SUMMARY_RESUMED_NOTICE: &str =
+    "the earlier part of this conversation was compacted into a summary";
+
 /// Reasoning effort levels `/effort` accepts.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -105,6 +111,8 @@ pub enum Command {
     Provider(String),
     Usage,
     Review(Option<String>),
+    /// Summarize the older turns now; the text, if any, says what to keep in detail.
+    Compact(Option<String>),
     Clear,
     Quit,
 }
@@ -117,7 +125,7 @@ pub struct CommandInfo {
     pub while_busy: bool,
 }
 
-pub const COMMANDS: [CommandInfo; 10] = [
+pub const COMMANDS: [CommandInfo; 11] = [
     CommandInfo {
         name: "help",
         usage: "/help",
@@ -164,6 +172,12 @@ pub const COMMANDS: [CommandInfo; 10] = [
         name: "review",
         usage: "/review [range]",
         help: "read-only review of the uncommitted changes, or of a range such as main..HEAD",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "compact",
+        usage: "/compact [focus]",
+        help: "replace older turns with a summary to free context; the focus says what to keep",
         while_busy: false,
     },
     CommandInfo {
@@ -240,6 +254,9 @@ pub fn parse_command(input: &str) -> Result<Option<Command>, String> {
         },
         "review" if arg.contains(char::is_whitespace) => Err(usage("review")),
         "review" => Ok(Some(Command::Review(
+            (!arg.is_empty()).then(|| arg.to_string()),
+        ))),
+        "compact" => Ok(Some(Command::Compact(
             (!arg.is_empty()).then(|| arg.to_string()),
         ))),
         "model" => one_arg(Command::Model, "model"),
@@ -352,6 +369,11 @@ pub enum Effect {
     Review {
         range: Option<String>,
     },
+    /// Summarize the older turns. The loop answers with [`Event::TurnFinished`], and the
+    /// result shows as agent events.
+    Compact {
+        focus: Option<String>,
+    },
     /// Cancel the running turn (and whatever question it has open).
     CancelTurn,
     AnswerPermission {
@@ -425,6 +447,8 @@ pub struct App {
     pub status: Status,
     pub modal: Option<Modal>,
     pub busy: Option<Busy>,
+    /// A summary request is running (compaction), which the status bar says.
+    pub compacting: bool,
     pub show_thinking: bool,
     pub expand_tools: bool,
     pub spinner: usize,
@@ -486,6 +510,7 @@ impl App {
             status,
             modal: None,
             busy: None,
+            compacting: false,
             show_thinking: false,
             expand_tools: false,
             spinner: 0,
@@ -541,6 +566,10 @@ impl App {
                     {
                         self.push_notice(NoticeLevel::Info, text.clone());
                     }
+                    (Role::User, ContentBlock::Text { text }) if is_summary_text(text) => {
+                        self.push_notice(NoticeLevel::Info, SUMMARY_RESUMED_NOTICE);
+                    }
+                    (Role::Assistant, _) if is_summary_ack(m) => {}
                     (Role::User, ContentBlock::Text { text }) => {
                         self.entries.push(Entry::User(text.clone()));
                     }
@@ -625,6 +654,9 @@ impl App {
         }
         if matches!(self.modal, Some(Modal::Permission { .. })) {
             return Some("waiting for your answer".into());
+        }
+        if self.compacting {
+            return Some("compacting\u{2026}".into());
         }
         let running: Vec<&str> = self
             .entries
@@ -739,6 +771,7 @@ impl App {
             }
             Event::TurnFinished(result) => {
                 self.busy = None;
+                self.compacting = false;
                 self.modal = None;
                 self.queued.clear();
                 match result {
@@ -807,9 +840,33 @@ impl App {
                 ..
             } => self.finish_tool(&id, is_error, &content),
             AgentEvent::Request { record } => self.status.record(&record),
-            AgentEvent::CompactionStarted { .. }
-            | AgentEvent::Compacted { .. }
-            | AgentEvent::CompactionFailed { .. } => {}
+            AgentEvent::CompactionStarted { .. } => self.compacting = true,
+            AgentEvent::Compacted {
+                automatic,
+                tokens_before,
+                tokens_after,
+                replaced,
+            } => {
+                self.compacting = false;
+                self.status.compacted(tokens_after);
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "conversation compacted{}: ~{} -> ~{} tokens ({replaced} message{} summarized)",
+                        if automatic { " automatically" } else { "" },
+                        count(tokens_before),
+                        count(tokens_after),
+                        plural(replaced)
+                    ),
+                );
+            }
+            AgentEvent::CompactionFailed { error } => {
+                self.compacting = false;
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    format!("could not compact the conversation: {error}; going on with the full history"),
+                );
+            }
         }
     }
 
@@ -1010,6 +1067,7 @@ impl App {
             Command::Provider(_) => "provider",
             Command::Usage => "usage",
             Command::Review(_) => "review",
+            Command::Compact(_) => "compact",
             Command::Clear => "clear",
             Command::Quit => "quit",
         };
@@ -1038,6 +1096,13 @@ impl App {
                 self.busy = Some(Busy::default());
                 self.scroll_top = None;
                 vec![Effect::Review { range }]
+            }
+            Command::Compact(focus) => {
+                // Busy like a turn, so that Ctrl-C cancels the summary request.
+                self.entries.push(Entry::User(text.trim().to_string()));
+                self.busy = Some(Busy::default());
+                self.scroll_top = None;
+                vec![Effect::Compact { focus }]
             }
             Command::Model(m) => vec![Effect::SetModel(m)],
             Command::Effort(e) => vec![Effect::SetEffort(e)],
@@ -1787,7 +1852,7 @@ mod tests {
 
     #[test]
     fn parse_command_table() {
-        let cases: [(&str, Result<Option<Command>, &str>); 28] = [
+        let cases: [(&str, Result<Option<Command>, &str>); 31] = [
             ("hello", Ok(None)),
             ("", Ok(None)),
             ("/etc/hosts is a file", Ok(None)),
@@ -1812,6 +1877,14 @@ mod tests {
             ),
             ("/review a b", Err("usage: /review [range]")),
             ("/clear", Ok(Some(Command::Clear))),
+            ("/compact", Ok(Some(Command::Compact(None)))),
+            (
+                "/compact  keep the parser design ",
+                Ok(Some(Command::Compact(Some(
+                    "keep the parser design".into(),
+                )))),
+            ),
+            ("/compactx", Err("unknown command /compactx (try /help)")),
             ("/quit", Ok(Some(Command::Quit))),
             ("/exit", Ok(Some(Command::Quit))),
             ("/quit now", Err("usage: /quit")),
@@ -1842,6 +1915,102 @@ mod tests {
     }
 
     #[test]
+    fn compact_command_starts_a_cancellable_busy_state_and_is_refused_while_busy() {
+        let mut app = app();
+        app.set_input("/compact the parser");
+        assert_eq!(
+            app.update(key(KeyCode::Enter)),
+            vec![Effect::Compact {
+                focus: Some("the parser".into())
+            }]
+        );
+        assert!(app.is_busy());
+        assert_eq!(app.entries, vec![Entry::User("/compact the parser".into())]);
+        // Ctrl-C cancels it like a turn
+        assert_eq!(app.update(ctrl_key('c')), vec![Effect::CancelTurn]);
+        app.update(Event::TurnFinished(Ok(FinishReason::Cancelled)));
+        assert!(!app.is_busy());
+        // not while a turn runs
+        app.busy = Some(Busy::default());
+        app.set_input("/compact");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry::Notice(n)) if n.text.contains("/compact needs the running turn")
+        ));
+    }
+
+    #[test]
+    fn compaction_shows_a_marker_updates_the_context_figure_and_the_busy_label() {
+        let mut app = app();
+        // a request that filled 90% of the 1M window
+        app.update(Event::Agent(AgentEvent::Request {
+            record: codeforme_usage::RequestRecord {
+                provider: "mock".into(),
+                model: "claude-opus-5-5".into(),
+                usage: TokenUsage {
+                    input: 900_000,
+                    ..Default::default()
+                },
+                cost: None,
+                kind: Default::default(),
+            },
+        }));
+        assert!(app.status.context().unwrap().is_warning());
+        app.busy = Some(Busy::default());
+        app.update(Event::Agent(AgentEvent::CompactionStarted {
+            automatic: false,
+        }));
+        assert_eq!(app.busy_label().unwrap(), "compacting\u{2026}");
+        app.update(Event::Agent(AgentEvent::Compacted {
+            automatic: true,
+            tokens_before: 900_000,
+            tokens_after: 12_000,
+            replaced: 24,
+        }));
+        assert_eq!(app.busy_label().unwrap(), "thinking\u{2026}");
+        assert_eq!(
+            app.entries,
+            vec![Entry::Notice(Notice::new(
+                NoticeLevel::Info,
+                "conversation compacted automatically: ~900,000 -> ~12,000 tokens (24 messages summarized)"
+            ))]
+        );
+        let c = app.status.context().unwrap();
+        assert_eq!((c.used, c.estimated, c.is_warning()), (12_000, true, false));
+        // a failure says so and keeps going
+        app.update(Event::Agent(AgentEvent::CompactionStarted {
+            automatic: true,
+        }));
+        app.update(Event::Agent(AgentEvent::CompactionFailed {
+            error: "boom".into(),
+        }));
+        assert!(!app.compacting);
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry::Notice(n)) if n.level == NoticeLevel::Warning && n.text.contains("boom")
+        ));
+    }
+
+    #[test]
+    fn a_resumed_compacted_conversation_shows_a_marker_and_hides_the_stand_ins() {
+        let mut app = app();
+        let history = codeforme_core::apply_compaction(
+            &[Message::user_text("old"), Message::user_text("kept prompt")],
+            1,
+            codeforme_core::summary_message("what happened"),
+        );
+        app.load_history(&history);
+        assert_eq!(
+            app.entries,
+            vec![
+                Entry::Notice(Notice::new(NoticeLevel::Info, SUMMARY_RESUMED_NOTICE)),
+                Entry::User("kept prompt".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn completion_table() {
         use Completion::*;
         let choices = |p: &str, n: &[&str]| Choices {
@@ -1865,11 +2034,14 @@ mod tests {
                         "/provider",
                         "/usage",
                         "/review",
+                        "/compact",
                         "/clear",
                         "/quit",
                     ],
                 ),
             ),
+            ("/c", choices("/c", &["/compact", "/clear"])),
+            ("/co", Replace("/compact ".into())),
             ("/s", Replace("/sessions ".into())),
             ("/u", choices("/u", &["/undo", "/usage"])),
             ("/mo", Replace("/model ".into())),

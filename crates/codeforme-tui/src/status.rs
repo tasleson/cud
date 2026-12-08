@@ -76,6 +76,7 @@ impl Status {
 
     /// Account for a finished model request.
     pub fn record(&mut self, r: &RequestRecord) {
+        let measures_context = r.kind.is_chat();
         self.run.add(&r.usage, r.cost);
         if let Some(t) = &mut self.today {
             t.requests += 1;
@@ -85,7 +86,22 @@ impl Status {
                 None => t.unpriced_requests += 1,
             }
         }
-        self.last_request = Some((r.usage, self.pricing.context_window(&r.model)));
+        // A summary request carries the old conversation, not the one that goes on.
+        if measures_context {
+            self.last_request = Some((r.usage, self.pricing.context_window(&r.model)));
+        }
+    }
+
+    /// The conversation was compacted: the prompt is now about `tokens` (an estimate, until
+    /// the next request reports the real size).
+    pub fn compacted(&mut self, tokens: u64) {
+        let window = self.pricing.context_window(&self.model);
+        let usage = TokenUsage {
+            input: tokens,
+            estimated: true,
+            ..Default::default()
+        };
+        self.last_request = Some((usage, window));
     }
 
     /// Start counting a fresh session (`/clear`); today's total keeps running. What was
@@ -199,6 +215,28 @@ mod tests {
             output,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn compaction_requests_leave_the_context_figure_alone_until_the_result_is_known() {
+        let mut s = status(OPUS, None);
+        let chat = record(OPUS, usage(900_000, 0, 0, 5), &s);
+        s.record(&chat);
+        assert_eq!(s.context_text().unwrap().0, "ctx 900,000/1,000,000 90%");
+        assert_eq!(s.context_text().unwrap().1, Level::Warning);
+        // the summary request is billed and counted, but is not the conversation's size
+        let mut summary = record(OPUS, usage(950_000, 0, 0, 800), &s);
+        summary.kind = codeforme_usage::RequestKind::Compaction;
+        s.record(&summary);
+        assert_eq!(s.run.requests, 2);
+        assert_eq!(s.context_text().unwrap().0, "ctx 900,000/1,000,000 90%");
+        // the compacted size replaces it, marked as an estimate, and clears the warning
+        s.compacted(12_000);
+        let (text, level) = s.context_text().unwrap();
+        assert_eq!(
+            (text.as_str(), level),
+            ("ctx ~12,000/1,000,000 1%", Level::Normal)
+        );
     }
 
     #[test]

@@ -524,3 +524,60 @@ fn live_one_prompt() {
     assert_restored(&tui, "EXIT=0");
     let _ = tui.child.wait();
 }
+
+#[test]
+#[ignore = "needs a pty"]
+fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"[
+  {"text": "answer-one"}, {"text": "answer-two"}, {"text": "answer-three"},
+  {"text": "THE SUMMARY"}, {"text": "answer-four"}
+]"#;
+    let (mut tui, _ws) = start_with_script(dir.path(), script);
+    tui.wait_for("ready", Duration::from_secs(20));
+
+    // nothing to summarize yet, and no model request for finding that out
+    tui.send(b"/compact\r");
+    tui.wait_for("nothing to compact yet", Duration::from_secs(5));
+    for (prompt, answer) in [
+        ("p1", "answer-one"),
+        ("p2", "answer-two"),
+        ("p3", "answer-three"),
+    ] {
+        tui.send(format!("{prompt}\r").as_bytes());
+        tui.wait_for(answer, Duration::from_secs(10));
+    }
+    // the status bar counts the three requests made so far (3 x 120 input tokens)
+    tui.wait_for("in 360", Duration::from_secs(5));
+    tui.send(b"/compact the parser\r");
+    let screen = tui.wait_for("conversation compacted:", Duration::from_secs(10));
+    assert!(screen.contains("2 messages summarized"), "{screen}");
+    // the summary request is billed like any other (4 x 120), but is not shown as an answer
+    let screen = tui.wait_for("in 480", Duration::from_secs(5));
+    assert!(!screen.contains("THE SUMMARY"), "{screen}");
+    // the conversation goes on
+    tui.send(b"p4\r");
+    tui.wait_for("answer-four", Duration::from_secs(10));
+    tui.send(b"/quit\r");
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+
+    // what was saved: the whole history plus one compaction line
+    let sessions = dir.path().join("data/codeforme/sessions");
+    let id = std::fs::read_dir(sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let saved = std::fs::read_to_string(id.path().join("conversation.jsonl")).unwrap();
+    assert_eq!(
+        saved
+            .lines()
+            .filter(|l| l.contains("\"compaction\":{"))
+            .count(),
+        1
+    );
+    for kept in ["p1", "answer-one", "p4", "THE SUMMARY"] {
+        assert!(saved.contains(kept), "{kept}");
+    }
+}

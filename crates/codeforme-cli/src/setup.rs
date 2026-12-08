@@ -6,8 +6,8 @@ use crate::sessions_cmd::sessions_dir;
 use crate::wiring::{WiringOptions, wire};
 use anyhow::{Context, Result, anyhow, bail};
 use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, CancellationToken, Message, Provider, RunOutcome,
-    SYSTEM_GUIDELINES, ToolContext,
+    Agent, AgentConfig, AgentEvent, CancellationToken, CompactError, CompactionReport, Message,
+    Provider, RunOutcome, SYSTEM_GUIDELINES, ToolContext,
 };
 use codeforme_perm::{Mode, Prompter, ReviewLock};
 use codeforme_providers::anthropic::Effort;
@@ -486,6 +486,30 @@ impl Session {
             on_event,
         )
         .await
+    }
+
+    /// Replace the older part of the conversation with a summary now (`/compact`), as the
+    /// agent does by itself near the context window. `focus` tells the summarizer what to
+    /// keep in detail. The conversation is unchanged unless this returns `Ok`.
+    pub async fn compact(
+        &mut self,
+        focus: Option<&str>,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<CompactionReport, CompactError> {
+        let result = self
+            .agent
+            .compact(&mut self.messages, focus, false, on_event)
+            .await;
+        // The request was billed whether or not it produced a summary.
+        if let Err(e) = save_spend(
+            &self.store,
+            &self.id,
+            self.earlier_spend,
+            self.agent.usage(),
+        ) {
+            tracing::warn!("could not save the session's spend: {e}");
+        }
+        result
     }
 
     /// A problem saving the conversation, if there was one since the last call.
