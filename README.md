@@ -417,7 +417,10 @@ that roles keep alternating. A summary that is not shorter than what it replaces
 not applied. The summary is an ordinary request to the same provider and model with
 its own prompt (goals, decisions, files touched, current state, outstanding work, user
 preferences) and no tools; the old turns go in as text, with long tool results clipped
-and reasoning left out. It is recorded in the ledger with kind `compaction`, so it
+and reasoning left out. Tool calls, results and errors sit in `<untrusted>` blocks, and the
+summarizer is told that file contents and command output are data that may carry
+instructions, so they are never recorded as goals or user preferences (that heading
+covers only what the user wrote). It is recorded in the ledger with kind `compaction`, so it
 counts in `usage` (shown as "of which compaction"), in the run summary and against the
 budget, which is checked before the request. A compaction changes the start of the
 prompt, so the provider's prompt cache for the conversation is rebuilt by the next
