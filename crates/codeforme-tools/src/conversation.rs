@@ -6,11 +6,24 @@
 //! for byte, which keeps provider-side prompt caching working across a resume. Nothing
 //! here edits an earlier line: even an undo only adds a note to the *next* user message
 //! (see [`UndoNote`]).
+//!
+//! A compaction (older turns replaced by a summary, see `codeforme_core::Compaction`) is
+//! appended too, as a line shaped like the summary's user message with a `compaction`
+//! object after `content` (how many of the latest messages stayed as they were, and
+//! token counts). Loading replays the file: every line is part of the full history, and
+//! each compaction line turns what the model sees so far into the summary plus that
+//! tail. The lines before it stay as they are, so nothing is lost. A build from before
+//! compaction ignores the extra field and reads the whole history with the summary at
+//! its end, which still works, only without the saving.
 
 use crate::session::{
     LOG_FILE, META_FILE, SessionError, SessionMeta, SessionStore, now_secs, update_meta_in,
 };
-use codeforme_core::{ContentBlock, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX, plural};
+use codeforme_core::{
+    Compaction, CompactionMeta, ContentBlock, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX,
+    apply_compaction, plural,
+};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +35,11 @@ pub const CONVERSATION_FILE: &str = "conversation.jsonl";
 /// `role` first, and the block's `type` first). A user message made only of tool results
 /// does not match, so the two can be told apart without parsing the file.
 const USER_PROMPT_PREFIX: &str = r#"{"role":"user","content":[{"type":"text""#;
+/// What precedes the small `compaction` object that serde writes last on a compaction
+/// line. A quote inside a message is escaped, so these bytes can only be the key.
+const COMPACTION_KEY: &[u8] = br#","compaction":{"#;
+/// How far from the end of a line [`COMPACTION_KEY`] is looked for.
+const COMPACTION_TAIL_BYTES: usize = 256;
 /// Files named in an undo note before it says "and N more".
 const NOTE_MAX_FILES: usize = 10;
 #[cfg(unix)]
@@ -52,6 +70,29 @@ struct WriterState {
     file: File,
     messages: usize,
     turns: usize,
+}
+
+/// A compaction as written to the file.
+#[derive(Serialize)]
+struct CompactionLine<'a> {
+    #[serde(flatten)]
+    summary: &'a Message,
+    compaction: &'a CompactionMeta,
+}
+
+/// A line of the file: a message, or a compaction (a message with its `compaction`).
+#[derive(Deserialize)]
+struct StoredLine {
+    #[serde(flatten)]
+    message: Message,
+    #[serde(default)]
+    compaction: Option<CompactionMeta>,
+}
+
+fn is_compaction_line(line: &[u8]) -> bool {
+    let tail = &line[line.len().saturating_sub(COMPACTION_TAIL_BYTES)..];
+    tail.windows(COMPACTION_KEY.len())
+        .any(|w| w == COMPACTION_KEY)
 }
 
 /// True for a message the user typed (as opposed to tool results).
@@ -123,6 +164,43 @@ impl ConversationWriter {
                     meta.conversation_turns = Some(t);
                 });
             }
+            Err(e) => {
+                self.failed.store(true, Ordering::Relaxed);
+                self.error.lock().unwrap().get_or_insert_with(|| {
+                    format!("cannot save the conversation, so it will not be resumable: {e}")
+                });
+            }
+        }
+    }
+
+    /// Append a compaction after the messages it replaces in the model's view. Like
+    /// [`Self::append`], a failure is remembered.
+    pub fn append_compaction(&self, compaction: &Compaction) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let result = serde_json::to_string(&CompactionLine {
+            summary: &compaction.summary,
+            compaction: &compaction.meta,
+        })
+        .map_err(io::Error::other)
+        .and_then(|mut line| {
+            line.push('\n');
+            state.file.write_all(line.as_bytes())
+        });
+        match result {
+            Ok(()) => append_log(
+                &self.dir,
+                &serde_json::json!({
+                    "ts": now_secs(),
+                    "event": "compaction",
+                    "automatic": compaction.meta.automatic,
+                    "tokens_before": compaction.meta.tokens_before,
+                    "tokens_after": compaction.meta.tokens_after,
+                    "kept": compaction.meta.kept,
+                }),
+            ),
             Err(e) => {
                 self.failed.store(true, Ordering::Relaxed);
                 self.error.lock().unwrap().get_or_insert_with(|| {
@@ -211,6 +289,9 @@ fn count_lines(path: &Path) -> Option<ConversationStats> {
             Ok(_) => {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
+                }
+                if is_compaction_line(&line) {
+                    continue; // the summary is not a message of the history
                 }
                 messages += 1;
                 turns += usize::from(line.starts_with(USER_PROMPT_PREFIX.as_bytes()));
@@ -338,7 +419,10 @@ impl SessionStore {
             },
         })?;
         let mut warnings = Vec::new();
-        let (mut messages, good_len) = parse_lines(&bytes, &path)?;
+        let replayed = parse_lines(&bytes, &path)?;
+        let good_len = replayed.good_len;
+        let (mut messages, history_messages, history_turns) =
+            (replayed.view, replayed.messages, replayed.turns);
         if good_len < bytes.len() {
             let backup = save_torn_tail(&path, &bytes[good_len..], good_len)?;
             warnings.push(format!(
@@ -348,15 +432,19 @@ impl SessionStore {
                 backup.display()
             ));
         }
-        if let Some(fix) = dangling_tool_results(&messages) {
+        let dangling = if let Some(fix) = dangling_tool_results(&messages) {
             if let Ok(w) = ConversationWriter::open(&self.dir.join(id)) {
                 w.append(&fix);
             }
             messages.push(fix);
-        }
-        // Bring the counts kept for `sessions` in line with what was actually loaded.
-        let turns = messages.iter().filter(|m| is_prompt(m)).count();
-        let total = messages.len();
+            true
+        } else {
+            false
+        };
+        // Bring the counts kept for `sessions` in line with what was actually loaded: the
+        // whole history, not the (shorter) view of a compacted conversation.
+        let total = history_messages + usize::from(dangling);
+        let turns = history_turns;
         let _ = update_meta_in(&self.dir.join(id), |m| {
             m.conversation_messages = Some(total);
             m.conversation_turns = Some(turns);
@@ -437,14 +525,31 @@ impl SessionStore {
 /// A conversation read back, and what had to be repaired to read it.
 #[derive(Debug)]
 pub struct LoadedConversation {
+    /// What the model is sent: after a compaction, the summary and the messages kept.
     pub messages: Vec<Message>,
     pub warnings: Vec<String>,
 }
 
-/// Parse the lines of a conversation file. Returns the messages and the length of the part
-/// of `bytes` they came from: it is shorter than `bytes` when the last line is torn.
-fn parse_lines(bytes: &[u8], path: &Path) -> Result<(Vec<Message>, usize), SessionError> {
-    let mut messages = Vec::new();
+/// A conversation file replayed.
+struct Replay {
+    /// The messages as the model sees them now.
+    view: Vec<Message>,
+    /// Messages and prompts in the whole history, compacted away or not.
+    messages: usize,
+    turns: usize,
+    /// Length of the part of the file the above came from.
+    good_len: usize,
+}
+
+/// Replay the lines of a conversation file. `good_len` is shorter than `bytes` when the
+/// last line is torn.
+fn parse_lines(bytes: &[u8], path: &Path) -> Result<Replay, SessionError> {
+    let mut replay = Replay {
+        view: Vec::new(),
+        messages: 0,
+        turns: 0,
+        good_len: 0,
+    };
     let mut offset = 0;
     let mut number = 0;
     while offset < bytes.len() {
@@ -456,15 +561,35 @@ fn parse_lines(bytes: &[u8], path: &Path) -> Result<(Vec<Message>, usize), Sessi
         let is_last = next >= bytes.len();
         if !complete {
             // no newline: the write was cut short, whatever the text looks like
-            return Ok((messages, offset));
+            replay.good_len = offset;
+            return Ok(replay);
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             offset = next;
             continue;
         }
-        match serde_json::from_slice::<Message>(line) {
-            Ok(m) => messages.push(m),
-            Err(_) if is_last => return Ok((messages, offset)),
+        let parsed = if is_compaction_line(line) {
+            serde_json::from_slice::<StoredLine>(line)
+        } else {
+            serde_json::from_slice::<Message>(line).map(|message| StoredLine {
+                message,
+                compaction: None,
+            })
+        };
+        match parsed {
+            Ok(StoredLine {
+                message,
+                compaction: Some(c),
+            }) => replay.view = apply_compaction(&replay.view, c.kept, message),
+            Ok(StoredLine { message, .. }) => {
+                replay.messages += 1;
+                replay.turns += usize::from(is_prompt(&message));
+                replay.view.push(message);
+            }
+            Err(_) if is_last => {
+                replay.good_len = offset;
+                return Ok(replay);
+            }
             Err(e) => {
                 return Err(SessionError::Msg(format!(
                     "corrupt conversation {} line {number}: {e}; only a damaged last line is \
@@ -475,7 +600,8 @@ fn parse_lines(bytes: &[u8], path: &Path) -> Result<(Vec<Message>, usize), Sessi
         }
         offset = next;
     }
-    Ok((messages, offset))
+    replay.good_len = offset;
+    Ok(replay)
 }
 
 /// Keep a copy of the torn tail in a file of its own, then cut it off the conversation.
@@ -634,6 +760,186 @@ mod tests {
         // the repair was saved, so a second load sees the same thing and adds nothing
         assert_eq!(r.store.load_conversation("s1").unwrap(), loaded);
         assert_eq!(r.store.list()[0].conversation.unwrap().messages, 3);
+    }
+
+    fn reply(t: &str) -> Message {
+        Message::assistant(vec![ContentBlock::Text { text: t.into() }])
+    }
+
+    fn compaction(summary: &str, kept: usize) -> Compaction {
+        Compaction {
+            summary: codeforme_core::summary_message(summary),
+            meta: CompactionMeta {
+                kept,
+                tokens_before: 900,
+                tokens_after: 100,
+                automatic: true,
+            },
+        }
+    }
+
+    /// Three exchanges, a compaction that keeps the last two (4 messages), then one more.
+    fn write_compacted(r: &Rig) -> Vec<Message> {
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        let first = [
+            Message::user_text("one"),
+            reply("a1"),
+            Message::user_text("two"),
+            reply("a2"),
+            Message::user_text("three"),
+            reply("a3"),
+        ];
+        first.iter().for_each(|m| w.append(m));
+        w.append_compaction(&compaction("SUM", 4));
+        w.append(&Message::user_text("four"));
+        assert!(w.take_error().is_none());
+        first.to_vec()
+    }
+
+    #[test]
+    fn a_compacted_conversation_resumes_as_the_summary_and_the_kept_tail() {
+        let r = rig();
+        let first = write_compacted(&r);
+        let loaded = r.store.load_conversation("s1").unwrap();
+        // summary, the reply that keeps roles alternating, the kept four, the new prompt
+        assert_eq!(loaded.len(), 2 + 4 + 1);
+        assert!(loaded[0].text().ends_with("SUM") && loaded[0].role == Role::User);
+        assert!(codeforme_core::is_summary_ack(&loaded[1]));
+        assert_eq!(loaded[2..6], first[2..]);
+        assert_eq!(loaded[6], Message::user_text("four"));
+        // the whole history is still in the file, and the listing counts it (not the
+        // summary): 7 messages, 4 prompts
+        let text = fs::read_to_string(r.cp.session_dir().join(CONVERSATION_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 8);
+        for (line, m) in text.lines().zip(first.iter()) {
+            assert_eq!(line, serde_json::to_string(m).unwrap());
+        }
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (7, 4));
+        // loading is repeatable and changes nothing
+        assert_eq!(r.store.load_conversation("s1").unwrap(), loaded);
+        assert_eq!(
+            fs::read_to_string(r.cp.session_dir().join(CONVERSATION_FILE)).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn appending_after_a_resume_and_compacting_again_replays_in_order() {
+        let r = rig();
+        write_compacted(&r);
+        // a new process opens the file, adds a turn and compacts the view it had
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        w.append(&reply("a4"));
+        w.append(&Message::user_text("five"));
+        w.append(&reply("a5"));
+        // view is [sum, ack, two, a2, three, a3, four, a4, five, a5]: keep the last 2
+        w.append_compaction(&compaction("SUM2", 2));
+        let loaded = r.store.load_conversation("s1").unwrap();
+        assert_eq!(loaded.len(), 1 + 1 + 2);
+        assert!(loaded[0].text().ends_with("SUM2"));
+        assert_eq!(loaded[2], Message::user_text("five"));
+        assert_eq!(loaded[3], reply("a5"));
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (10, 5));
+    }
+
+    #[test]
+    fn files_from_before_compaction_load_as_they_always_did() {
+        let r = rig();
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        let result = "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"x\",\"is_error\":false}]}\n";
+        fs::write(&path, format!("{GOOD}{result}{GOOD}")).unwrap();
+        let loaded = r.store.load_conversation("s1").unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].text(), "hi");
+    }
+
+    #[test]
+    fn a_build_that_predates_compaction_can_still_read_the_file() {
+        let r = rig();
+        write_compacted(&r);
+        let text = fs::read_to_string(r.cp.session_dir().join(CONVERSATION_FILE)).unwrap();
+        // what an older `parse_lines` does with each line: read it as a plain message
+        let old: Vec<Message> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("older readers accept every line"))
+            .collect();
+        assert_eq!(old.len(), 8);
+        assert!(old[6].text().ends_with("SUM"));
+    }
+
+    #[test]
+    fn text_that_looks_like_the_compaction_key_is_still_just_text() {
+        let r = rig();
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        let tricky = Message::user_text(r#"x","compaction":{"kept":0}}"#);
+        w.append(&tricky);
+        w.append(&reply("ok"));
+        let loaded = r.store.load_conversation("s1").unwrap();
+        assert_eq!(loaded, vec![tricky, reply("ok")]);
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (2, 1));
+    }
+
+    #[test]
+    fn a_torn_compaction_line_is_dropped_like_any_torn_line() {
+        let r = rig();
+        write_compacted(&r);
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        let mut text = fs::read_to_string(&path).unwrap();
+        // cut the last (message) line, then also tear the compaction line before it
+        let compaction_at = text.find(r#","compaction":{"#).unwrap();
+        text.truncate(compaction_at + 20);
+        fs::write(&path, &text).unwrap();
+        let loaded = r.store.load_conversation_checked("s1").unwrap();
+        assert_eq!(loaded.messages.len(), 6, "back to the full history");
+        assert_eq!(loaded.warnings.len(), 1);
+        // and what follows appends cleanly
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        w.append(&Message::user_text("again"));
+        assert_eq!(r.store.load_conversation("s1").unwrap().len(), 7);
+    }
+
+    #[test]
+    fn a_damaged_compaction_line_in_the_middle_is_an_error_with_its_number() {
+        let r = rig();
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        let bad = "{\"role\":\"user\",\"content\":[],\"compaction\":{\"kept\":\"x\"}}\n";
+        fs::write(&path, format!("{GOOD}{bad}{GOOD}")).unwrap();
+        let err = r.store.load_conversation("s1").unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn a_compaction_is_noted_in_the_session_log() {
+        let r = rig();
+        write_compacted(&r);
+        let log = fs::read_to_string(r.cp.session_dir().join(LOG_FILE)).unwrap();
+        let line = log.lines().find(|l| l.contains("compaction")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            (
+                v["event"].as_str(),
+                v["tokens_before"].as_u64(),
+                v["tokens_after"].as_u64()
+            ),
+            (Some("compaction"), Some(900), Some(100))
+        );
+    }
+
+    #[test]
+    fn scanned_counts_leave_the_summary_out() {
+        let r = rig();
+        write_compacted(&r);
+        // a session whose metadata has no counts is scanned
+        update_meta_in(r.cp.session_dir(), |m| {
+            m.conversation_messages = None;
+            m.conversation_turns = None;
+        })
+        .unwrap();
+        let c = r.store.list()[0].conversation.unwrap();
+        assert_eq!((c.messages, c.turns), (7, 4));
     }
 
     const GOOD: &str = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n";
@@ -913,6 +1219,42 @@ mod tests {
         r.store.apply_undo(&plan, true).unwrap();
         assert_eq!(r.store.undo_note("s1").unwrap().turns, 1);
         assert!(user_turn("x", None).content.len() == 1);
+    }
+
+    /// Checkpoints belong to tool batches, not to conversation messages, so a compaction
+    /// that drops the messages of an edit does not take its undo with it.
+    #[test]
+    fn undo_still_works_for_edits_made_before_a_compaction() {
+        let r = rig();
+        let w = ConversationWriter::open(r.cp.session_dir()).unwrap();
+        let file = r.ws.join("a.txt");
+        fs::write(&file, "old").unwrap();
+        w.append(&Message::user_text("edit a.txt"));
+        r.cp.begin_turn();
+        r.cp.before_write(&file).unwrap();
+        fs::write(&file, "new").unwrap();
+        for m in [reply("edited"), Message::user_text("two"), reply("b")] {
+            w.append(&m);
+        }
+        // everything above is summarized away, only the last exchange is kept
+        w.append_compaction(&compaction("edited a.txt", 2));
+        let view = r.store.load_conversation("s1").unwrap();
+        assert!(view.iter().all(|m| m.text() != "edit a.txt"));
+
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
+        r.store.apply_undo(&plan, true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        // and the model is told, in the next prompt, as usual
+        let note = r.store.undo_note("s1").unwrap();
+        assert_eq!(note.turns, 1);
+        w.append(&user_turn("go on", Some(&note.text(&r.ws))));
+        r.store.mark_undo_noted("s1", &note);
+        assert!(r.store.undo_note("s1").is_none());
+        // new checkpoints continue after the old ones
+        r.cp.begin_turn();
+        r.cp.before_write(&file).unwrap();
+        fs::write(&file, "again").unwrap();
+        assert_eq!(r.store.plan_undo("s1", 1, &r.ws).unwrap().turns.len(), 1);
     }
 
     #[test]
