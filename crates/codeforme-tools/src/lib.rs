@@ -3,12 +3,19 @@
 
 mod env;
 mod fsutil;
+mod glob;
+mod grep;
 mod list_dir;
 mod path;
 mod read_file;
+#[cfg(test)]
+mod testutil;
+mod walk;
 
 pub use env::{FileStamp, NoRecorder, PathGuard, Recorder, ToolEnv};
 pub use fsutil::{atomic_write, resolve_for_write};
+pub use glob::Glob;
+pub use grep::Grep;
 pub use list_dir::ListDir;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
@@ -31,7 +38,9 @@ pub fn registry_with_env(env: Arc<ToolEnv>) -> ToolRegistry {
 pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>) {
     registry
         .register(ReadFile::new(env.clone()))
-        .register(ListDir);
+        .register(ListDir)
+        .register(Grep)
+        .register(Glob);
 }
 
 #[cfg(test)]
@@ -45,6 +54,6 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, ["list_dir", "read_file"]);
+        assert_eq!(names, ["glob", "grep", "list_dir", "read_file"]);
     }
 }

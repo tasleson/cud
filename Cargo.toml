@@ -21,9 +21,14 @@ clap = { version = "4", features = ["derive"] }
 directories = "6"
 fastrand = "2"
 futures = "0.3"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 h2 = "0.4"
 httpdate = "1"
 hyper = "1"
+ignore = "0.4"
 jiff = "0.2"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
