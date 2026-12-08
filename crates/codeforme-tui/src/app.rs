@@ -5,6 +5,7 @@
 //! own and never looks at the terminal, so the whole behavior can be tested by feeding it
 //! events. Drawing happens elsewhere, from a shared reference to this state.
 
+use crate::render::RenderCache;
 use crate::status::Status;
 use codeforme_core::{AgentEvent, ContentBlock, FinishReason, Message, Role};
 use codeforme_perm::{Answer, describe};
@@ -13,7 +14,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui_textarea::{TextArea, WrapMode};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ pub const SPINNER_FRAMES: [&str; 10] = [
     "\u{2807}", "\u{280f}",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NoticeLevel {
     Info,
     Warning,
@@ -43,7 +44,7 @@ pub enum NoticeLevel {
 
 /// A line of the transcript that is not part of the conversation: a warning from a tool,
 /// a stop reason, a command's output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Notice {
     pub level: NoticeLevel,
     pub text: String,
@@ -58,7 +59,7 @@ impl Notice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct ToolEntry {
     pub id: String,
     pub name: String,
@@ -71,7 +72,7 @@ pub struct ToolEntry {
 }
 
 /// One block of the transcript.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum Entry {
     User(String),
     /// Assistant text, as Markdown; grows while streaming.
@@ -407,6 +408,8 @@ pub struct App {
     /// newest output.
     pub scroll_top: Option<usize>,
     pub view: Cell<ViewMetrics>,
+    /// Rendered transcript lines, kept between frames.
+    pub render_cache: RefCell<RenderCache>,
     workspace: PathBuf,
     /// The time of the event being handled, and when the open modal appeared.
     now: Instant,
@@ -458,6 +461,7 @@ impl App {
             should_quit: false,
             scroll_top: None,
             view: Cell::new(ViewMetrics::default()),
+            render_cache: RefCell::default(),
             workspace,
             now: Instant::now(),
             modal_opened: Instant::now(),

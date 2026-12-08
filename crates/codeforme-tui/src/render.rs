@@ -12,6 +12,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use unicode_width::UnicodeWidthStr;
 
 pub const STYLE_USER: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
@@ -178,60 +180,174 @@ fn notice_lines(n: &Notice, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The whole transcript as wrapped lines.
-pub fn transcript_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+/// The lines of one transcript entry, with the blank separator after it where it has one.
+fn entry_lines(
+    entry: &Entry,
+    show_thinking: bool,
+    expand_tools: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
     let w = usize::from(width).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if app.entries.is_empty() {
-        for (i, l) in WELCOME.iter().enumerate() {
-            let style = if i == 0 { STYLE_USER } else { STYLE_DIM };
-            lines.push(Line::from(Span::styled((*l).to_string(), style)));
+    match entry {
+        Entry::User(text) => {
+            lines.extend(prefixed("\u{276f} ", STYLE_USER, text, w));
+            lines.push(Line::default());
         }
-        return lines;
-    }
-    for entry in &app.entries {
-        match entry {
-            Entry::User(text) => {
-                lines.extend(prefixed("\u{276f} ", STYLE_USER, text, w));
-                lines.push(Line::default());
-            }
-            Entry::Assistant(text) => {
-                lines.extend(markdown::render(&sanitize(text), width));
-                lines.push(Line::default());
-            }
-            Entry::Thinking(text) if app.show_thinking => {
-                lines.extend(
-                    prefixed("\u{273b} ", STYLE_THINKING, text.trim(), w)
-                        .into_iter()
-                        .map(|l| {
-                            Line::from(
-                                l.spans
-                                    .into_iter()
-                                    .map(|s| Span::styled(s.content, STYLE_THINKING))
-                                    .collect::<Vec<_>>(),
-                            )
-                        }),
-                );
-                lines.push(Line::default());
-            }
-            Entry::Thinking(text) => {
-                let n = text.lines().count().max(1);
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "\u{273b} thinking ({n} line{}, Ctrl-T to show)",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    STYLE_THINKING,
-                )));
-            }
-            Entry::Tool(t) => lines.extend(tool_lines(t, app.expand_tools, w)),
-            Entry::Notice(n) => lines.extend(notice_lines(n, w)),
+        Entry::Assistant(text) => {
+            lines.extend(markdown::render(&sanitize(text), width));
+            lines.push(Line::default());
         }
-    }
-    while lines.last().is_some_and(|l| l.spans.is_empty()) {
-        lines.pop();
+        Entry::Thinking(text) if show_thinking => {
+            lines.extend(
+                prefixed("\u{273b} ", STYLE_THINKING, text.trim(), w)
+                    .into_iter()
+                    .map(|l| {
+                        Line::from(
+                            l.spans
+                                .into_iter()
+                                .map(|s| Span::styled(s.content, STYLE_THINKING))
+                                .collect::<Vec<_>>(),
+                        )
+                    }),
+            );
+            lines.push(Line::default());
+        }
+        Entry::Thinking(text) => {
+            let n = text.lines().count().max(1);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "\u{273b} thinking ({n} line{}, Ctrl-T to show)",
+                    if n == 1 { "" } else { "s" }
+                ),
+                STYLE_THINKING,
+            )));
+        }
+        Entry::Tool(t) => lines.extend(tool_lines(t, expand_tools, w)),
+        Entry::Notice(n) => lines.extend(notice_lines(n, w)),
     }
     lines
+}
+
+/// What a cached entry was rendered from. Hashing the entry is far cheaper than
+/// sanitizing and parsing its Markdown again, and catches any change to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    width: u16,
+    show_thinking: bool,
+    expand_tools: bool,
+    content: u64,
+}
+
+impl CacheKey {
+    fn new(entry: &Entry, app: &App, width: u16) -> CacheKey {
+        let mut h = DefaultHasher::new();
+        entry.hash(&mut h);
+        CacheKey {
+            width,
+            show_thinking: app.show_thinking,
+            expand_tools: app.expand_tools,
+            content: h.finish(),
+        }
+    }
+}
+
+/// Rendered lines per transcript entry, so a frame only renders what changed (in practice
+/// the entry still streaming) and clones only the lines on screen.
+#[derive(Debug, Default)]
+pub struct RenderCache {
+    slots: Vec<(CacheKey, Vec<Line<'static>>)>,
+    /// How many entries were rendered, for tests that check the cache works.
+    pub renders: usize,
+}
+
+impl RenderCache {
+    fn refresh(&mut self, app: &App, width: u16) {
+        self.slots.truncate(app.entries.len());
+        for (i, entry) in app.entries.iter().enumerate() {
+            let key = CacheKey::new(entry, app, width);
+            if self.slots.get(i).is_some_and(|(k, _)| *k == key) {
+                continue;
+            }
+            let lines = entry_lines(entry, app.show_thinking, app.expand_tools, width);
+            self.renders += 1;
+            match self.slots.get_mut(i) {
+                Some(slot) => *slot = (key, lines),
+                None => self.slots.push((key, lines)),
+            }
+        }
+    }
+
+    /// Lines at the end of the transcript that are blank and so not worth showing.
+    fn trailing_blank(&self) -> usize {
+        let mut n = 0;
+        for (_, lines) in self.slots.iter().rev() {
+            n += lines
+                .iter()
+                .rev()
+                .take_while(|l| l.spans.is_empty())
+                .count();
+            if lines.iter().any(|l| !l.spans.is_empty()) {
+                break;
+            }
+        }
+        n
+    }
+}
+
+/// The part of the transcript to show.
+struct Visible {
+    total: usize,
+    /// First line shown, after clamping.
+    top: usize,
+    lines: Vec<Line<'static>>,
+}
+
+/// `height` lines of the transcript at `width` columns from line `top` (the end when
+/// `None`), and how many lines it has in all.
+fn visible(app: &App, width: u16, top: Option<usize>, height: usize) -> Visible {
+    if app.entries.is_empty() {
+        let lines: Vec<Line<'static>> = WELCOME
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let style = if i == 0 { STYLE_USER } else { STYLE_DIM };
+                Line::from(Span::styled((*l).to_string(), style))
+            })
+            .collect();
+        let total = lines.len();
+        let top = top.map_or(0, |t| t.min(total.saturating_sub(height)));
+        let lines = lines.into_iter().skip(top).take(height).collect();
+        return Visible { total, top, lines };
+    }
+    let mut cache = app.render_cache.borrow_mut();
+    cache.refresh(app, width);
+    let total = cache
+        .slots
+        .iter()
+        .map(|(_, l)| l.len())
+        .sum::<usize>()
+        .saturating_sub(cache.trailing_blank());
+    let max_top = total.saturating_sub(height);
+    let top = top.map_or(max_top, |t| t.min(max_top));
+    let end = top.saturating_add(height).min(total);
+    let mut lines = Vec::with_capacity(end - top);
+    let mut offset = 0;
+    for (_, slot) in &cache.slots {
+        if offset >= end {
+            break;
+        }
+        let from = top.saturating_sub(offset).min(slot.len());
+        let to = (end - offset).min(slot.len());
+        lines.extend_from_slice(&slot[from..to]);
+        offset += slot.len();
+    }
+    Visible { total, top, lines }
+}
+
+/// The whole transcript as wrapped lines.
+pub fn transcript_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    visible(app, width, Some(0), usize::MAX).lines
 }
 
 fn fit(text: &str, width: usize) -> String {
@@ -380,16 +496,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = transcript_lines(app, area.width);
     let height = usize::from(area.height);
+    let shown = visible(app, area.width, app.scroll_top, height);
     app.view.set(ViewMetrics {
-        total_lines: lines.len(),
+        total_lines: shown.total,
         height,
     });
-    let max_top = lines.len().saturating_sub(height);
-    let top = app.scroll_top.map_or(max_top, |t| t.min(max_top));
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
-    frame.render_widget(Paragraph::new(visible), area);
+    let (top, max_top) = (shown.top, shown.total.saturating_sub(height));
+    frame.render_widget(Paragraph::new(shown.lines), area);
     if top < max_top && area.height > 0 {
         let hint = format!(" {} more lines below (PageDown) ", max_top - top);
         let w = u16::try_from(hint.width())
@@ -632,6 +746,113 @@ mod tests {
             ..Default::default()
         }));
         app
+    }
+
+    /// The transcript rendered from scratch, without the cache.
+    fn uncached(app: &App, width: u16) -> Vec<Line<'static>> {
+        let mut lines: Vec<Line<'static>> = app
+            .entries
+            .iter()
+            .flat_map(|e| entry_lines(e, app.show_thinking, app.expand_tools, width))
+            .collect();
+        while lines.last().is_some_and(|l| l.spans.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+
+    fn renders(app: &App) -> usize {
+        app.render_cache.borrow().renders
+    }
+
+    #[test]
+    fn cached_transcript_equals_uncached() {
+        let mut variants = vec![conversation()];
+        let mut odd = conversation();
+        odd.entries
+            .push(Entry::Notice(Notice::new(NoticeLevel::Info, "")));
+        odd.entries
+            .push(Entry::Notice(Notice::new(NoticeLevel::Warning, "careful")));
+        odd.entries.push(Entry::Assistant("tail\n\n".into()));
+        variants.push(odd);
+        for (i, mut app) in variants.into_iter().enumerate() {
+            for (thinking, expanded) in [(false, false), (true, true)] {
+                app.show_thinking = thinking;
+                app.expand_tools = expanded;
+                for width in [1, 7, 40, 80, 200] {
+                    // twice: the second pass is served from the cache
+                    for _ in 0..2 {
+                        assert_eq!(
+                            transcript_lines(&app, width),
+                            uncached(&app, width),
+                            "variant {i} width {width} thinking {thinking} expanded {expanded}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visible_window_is_a_slice_of_the_whole() {
+        let app = conversation();
+        let all = uncached(&app, 40);
+        for (top, height) in [(0, 5), (3, 4), (all.len() - 2, 10), (1000, 3)] {
+            let v = visible(&app, 40, Some(top), height);
+            let top = top.min(all.len().saturating_sub(height));
+            assert_eq!(v.total, all.len());
+            assert_eq!(v.top, top);
+            assert_eq!(v.lines, all[top..(top + height).min(all.len())]);
+        }
+        let end = visible(&app, 40, None, 4);
+        assert_eq!(end.lines, all[all.len() - 4..]);
+    }
+
+    #[test]
+    fn cache_renders_only_what_changed() {
+        let mut app = conversation();
+        let entries = app.entries.len();
+        draw_app(&app);
+        assert_eq!(renders(&app), entries, "first frame renders everything");
+        draw_app(&app);
+        draw_app(&app);
+        assert_eq!(renders(&app), entries, "unchanged frames render nothing");
+
+        // streaming: only the entry that grows is rendered again
+        app.update(Event::Agent(AgentEvent::Text {
+            text: " more".into(),
+        }));
+        draw_app(&app);
+        assert_eq!(renders(&app), entries + 1);
+        assert!(screen(&app).contains("more"));
+
+        // a new entry renders just itself
+        app.push_notice(NoticeLevel::Info, "hello");
+        draw_app(&app);
+        assert_eq!(renders(&app), entries + 2);
+
+        // a tool result changes an entry in the middle
+        app.entries[2] = Entry::Notice(Notice::new(NoticeLevel::Info, "replaced"));
+        draw_app(&app);
+        assert_eq!(renders(&app), entries + 3);
+        assert!(screen(&app).contains("replaced"));
+
+        // toggles and a new width re-render all, the same width again does not
+        let before = renders(&app);
+        app.expand_tools = true;
+        draw_app(&app);
+        assert_eq!(renders(&app), before + app.entries.len());
+        let mut t = Terminal::new(TestBackend::new(W + 10, H)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        assert_eq!(renders(&app), before + 2 * app.entries.len());
+        t.draw(|f| draw(f, &app)).unwrap();
+        assert_eq!(renders(&app), before + 2 * app.entries.len());
+
+        // clearing leaves nothing stale behind
+        app.entries.clear();
+        draw_app(&app);
+        app.entries.push(Entry::User("fresh".into()));
+        assert!(screen(&app).contains("fresh"));
     }
 
     #[test]
