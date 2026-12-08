@@ -13,9 +13,11 @@ use crate::env::ToolEnv;
 use crate::process::{Limits, Spec, spawn_with_stdin};
 use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, prepare};
 use crate::scrub::scrubbed_vars;
+use crate::walk::MAX_SCAN_FILE_BYTES;
 use codeforme_core::{ToolError, ToolRegistry};
 use codeforme_lsp::{
-    BoxRead, LaunchRequest, Launcher, Manager, ServerSpec, Timeouts, Transport, merge_specs,
+    BoxRead, LaunchRequest, Launcher, Manager, ServerSpec, SyncLimits, Timeouts, Transport,
+    merge_specs,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -200,12 +202,14 @@ impl Lsp {
                         notes: s.notes.clone(),
                     })
                 });
-                Ok(Manager::new(
-                    specs,
-                    workspace,
-                    s.config.timeouts(),
-                    launcher,
-                ))
+                Ok(
+                    Manager::new(specs, workspace, s.config.timeouts(), launcher).with_sync_limits(
+                        SyncLimits {
+                            max_file_bytes: MAX_SCAN_FILE_BYTES,
+                            ..SyncLimits::default()
+                        },
+                    ),
+                )
             })
             .as_ref()
             .map_err(|e| ToolError::Failed(e.clone()))

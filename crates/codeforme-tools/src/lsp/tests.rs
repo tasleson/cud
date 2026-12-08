@@ -382,6 +382,57 @@ async fn a_server_that_publishes_nothing_in_time_is_not_taken_for_a_clean_file()
     );
 }
 
+#[tokio::test]
+async fn diagnostics_over_many_files_stop_at_one_deadline_and_name_the_rest() {
+    let config = LspConfig {
+        timeout_secs: Some(1),
+        index_wait_secs: Some(1),
+        ..fake_config()
+    };
+    let names = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (*n, "ok\n")).collect();
+    // a server that never publishes keeps every file waiting its whole time
+    let r = rig_with(
+        &files,
+        Options {
+            silent: true,
+            ..Options::default()
+        },
+        config,
+    );
+    for name in names {
+        r.env.commit(&r.f.root().join(name), b"ok\n", name).unwrap();
+    }
+    let started = std::time::Instant::now();
+    let out = r.diag(json!({})).await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        out.contains("time limit of 2s for the whole call reached; not checked: ")
+            && out.contains("e.rs")
+            && out.contains("a.rs: the server published no diagnostics in time"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_over_the_scan_limit_is_refused_with_the_limit_named() {
+    let big = "x".repeat(usize::try_from(crate::walk::MAX_SCAN_FILE_BYTES).unwrap() + 1);
+    let r = rig(&[("big.rs", &big)], Options::default());
+    let err = r
+        .hover(json!({"path": "big.rs", "line": 1, "column": 1}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("over the 2097152 byte limit for files sent to a language server"),
+        "{err}"
+    );
+}
+
 #[test]
 fn shown_locations_outside_the_workspace_carry_no_source() {
     let f = Fixture::new(&[("a.rs", MAIN)]);

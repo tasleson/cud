@@ -626,19 +626,38 @@ impl Tool for LspDiagnostics {
         let mut found: Vec<Found> = Vec::new();
         let mut status: Vec<String> = Vec::new();
         let mut checked = 0;
+        // One budget for the whole call: a server still indexing makes every file wait for
+        // it, and twenty such waits would hold the model for minutes.
+        let budget = manager.timeouts().index_wait + manager.timeouts().diagnostics_wait;
+        let started = tokio::time::Instant::now();
+        let mut unchecked: Vec<String> = Vec::new();
         for file in &files {
             let name = shown(&target.root, file);
+            let left = budget.saturating_sub(started.elapsed());
+            if !explicit && left.is_zero() {
+                unchecked.push(name);
+                continue;
+            }
             let (cancel, base) = (ctx.cancel.clone(), file.clone());
-            let result = manager
-                .with_server(file, &ctx.cancel, move |server| {
-                    let (cancel, base) = (cancel.clone(), base.clone());
-                    async move {
-                        let synced = server.sync(&base).await?;
-                        let items = server.diagnostics(&synced, &cancel).await?;
-                        Ok((items, synced.text, server.encoding()))
+            let check = manager.with_server(file, &ctx.cancel, move |server| {
+                let (cancel, base) = (cancel.clone(), base.clone());
+                async move {
+                    let synced = server.sync(&base).await?;
+                    let items = server.diagnostics(&synced, &cancel).await?;
+                    Ok((items, synced.text, server.encoding()))
+                }
+            });
+            let result = if explicit {
+                check.await
+            } else {
+                match tokio::time::timeout(left, check).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        unchecked.push(name);
+                        continue;
                     }
-                })
-                .await;
+                }
+            };
             match result {
                 Ok((Some(items), text, encoding)) => {
                     checked += 1;
@@ -710,6 +729,14 @@ impl Tool for LspDiagnostics {
         }
         for s in status {
             let _ = writeln!(out, "{s}");
+        }
+        if !unchecked.is_empty() {
+            let _ = writeln!(
+                out,
+                "[time limit of {}s for the whole call reached; not checked: {}; pass `path` for a specific file]",
+                budget.as_secs(),
+                unchecked.join(", ")
+            );
         }
         if skipped > 0 {
             let _ = writeln!(
