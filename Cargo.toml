@@ -25,6 +25,8 @@ directories = "6"
 # Library only: the default `cli` feature pulls in the command line front end.
 duplihere = { git = "https://github.com/tasleson/duplihere.git", rev = "b2c30d4b9c56bc2981df4e73a6fe363679fa34fc", default-features = false }
 fastrand = "2"
+# zlib-rs backend: the one gix already uses, so no second inflate implementation.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 # Minimal gix: no network, no default features. `blame` for git_blame, `status` for git_status.
 gix = { version = "0.91", default-features = false, features = ["blame", "blob-diff", "index", "status", "revision", "sha1"] }
@@ -45,10 +47,13 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 ratatui-textarea = "0.9"
 regex = "1"
 reqwest = { version = "0.13", features = ["json", "stream"] }
+# Parser and matcher only: the default `git` feature brings its own gix (0.90) and an HTTP stack.
+rustsec = { version = "0.34", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2"
 similar = "3"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs", "io-util", "signal", "process"] }

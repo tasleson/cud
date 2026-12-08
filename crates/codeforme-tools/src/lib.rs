@@ -2,6 +2,7 @@
 //! then add one line to [`register_builtin`].
 
 mod apply_patch;
+mod audit_dependencies;
 mod bash;
 mod code_metrics;
 mod conversation;
@@ -31,6 +32,7 @@ mod walk;
 mod write;
 
 pub use apply_patch::ApplyPatch;
+pub use audit_dependencies::AuditDependencies;
 pub use bash::Bash;
 pub use code_metrics::CodeMetrics;
 pub use conversation::{
@@ -81,6 +83,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(FindDuplicates)
         .register(ScanSecrets)
         .register(CodeMetrics)
+        .register(AuditDependencies::default())
         .register(Edit::new(env.clone()))
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
@@ -108,6 +111,7 @@ mod tests {
             names,
             [
                 "apply_patch",
+                "audit_dependencies",
                 "bash",
                 "code_metrics",
                 "diff",

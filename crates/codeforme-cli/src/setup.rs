@@ -40,6 +40,7 @@ that old_string is unique. Prefer edit over write for existing files.
 - find_duplicates: find duplicated code blocks, within and across files.
 - scan_secrets: find hard-coded credentials in files, or in the added lines of the uncommitted changes (diff=true).
 - code_metrics: cyclomatic and cognitive complexity, length, nesting and parameter count per function.
+- audit_dependencies: check Cargo.lock against the RustSec advisory database (downloads it; the user is asked first).
 - bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
 so never use it for searching or editing.
 
@@ -582,7 +583,12 @@ mod tests {
     fn system_prompt_carries_the_guidelines_and_names_the_quality_tools() {
         let p = system_prompt();
         assert!(p.ends_with(SYSTEM_GUIDELINES));
-        for tool in ["find_duplicates", "scan_secrets", "code_metrics"] {
+        for tool in [
+            "find_duplicates",
+            "scan_secrets",
+            "code_metrics",
+            "audit_dependencies",
+        ] {
             assert!(p.contains(tool), "{tool}");
         }
         // byte-stable, so prompt caching keeps hitting
