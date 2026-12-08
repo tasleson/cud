@@ -11,10 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 codeforme-core.workspace = true
+codeforme-perm.workspace = true
 codeforme-providers.workspace = true
 codeforme-tools.workspace = true
 codeforme-usage.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 directories.workspace = true
 jiff.workspace = true

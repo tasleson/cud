@@ -1,8 +1,10 @@
 //! `$XDG_CONFIG_HOME/codeforme/config.toml`.
 
 use anyhow::{Context, Result, bail};
+use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
+use codeforme_tools::SandboxMode;
 use codeforme_usage::ModelPrice;
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -46,6 +48,15 @@ pub struct Config {
     pub budget_usd: Option<f64>,
     pub max_iterations: Option<usize>,
     pub max_tokens: Option<u32>,
+    /// `[permissions]`: default action and rules for tool calls.
+    #[serde(default)]
+    pub permissions: PermissionsConfig,
+    /// Shell sandbox: `"landlock"` (default, best effort) or `"off"`.
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    /// Extra directories the sandboxed shell may write to (e.g. `~/.cargo`).
+    #[serde(default)]
+    pub sandbox_write_paths: Vec<PathBuf>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
     /// Price overrides, USD per MTok, keyed by model id.
@@ -216,6 +227,39 @@ cache_read = 0.0
         assert_eq!(c.effort().unwrap(), Some(Effort::Xhigh));
         assert_eq!(c.providers.len(), 2);
         assert_eq!(c.pricing["llama-3.3-70b"].output, 0.79);
+    }
+
+    #[test]
+    fn parses_permissions_and_sandbox() {
+        let c = Config::parse(
+            r#"
+            sandbox = "off"
+            sandbox_write_paths = ["/home/u/.cargo"]
+            [permissions]
+            default = "ask"
+            [[permissions.rules]]
+            tool = "bash"
+            pattern = "cargo *"
+            action = "allow"
+            [[permissions.rules]]
+            tool = "edit"
+            pattern = "src/**"
+            action = "allow"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.sandbox, SandboxMode::Off);
+        assert_eq!(c.permissions.rules.len(), 2);
+        assert_eq!(c.permissions.rules[0].pattern.as_deref(), Some("cargo *"));
+        assert_eq!(Config::default().sandbox, SandboxMode::Landlock);
+        for bad in [
+            "sandbox = \"docker\"",
+            "[permissions]\ndefault = \"maybe\"",
+            "[[permissions.rules]]\ntool = \"bash\"",
+            "[permissions]\nbogus = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

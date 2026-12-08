@@ -277,8 +277,10 @@ name = "codeforme-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "codeforme-core",
+ "codeforme-perm",
  "codeforme-providers",
  "codeforme-tools",
  "codeforme-usage",

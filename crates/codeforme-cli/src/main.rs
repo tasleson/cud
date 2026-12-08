@@ -5,6 +5,7 @@ mod report;
 mod run;
 mod sessions_cmd;
 mod usage_cmd;
+mod wiring;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -89,6 +90,12 @@ pub struct RunArgs {
     /// Show tool call inputs and results.
     #[arg(long)]
     pub verbose: bool,
+    /// Approve every tool call that would ask (hard denies still apply).
+    #[arg(short = 'y', long, conflicts_with = "read_only")]
+    pub yes: bool,
+    /// Refuse all write tools and the shell.
+    #[arg(long)]
+    pub read_only: bool,
 }
 
 #[derive(clap::Args)]

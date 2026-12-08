@@ -3,21 +3,46 @@
 use crate::RunArgs;
 use crate::config::{Config, resolve_provider};
 use crate::report::run_summary;
-use anyhow::{Result, anyhow, bail};
+use crate::sessions_cmd::{open_store, sessions_dir};
+use crate::wiring::{TtyPrompter, WiringOptions, wire};
+use anyhow::{Context, Result, anyhow, bail};
 use codeforme_core::{
     Agent, AgentConfig, AgentEvent, CancellationToken, FinishReason, Message, ToolContext,
 };
+use codeforme_perm::{Mode, Prompter, UnavailablePrompter};
 use codeforme_providers::anthropic::Effort;
-use codeforme_tools::builtin_registry;
 use codeforme_usage::{Cost, Ledger, PricingTable, UsageTracker};
 use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal. \
-Use the available tools to inspect the user's workspace before answering questions about it. \
-File paths are relative to the workspace root. Be concise and accurate.";
+/// Byte-stable on purpose (no dates, paths or other per-run data) so provider-side prompt
+/// caching keeps hitting.
+const SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal, working in the user's workspace. \
+Inspect the workspace with tools before answering questions about it. File paths are relative to the workspace root. \
+Be concise and accurate.
+
+Tools, and when to prefer each:
+- grep: search file contents with a regex. Use it instead of grep in bash.
+- glob: find files by name pattern. Use it instead of find or ls in bash.
+- list_dir and read_file: look at directories and files. read_file takes offset and limit, and from_end to read the tail.
+- edit: change an existing file by exact string replacement. Read the file first, and include enough surrounding text \
+that old_string is unique. Prefer edit over write for existing files.
+- multi_edit: several edits to one file, applied atomically.
+- apply_patch: apply a unified diff, best for coordinated changes across files.
+- write: create a new file or replace a whole file.
+- diff: compare two files, or a file against proposed text.
+- git_status, git_diff, git_log, git_blame: read-only repository inspection; use them instead of git in bash.
+- bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
+so never use it for searching or editing.
+
+Working rules:
+- Issue independent tool calls together in one message; they run concurrently.
+- Never edit a file you have not read. If a tool says the file changed since you read it, read it again.
+- If a call is refused with \"permission denied\", do not repeat it; explain what you wanted to do or take another approach.
+- Verify your changes (build or run tests) when that is practical, and report what you did briefly.";
 const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
 const EXIT_INTERRUPTED: u8 = 130;
@@ -100,17 +125,44 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     // Unset unless asked for: only Anthropic has a built-in default; other servers
     // apply their own limits.
     agent_config.max_tokens = args.max_tokens.or(config.max_tokens);
-    let ctx = ToolContext::new(std::env::current_dir()?);
+    let workspace = std::env::current_dir()?;
+    let mode = if args.yes {
+        Mode::AutoYes
+    } else if args.read_only {
+        Mode::ReadOnly
+    } else {
+        Mode::Normal
+    };
+    let prompter: Arc<dyn Prompter> = if TtyPrompter::available() {
+        Arc::new(TtyPrompter)
+    } else {
+        Arc::new(UnavailablePrompter)
+    };
+    let sessions = sessions_dir().context("cannot determine the data directory for sessions")?;
+    let wiring = wire(WiringOptions {
+        workspace_root: &workspace,
+        sessions_dir: sessions,
+        session_id: tracker.session_id().to_string(),
+        prompt: args.prompt.clone(),
+        model: model.clone(),
+        mode,
+        permissions: config.permissions.clone(),
+        sandbox: config.sandbox,
+        sandbox_write_paths: config.sandbox_write_paths.clone(),
+        prompter,
+    })?;
+    let session_id = tracker.session_id().to_string();
     let cancel = CancellationToken::new();
     spawn_interrupt_handler(cancel.clone());
     let mut agent = Agent::new(
         resolved.provider,
-        builtin_registry(),
-        ctx,
+        wiring.registry,
+        ToolContext::new(workspace),
         agent_config,
         tracker,
     )
-    .with_cancel(cancel);
+    .with_cancel(cancel)
+    .with_gate(wiring.gate);
 
     let (json_mode, verbose) = (args.json, args.verbose);
     let mut messages = vec![Message::user_text(&args.prompt)];
@@ -205,6 +257,17 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         println!("{line}");
     } else {
         eprintln!("{summary}");
+    }
+    if !json_mode
+        && let Ok(store) = open_store()
+        && let Some(s) = store.list().into_iter().find(|s| s.meta.id == session_id)
+        && s.turns > 0
+    {
+        eprintln!(
+            "{} file{} changed; undo with `codeforme undo` (session {session_id})",
+            s.files_changed,
+            if s.files_changed == 1 { "" } else { "s" }
+        );
     }
     let outcome = outcome?;
     match finish_notice(&outcome.finish) {
