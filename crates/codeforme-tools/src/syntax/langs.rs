@@ -5,7 +5,10 @@
 
 use super::{LangSpec, Role};
 
-use Role::{Arm, Catch, Closure, Elif, Else, Function, If, Loop, Switch, Ternary};
+use Role::{
+    Arm, Catch, Closure, Elif, Else, Function, If, Jump, LabeledJump, LetElse, Loop, Switch,
+    Ternary,
+};
 
 const RUST: &[(&str, Role)] = &[
     ("function_item", Function),
@@ -17,6 +20,9 @@ const RUST: &[(&str, Role)] = &[
     ("loop_expression", Loop),
     ("match_expression", Switch),
     ("match_arm", Arm),
+    ("let_declaration", LetElse),
+    ("break_expression", LabeledJump),
+    ("continue_expression", LabeledJump),
 ];
 
 const PYTHON: &[(&str, Role)] = &[
@@ -32,6 +38,8 @@ const PYTHON: &[(&str, Role)] = &[
     ("conditional_expression", Ternary),
     ("match_statement", Switch),
     ("case_clause", Arm),
+    // a comprehension's filter and a `case` guard are both an `if_clause`
+    ("if_clause", Ternary),
 ];
 
 /// JavaScript, and TypeScript which only adds types.
@@ -52,6 +60,8 @@ const JAVASCRIPT: &[(&str, Role)] = &[
     ("ternary_expression", Ternary),
     ("switch_statement", Switch),
     ("switch_case", Arm),
+    ("break_statement", LabeledJump),
+    ("continue_statement", LabeledJump),
 ];
 
 const GO: &[(&str, Role)] = &[
@@ -66,6 +76,9 @@ const GO: &[(&str, Role)] = &[
     ("expression_case", Arm),
     ("type_case", Arm),
     ("communication_case", Arm),
+    ("goto_statement", Jump),
+    ("break_statement", LabeledJump),
+    ("continue_statement", LabeledJump),
 ];
 
 const C: &[(&str, Role)] = &[
@@ -78,6 +91,7 @@ const C: &[(&str, Role)] = &[
     ("conditional_expression", Ternary),
     ("switch_statement", Switch),
     ("case_statement", Arm),
+    ("goto_statement", Jump),
 ];
 
 /// What C++ adds to C.
@@ -105,6 +119,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
             "attribute_item",
         ],
         receiver_names: &[],
+        wildcard_default: true,
     },
     LangSpec {
         name: "Python",
@@ -115,6 +130,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["and", "or"],
         ignored_params: &["comment", "keyword_separator", "positional_separator"],
         receiver_names: &["self", "cls"],
+        wildcard_default: true,
     },
     LangSpec {
         name: "JavaScript",
@@ -125,6 +141,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||", "??"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
     LangSpec {
         name: "TypeScript",
@@ -135,6 +152,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||", "??"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
     LangSpec {
         name: "TSX",
@@ -145,6 +163,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||", "??"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
     LangSpec {
         name: "Go",
@@ -155,6 +174,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
     LangSpec {
         name: "C",
@@ -165,6 +185,7 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
     LangSpec {
         name: "C++",
@@ -176,5 +197,6 @@ pub(crate) static LANGS: &[LangSpec] = &[
         bool_ops: &["&&", "||"],
         ignored_params: COMMENTS,
         receiver_names: &[],
+        wildcard_default: false,
     },
 ];

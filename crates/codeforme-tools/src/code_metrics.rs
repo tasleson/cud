@@ -2,11 +2,14 @@
 //!
 //! Metrics, per function:
 //! - cyclomatic: 1, plus one for each `if`, `elif`, loop, `catch`, conditional expression,
-//!   non-default `case`/match arm, and each `&&`/`||` (`and`/`or`, `??`) operator.
+//!   non-default `case`/match arm, each `&&`/`||` (`and`/`or`, `??`) operator, Rust
+//!   `let ... else`, and each Python comprehension `if` and `case` guard.
 //! - cognitive (Sonar style): each `if`, loop, `catch`, conditional expression and
 //!   `switch`/`match` adds 1 plus its nesting level; each `else` and `else if` adds 1 with
-//!   no nesting penalty; each run of the same boolean operator adds 1. Closures add a
-//!   nesting level but no increment. Recursion and `break`/`continue` are not counted.
+//!   no nesting penalty; each run of the same boolean operator adds 1; `goto` and a
+//!   `break`/`continue` that names a label add 1. `let ... else` and comprehension and guard
+//!   `if`s count like an `if`. Closures add a nesting level but no increment. Recursion and
+//!   plain `break`/`continue` are not counted.
 //! - nesting: the deepest level of nested control structures (an `else if` chain does not
 //!   get deeper).
 //! - length: lines from the first to the last line of the function.
@@ -15,8 +18,13 @@
 //! Anonymous functions (closures, lambdas, arrow functions) inside a function are part of
 //! it: their branches count toward the enclosing function and they are not listed on their
 //! own. An anonymous function outside any function (a JavaScript `const f = () => ...`) is
-//! listed as a function. Named functions nested in a function are listed separately and
-//! are not counted in the outer one.
+//! listed as a function, named after what it is directly assigned to (not `a || (() => {})`).
+//! Named functions nested in a function are listed separately and are not counted in the
+//! outer one. Rust methods are listed as `Type::method`.
+//!
+//! Limitations: the bodies of Rust macros are token trees and are not analysed; a C function
+//! returning a function pointer is named after its innermost declarator, which can be odd;
+//! comprehension `for` clauses and Rust `?` are not counted.
 
 use crate::limits::cap_output;
 use crate::syntax::{self, Func, LangSpec, Role, children, lang_for_path};
@@ -112,8 +120,8 @@ impl Tool for CodeMetrics {
          (and TSX), Go, C and C++ by file extension; other files are counted as skipped. By default \
          lists only functions above a threshold (cyclomatic > 10, cognitive > 15, length > 60, nesting > 4, \
          params > 5), worst first, one per line as `path:line name  cyc=.. cog=.. len=.. nest=.. params=..`. \
-         Closures inside a function count toward it; named nested functions are listed on their own. \
-         Files with syntax errors are still measured and flagged. Respects .gitignore. Runs in-process."
+         Closures inside a function count toward it; named nested functions are listed on their own; \
+         Rust methods are named Type::method. Code inside Rust macro calls is not analysed. Files with syntax errors are still measured and flagged. Respects .gitignore. Runs in-process."
     }
 
     fn input_schema(&self) -> Value {
@@ -168,130 +176,233 @@ struct Measured {
     syntax_error: bool,
 }
 
-/// An item on the work stack: a node, the nesting level it sits at, and for an `if` the
-/// cognitive increment to use instead of `1 + level` (`else if` chains).
-type Frame<'t> = (Node<'t>, usize, Option<usize>);
+/// An item on the work stack.
+struct Frame<'t> {
+    node: Node<'t>,
+    /// The nesting level it sits at.
+    level: usize,
+    /// For an `if`, the cognitive increment to use instead of `1 + level` (`else if`).
+    fixed: Option<usize>,
+    /// The boolean operator of its parent, so a run of one operator counts once.
+    parent_op: Option<&'t str>,
+    /// The role of its parent, so an `else` knows what it belongs to.
+    parent_role: Option<Role>,
+}
 
-fn measure(spec: &LangSpec, func: &Func<'_>, source: &[u8]) -> Metrics {
-    let mut m = Metrics {
-        cyclomatic: 1,
-        cognitive: 0,
-        nesting: 0,
-        length: func.end_line - func.line + 1,
-        params: func.params,
-    };
-    // iterative: nesting depth comes from the file
-    let mut stack: Vec<Frame<'_>> = children(func.node)
-        .into_iter()
-        .map(|(c, _)| (c, 0, None))
-        .collect();
-    while let Some((node, level, fixed)) = stack.pop() {
-        if let Some(op) = spec.bool_op(node) {
-            m.cyclomatic += 1;
-            // `a && b && c` is one run; `a && b || c` is two
-            if node.parent().and_then(|p| spec.bool_op(p)) != Some(op) {
-                m.cognitive += 1;
-            }
-        }
-        let kids = children(node);
-        match spec.role(node.kind()) {
-            // a named function nested here is measured on its own
-            Some(Role::Function) => {}
-            Some(Role::Closure) => push_all(&mut stack, &kids, level + 1),
-            Some(Role::If) => {
-                m.cognitive += fixed.unwrap_or(1 + level);
-                m.cyclomatic += 1;
-                m.nesting = m.nesting.max(level + 1);
-                for (child, field) in kids {
-                    if field != Some("alternative") {
-                        stack.push((child, level + 1, None));
-                        continue;
-                    }
-                    // the alternative continues this `if`, at its own level
-                    match spec.role(child.kind()) {
-                        Some(Role::Else | Role::Elif) => stack.push((child, level, None)),
-                        // `else if` written without an `else` node (Go)
-                        Some(Role::If) => stack.push((child, level, Some(1))),
-                        // a bare `else` block (Go)
-                        _ => {
-                            m.cognitive += 1;
-                            stack.push((child, level + 1, None));
-                        }
-                    }
-                }
-            }
-            Some(Role::Elif) => {
-                m.cognitive += 1;
-                m.cyclomatic += 1;
-                m.nesting = m.nesting.max(level + 1);
-                push_all(&mut stack, &kids, level + 1);
-            }
-            Some(Role::Else) if continues_if(spec, node) => {
-                m.cognitive += 1;
-                for (child, _) in kids {
-                    if spec.role(child.kind()) == Some(Role::If) {
-                        // `else if`: the `else` was just counted, the `if` adds nothing more
-                        stack.push((child, level, Some(0)));
-                    } else {
-                        stack.push((child, level + 1, None));
-                    }
-                }
-            }
-            Some(Role::Loop | Role::Catch | Role::Ternary) => {
-                m.cognitive += 1 + level;
-                m.cyclomatic += 1;
-                m.nesting = m.nesting.max(level + 1);
-                push_all(&mut stack, &kids, level + 1);
-            }
-            Some(Role::Switch) => {
-                m.cognitive += 1 + level;
-                m.nesting = m.nesting.max(level + 1);
-                push_all(&mut stack, &kids, level + 1);
-            }
-            Some(Role::Arm) => {
-                if !is_default_arm(node, source) {
-                    m.cyclomatic += 1;
-                }
-                push_all(&mut stack, &kids, level);
-            }
-            Some(Role::Else) | None => push_all(&mut stack, &kids, level),
+/// How often the clock is read while walking a function.
+const DEADLINE_CHECK_EVERY: usize = 1024;
+
+/// The state of one function's walk.
+struct Walker<'a, 't> {
+    spec: &'a LangSpec,
+    source: &'a [u8],
+    m: Metrics,
+    stack: Vec<Frame<'t>>,
+    /// What the children of the node being handled inherit.
+    op: Option<&'t str>,
+    role: Option<Role>,
+}
+
+impl<'t> Walker<'_, 't> {
+    fn push(&mut self, node: Node<'t>, level: usize, fixed: Option<usize>) {
+        self.stack.push(Frame {
+            node,
+            level,
+            fixed,
+            parent_op: self.op,
+            parent_role: self.role,
+        });
+    }
+
+    fn push_all(&mut self, kids: &[(Node<'t>, Option<&'t str>)], level: usize) {
+        for (child, _) in kids {
+            self.push(*child, level, None);
         }
     }
-    m
+
+    /// A structure that costs `1 + level` and nests what is inside it.
+    fn branch(&mut self, kids: &[(Node<'t>, Option<&'t str>)], level: usize, decision: bool) {
+        self.m.cognitive += 1 + level;
+        self.m.cyclomatic += usize::from(decision);
+        self.m.nesting = self.m.nesting.max(level + 1);
+        self.push_all(kids, level + 1);
+    }
+
+    fn handle(&mut self, frame: Frame<'t>) {
+        let Frame {
+            node,
+            level,
+            fixed,
+            parent_op,
+            parent_role,
+        } = frame;
+        self.op = self.spec.bool_op(node);
+        if let Some(op) = self.op {
+            self.m.cyclomatic += 1;
+            // `a && b && c` is one run; `a && b || c` is two
+            if parent_op != Some(op) {
+                self.m.cognitive += 1;
+            }
+        }
+        self.role = self.spec.role(node.kind());
+        let kids = children(node);
+        match self.role {
+            // a named function nested here is measured on its own
+            Some(Role::Function) => {}
+            Some(Role::Closure) => self.push_all(&kids, level + 1),
+            Some(Role::If) => self.if_node(&kids, level, fixed),
+            Some(Role::Elif) => self.elif_node(&kids, level),
+            Some(Role::Else) if matches!(parent_role, Some(Role::If | Role::Elif)) => {
+                self.else_node(&kids, level);
+            }
+            Some(Role::Loop | Role::Catch | Role::Ternary) => self.branch(&kids, level, true),
+            Some(Role::Switch) => self.branch(&kids, level, false),
+            _ => self.plain(node, &kids, level),
+        }
+    }
+
+    /// Nodes that cost nothing, or only when something about them says so.
+    fn plain(&mut self, node: Node<'t>, kids: &[(Node<'t>, Option<&'t str>)], level: usize) {
+        match self.role {
+            Some(Role::LetElse) if node.child_by_field_name("alternative").is_some() => {
+                self.branch(kids, level, true);
+                return;
+            }
+            Some(Role::Arm) if !is_default_arm(self.spec, node, self.source) => {
+                self.m.cyclomatic += 1;
+            }
+            Some(Role::Jump) => {
+                self.m.cognitive += 1;
+                return;
+            }
+            Some(Role::LabeledJump) if has_label(kids) => {
+                self.m.cognitive += 1;
+                return;
+            }
+            _ => {}
+        }
+        self.push_all(kids, level);
+    }
+
+    fn elif_node(&mut self, kids: &[(Node<'t>, Option<&'t str>)], level: usize) {
+        self.m.cognitive += 1;
+        self.m.cyclomatic += 1;
+        self.m.nesting = self.m.nesting.max(level + 1);
+        self.push_all(kids, level + 1);
+    }
+
+    fn if_node(
+        &mut self,
+        kids: &[(Node<'t>, Option<&'t str>)],
+        level: usize,
+        fixed: Option<usize>,
+    ) {
+        self.m.cognitive += fixed.unwrap_or(1 + level);
+        self.m.cyclomatic += 1;
+        self.m.nesting = self.m.nesting.max(level + 1);
+        for &(child, field) in kids {
+            if field != Some("alternative") {
+                self.push(child, level + 1, None);
+                continue;
+            }
+            // the alternative continues this `if`, at its own level
+            match self.spec.role(child.kind()) {
+                Some(Role::Else | Role::Elif) => self.push(child, level, None),
+                // `else if` written without an `else` node (Go)
+                Some(Role::If) => self.push(child, level, Some(1)),
+                // a bare `else` block (Go)
+                _ => {
+                    self.m.cognitive += 1;
+                    self.push(child, level + 1, None);
+                }
+            }
+        }
+    }
+
+    fn else_node(&mut self, kids: &[(Node<'t>, Option<&'t str>)], level: usize) {
+        self.m.cognitive += 1;
+        for &(child, _) in kids {
+            if self.spec.role(child.kind()) == Some(Role::If) {
+                // `else if`: the `else` was just counted, the `if` adds nothing more
+                self.push(child, level, Some(0));
+            } else {
+                self.push(child, level + 1, None);
+            }
+        }
+    }
 }
 
-fn push_all<'t>(stack: &mut Vec<Frame<'t>>, kids: &[(Node<'t>, Option<&str>)], level: usize) {
-    stack.extend(kids.iter().map(|(c, _)| (*c, level, None)));
+/// Does a `break`/`continue` name a label?
+fn has_label(kids: &[(Node<'_>, Option<&str>)]) -> bool {
+    kids.iter()
+        .any(|(c, f)| *f == Some("label") || matches!(c.kind(), "label" | "label_name"))
 }
 
-/// An `else` that belongs to an `if` (Python also has `else` on loops and `try`).
-fn continues_if(spec: &LangSpec, node: Node<'_>) -> bool {
-    node.parent()
-        .is_some_and(|p| matches!(spec.role(p.kind()), Some(Role::If | Role::Elif)))
+/// Measure `func`; fails when `deadline` passes first.
+fn measure(
+    spec: &LangSpec,
+    func: &Func<'_>,
+    source: &[u8],
+    deadline: Instant,
+) -> Result<Metrics, String> {
+    let mut w = Walker {
+        spec,
+        source,
+        m: Metrics {
+            cyclomatic: 1,
+            cognitive: 0,
+            nesting: 0,
+            length: func.end_line - func.line + 1,
+            params: func.params,
+        },
+        stack: Vec::new(),
+        op: None,
+        role: None,
+    };
+    let kids = children(func.node);
+    w.push_all(&kids, 0);
+    // iterative: nesting depth comes from the file
+    let mut steps = 0usize;
+    while let Some(frame) = w.stack.pop() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_CHECK_EVERY) && Instant::now() > deadline {
+            return Err("measuring took too long".into());
+        }
+        w.handle(frame);
+    }
+    Ok(w.m)
 }
 
 /// `default:` in C-like languages, `_ =>` in Rust, `case _:` in Python.
-fn is_default_arm(node: Node<'_>, source: &[u8]) -> bool {
+fn is_default_arm(spec: &LangSpec, node: Node<'_>, source: &[u8]) -> bool {
     if node.child(0).is_some_and(|c| c.kind() == "default") {
         return true;
     }
-    node.named_child(0)
-        .is_some_and(|c| &source[c.start_byte()..c.end_byte()] == b"_")
+    spec.wildcard_default
+        && node
+            .named_child(0)
+            .is_some_and(|c| &source[c.start_byte()..c.end_byte()] == b"_")
 }
 
 /// Metrics of every function in `source`, plus whether the file has syntax errors.
-fn analyze(spec: &LangSpec, source: &[u8]) -> Result<(Vec<Measured>, bool), String> {
+fn analyze(
+    spec: &LangSpec,
+    source: &[u8],
+    deadline: Instant,
+) -> Result<(Vec<Measured>, bool), String> {
     let tree = syntax::parse(spec, source)?;
     let funcs = syntax::functions(&tree, spec, source);
     let measured = funcs
         .iter()
-        .map(|f| Measured {
-            line: f.line,
-            name: f.name.clone(),
-            metrics: measure(spec, f, source),
-            syntax_error: f.node.has_error(),
+        .map(|f| {
+            Ok(Measured {
+                line: f.line,
+                name: f.name.clone(),
+                metrics: measure(spec, f, source, deadline)?,
+                syntax_error: f.node.has_error(),
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok((measured, tree.root_node().has_error()))
 }
 
@@ -352,28 +463,13 @@ fn measure_tree(
     let limits = input.thresholds();
     let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
     let mut totals = Totals::default();
-    let mut supported: Vec<(PathBuf, &LangSpec)> = Vec::new();
-    for file in collect_files(
-        base,
-        WalkOpts::default(),
-        &input.include,
-        &input.exclude,
-        vis,
-    )
-    .map_err(ToolError::InvalidInput)?
-    {
-        match lang_for_path(&file) {
-            None => totals.unsupported += 1,
-            Some(_) if !is_scannable(&file) => totals.unreadable += 1,
-            Some(spec) => supported.push((file, spec)),
-        }
-    }
-    let paths: Vec<PathBuf> = supported.iter().map(|(p, _)| p.clone()).collect();
+    let (paths, specs) = supported_files(base, input, vis, &mut totals)?;
     check_budget(&paths, MAX_FILES, MAX_TOTAL_BYTES)?;
 
     let started = Instant::now();
+    let deadline = started + TIME_BUDGET;
     let mut entries = Vec::new();
-    for (file, spec) in &supported {
+    for (file, spec) in paths.iter().zip(specs) {
         if started.elapsed() > TIME_BUDGET {
             totals.timed_out = true;
             break;
@@ -382,7 +478,7 @@ fn measure_tree(
             totals.unreadable += 1;
             continue;
         };
-        let Ok((funcs, syntax_error)) = analyze(spec, &source) else {
+        let Ok((funcs, syntax_error)) = analyze(spec, &source, deadline) else {
             totals.failed += 1;
             continue;
         };
@@ -390,16 +486,15 @@ fn measure_tree(
         totals.syntax_errors += usize::from(syntax_error);
         totals.functions += funcs.len();
         let path = shown(root, file);
-        for func in funcs {
-            let over = exceeded(&func.metrics, &limits);
-            if input.mode == Mode::Exceeding && over.is_empty() {
-                continue;
-            }
+        let listed = |func: &Measured| {
+            input.mode == Mode::All || !exceeded(&func.metrics, &limits).is_empty()
+        };
+        for func in funcs.into_iter().filter(listed) {
             entries.push(Entry {
                 path: path.clone(),
                 score: score(&func.metrics, &limits),
+                over: exceeded(&func.metrics, &limits),
                 func,
-                over,
             });
         }
     }
@@ -415,14 +510,34 @@ fn measure_tree(
     ))
 }
 
-fn render(
-    entries: &[Entry],
-    totals: &Totals,
-    limits: &Thresholds,
-    mode: Mode,
-    limit: usize,
-) -> String {
-    let over = entries.iter().filter(|e| !e.over.is_empty()).count();
+/// The files under `base` in a supported language, with their languages; the others are
+/// counted in `totals`.
+fn supported_files<'a>(
+    base: &Path,
+    input: &Input,
+    vis: &Visibility,
+    totals: &mut Totals,
+) -> Result<(Vec<PathBuf>, Vec<&'a LangSpec>), ToolError> {
+    let files = collect_files(
+        base,
+        WalkOpts::default(),
+        &input.include,
+        &input.exclude,
+        vis,
+    )
+    .map_err(ToolError::InvalidInput)?;
+    let mut supported = Vec::new();
+    for file in files {
+        match lang_for_path(&file) {
+            None => totals.unsupported += 1,
+            Some(_) if !is_scannable(&file) => totals.unreadable += 1,
+            Some(spec) => supported.push((file, spec)),
+        }
+    }
+    Ok(supported.into_iter().unzip())
+}
+
+fn summary_line(totals: &Totals, over: usize, limits: &Thresholds) -> String {
     let mut out = format!(
         "analyzed {} file{}, {} function{}; {over} over thresholds (cyc>{} cog>{} len>{} nest>{} params>{})\n",
         totals.files,
@@ -438,7 +553,7 @@ fn render(
     let notes = [
         (totals.unsupported, "unsupported language"),
         (totals.unreadable, "too large, binary or unreadable"),
-        (totals.failed, "not parsed in time"),
+        (totals.failed, "not parsed or measured in time"),
         (totals.syntax_errors, "with syntax errors, measured anyway"),
     ];
     let notes: Vec<String> = notes
@@ -455,26 +570,36 @@ fn render(
             TIME_BUDGET.as_secs()
         ));
     }
+    out
+}
+
+fn entry_line(e: &Entry, mode: Mode) -> String {
+    let m = &e.func.metrics;
+    let mut out = format!(
+        "{}:{} {}  cyc={} cog={} len={} nest={} params={}",
+        e.path, e.func.line, e.func.name, m.cyclomatic, m.cognitive, m.length, m.nesting, m.params
+    );
+    if mode == Mode::All && !e.over.is_empty() {
+        out.push_str(&format!("  over: {}", e.over.join(",")));
+    }
+    if e.func.syntax_error {
+        out.push_str("  [syntax error]");
+    }
+    out.push('\n');
+    out
+}
+
+fn render(
+    entries: &[Entry],
+    totals: &Totals,
+    limits: &Thresholds,
+    mode: Mode,
+    limit: usize,
+) -> String {
+    let over = entries.iter().filter(|e| !e.over.is_empty()).count();
+    let mut out = summary_line(totals, over, limits);
     for e in entries.iter().take(limit) {
-        let m = &e.func.metrics;
-        out.push_str(&format!(
-            "{}:{} {}  cyc={} cog={} len={} nest={} params={}",
-            e.path,
-            e.func.line,
-            e.func.name,
-            m.cyclomatic,
-            m.cognitive,
-            m.length,
-            m.nesting,
-            m.params
-        ));
-        if mode == Mode::All && !e.over.is_empty() {
-            out.push_str(&format!("  over: {}", e.over.join(",")));
-        }
-        if e.func.syntax_error {
-            out.push_str("  [syntax error]");
-        }
-        out.push('\n');
+        out.push_str(&entry_line(e, mode));
     }
     if entries.len() > limit {
         out.push_str(&format!(
@@ -726,6 +851,143 @@ class A {
             expect: &[("f", 8, 8, 2, 3, 19)],
         },
         Case {
+            // cyc 1 +let-else +if = 3; cog let-else 1, if 1, else 1 = 3
+            label: "rust: let-else is a branch",
+            ext: "rs",
+            source: "fn le(x: Option<i32>) -> i32 {
+    let Some(v) = x else { return 0 };
+    if v > 0 { 1 } else { 2 }
+}
+",
+            expect: &[("le", 3, 3, 1, 1, 4)],
+        },
+        Case {
+            // methods are named after the type of their impl (generics and `&` dropped,
+            // trait impls too) or their trait; `self` is not a parameter; the plain fn is bare
+            label: "rust: methods are qualified with their type",
+            ext: "rs",
+            source: "struct S;
+impl<T> S<T> {
+    fn a(&self) {}
+}
+impl Tr for &S {
+    fn b(&self, x: i32) { if x > 0 {} }
+}
+trait Q {
+    fn c(&self) {}
+}
+fn free() {}
+",
+            expect: &[
+                ("S::a", 1, 0, 0, 0, 1),
+                ("S::b", 2, 1, 1, 1, 1),
+                ("Q::c", 1, 0, 0, 0, 1),
+                ("free", 1, 0, 0, 0, 1),
+            ],
+        },
+        Case {
+            // cyc 1 +2 for +2 if = 5
+            // cog for 1, inner for 2, if 3, labeled break 1, second if 3, plain break 0 = 10
+            label: "rust: labeled break costs one, plain break nothing",
+            ext: "rs",
+            source: "fn lb(n: i32) {
+    'outer: for i in 0..n {
+        for j in 0..n {
+            if i == j { break 'outer; }
+            if j > 3 { break; }
+        }
+    }
+}
+",
+            expect: &[("lb", 5, 10, 3, 1, 8)],
+        },
+        Case {
+            // cyc 1 +2 filters +case 1 +guard = 5; a lone `case _` is the default
+            // cog filters 1+1, match 1, guard at level 1: 2 = 5
+            label: "python: comprehension filters and case guards",
+            ext: "py",
+            source: "def pc(xs, a):
+    ys = [x for x in xs if x if a]
+    match a:
+        case 1 if ys:
+            pass
+        case _:
+            pass
+",
+            expect: &[("pc", 5, 5, 2, 2, 7)],
+        },
+        Case {
+            // `_` is a name in JavaScript: cyc 1 +`case _` +`case 1` = 3, `default` is free
+            label: "javascript: underscore is not a default case",
+            ext: "js",
+            source: "function d(x) { switch (x) { case _: break; case 1: break; default: break; } }\n",
+            expect: &[("d", 3, 1, 1, 1, 1)],
+        },
+        Case {
+            // cyc 1 +2 for = 3; cog for 1, inner for 2, labeled break 1 = 4
+            label: "javascript: labeled break",
+            ext: "js",
+            source: "function jl(n) { outer: for (;;) { for (;;) { break outer; } } }\n",
+            expect: &[("jl", 3, 4, 2, 1, 1)],
+        },
+        Case {
+            // class fields take their names; `a || function () {}` is nobody's value
+            label: "javascript: class field functions are named, operands are not",
+            ext: "js",
+            source: "class A {
+  handler = (e) => { if (e) {} };
+  other = function () {};
+}
+a = b || function () {};
+",
+            expect: &[
+                ("handler", 2, 1, 1, 1, 1),
+                ("other", 1, 0, 0, 0, 1),
+                ("<anonymous>", 1, 0, 0, 0, 1),
+            ],
+        },
+        Case {
+            // `_` is an ordinary name in C: cyc 1 +`case _`; `default` is free
+            label: "c: underscore is not a default case",
+            ext: "c",
+            source: "int e(int x) { switch (x) { case _: break; default: break; } return 0; }\n",
+            expect: &[("e", 2, 1, 1, 1, 1)],
+        },
+        Case {
+            // cyc 1 +if = 2; cog if 1 + goto 1 = 2
+            label: "c: goto",
+            ext: "c",
+            source: "int g2(int a) {
+    if (a) {
+        goto out;
+    }
+out:
+    return 0;
+}
+",
+            expect: &[("g2", 2, 2, 1, 1, 7)],
+        },
+        Case {
+            // cyc 1 +2 for +if = 4
+            // cog for 1, inner for 2, if 3, `continue L` 1, goto 1, plain break 0 = 8
+            label: "go: goto and labeled continue",
+            ext: "go",
+            source: "func lg(n int) {
+L:
+	for i := 0; i < n; i++ {
+		for {
+			if i > 0 {
+				continue L
+			}
+			break
+		}
+		goto L
+	}
+}
+",
+            expect: &[("lg", 4, 8, 3, 1, 12)],
+        },
+        Case {
             // select counts like a switch, its cases like arms: cyc 1 +2, cog 1
             label: "go: select",
             ext: "go",
@@ -781,9 +1043,13 @@ class A {
         },
     ];
 
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
     fn analyze_str(ext: &str, source: &str) -> Vec<Measured> {
         let spec = lang_for_path(Path::new(&format!("x.{ext}"))).unwrap();
-        analyze(spec, source.as_bytes()).unwrap().0
+        analyze(spec, source.as_bytes(), far()).unwrap().0
     }
 
     #[test]
@@ -828,13 +1094,13 @@ class A {
         // a garbled statement; tree-sitter recovers the function around it
         let source = "fn broken(a: i32) -> i32 {\n    if a > 0 { 1 } else { 2 }\n    let = ;\n}\n";
         let spec = lang_for_path(Path::new("x.rs")).unwrap();
-        let (funcs, file_error) = analyze(spec, source.as_bytes()).unwrap();
+        let (funcs, file_error) = analyze(spec, source.as_bytes(), far()).unwrap();
         assert!(file_error);
         assert_eq!(funcs.len(), 1);
         assert_eq!(funcs[0].name, "broken");
         assert!(funcs[0].syntax_error);
         assert_eq!(funcs[0].metrics.cyclomatic, 2);
-        let (_, clean) = analyze(spec, b"fn fine() {}\n").unwrap();
+        let (_, clean) = analyze(spec, b"fn fine() {}\n", far()).unwrap();
         assert!(!clean);
     }
 
@@ -849,6 +1115,36 @@ class A {
         let funcs = analyze_str("rs", &source);
         assert_eq!(funcs.len(), 1);
         assert_eq!(funcs[0].metrics.cyclomatic, depth + 1);
+    }
+
+    #[test]
+    fn a_long_boolean_chain_is_measured_quickly() {
+        let n = 50_000;
+        let source = format!(
+            "fn chain(a: bool) -> bool {{ {} }}\n",
+            vec!["a"; n].join(" || ")
+        );
+        let started = Instant::now();
+        let funcs = analyze_str("rs", &source);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // n operands, n - 1 operators; one run costs one
+        assert_eq!(funcs[0].metrics.cyclomatic, n);
+        assert_eq!(funcs[0].metrics.cognitive, 1);
+    }
+
+    #[test]
+    fn measuring_stops_at_the_deadline() {
+        let source = format!("fn big() {{ {} }}\n", "if true {} ".repeat(5000));
+        let spec = lang_for_path(Path::new("x.rs")).unwrap();
+        let past = Instant::now() - Duration::from_secs(1);
+        let err = analyze(spec, source.as_bytes(), past).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        // a small function is done before the clock is read
+        assert!(analyze(spec, b"fn small() {}\n", past).is_ok());
     }
 
     const BUSY: &str = "fn busy(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) {

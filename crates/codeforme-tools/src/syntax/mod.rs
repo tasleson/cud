@@ -20,8 +20,18 @@ use tree_sitter::{Language, Node, Parser, Tree};
 const PARSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest name shown for a function, in characters.
 const NAME_CHARS: usize = 60;
-/// Where an anonymous function takes its name from: the thing it is assigned to.
-const ASSIGNED_TO_FIELDS: [&str; 5] = ["name", "left", "key", "declarator", "pattern"];
+/// Where an anonymous function takes its name from: `(field naming the target, field
+/// holding the function)` of the node it is the direct value of. `a = b || (() => {})` or
+/// `a || function () {}` therefore name nothing: the function is not the assigned value.
+const ASSIGNED_TO_FIELDS: [(&str, &str); 6] = [
+    ("name", "value"),
+    ("left", "right"),
+    ("key", "value"),
+    ("declarator", "value"),
+    ("pattern", "value"),
+    // JavaScript class fields: `handler = () => {}`
+    ("property", "value"),
+];
 
 /// What a node kind means for analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +55,12 @@ pub(crate) enum Role {
     Switch,
     /// One `case` or match arm; the default arm does not add a path.
     Arm,
+    /// `goto`: one more step in the reading, whatever the nesting.
+    Jump,
+    /// `break`/`continue`; a jump only when it names a label.
+    LabeledJump,
+    /// Rust `let ... else { ... }`; a branch only when it has the `else` block.
+    LetElse,
 }
 
 /// Everything the analysis needs to know about one language.
@@ -63,6 +79,9 @@ pub(crate) struct LangSpec {
     pub ignored_params: &'static [&'static str],
     /// A leading parameter with one of these names is not counted (`self`, `cls`).
     pub receiver_names: &'static [&'static str],
+    /// A match arm or `case` whose pattern is a lone `_` is the default one (Rust, Python;
+    /// in C or JavaScript `_` is an ordinary name).
+    pub wildcard_default: bool,
 }
 
 impl LangSpec {
@@ -175,7 +194,7 @@ pub(crate) fn functions<'t>(tree: &'t Tree, spec: &LangSpec, source: &[u8]) -> V
 fn describe<'t>(node: Node<'t>, spec: &LangSpec, source: &[u8]) -> Func<'t> {
     Func {
         node,
-        name: name_of(node, source),
+        name: name_of(node, spec, source),
         params: param_count(node, spec, source),
         line: node.start_position().row + 1,
         end_line: node.end_position().row + 1,
@@ -199,24 +218,57 @@ fn declarator_with_params(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn name_of(node: Node<'_>, source: &[u8]) -> String {
+fn name_of(node: Node<'_>, spec: &LangSpec, source: &[u8]) -> String {
     let named = node
         .child_by_field_name("name")
         .or_else(|| declarator_with_params(node).and_then(|d| d.child_by_field_name("declarator")));
-    let target = named.or_else(|| {
-        let parent = node.parent()?;
-        ASSIGNED_TO_FIELDS
-            .iter()
-            .filter_map(|f| parent.child_by_field_name(f))
-            .find(|t| t.id() != node.id())
-    });
-    match target {
-        Some(t) => {
-            let full = text(t, source);
-            codeforme_core::clip(full.lines().next().unwrap_or(""), NAME_CHARS)
-        }
-        None => "<anonymous>".into(),
+    let target = named.or_else(|| assigned_to(node, spec));
+    let Some(target) = target else {
+        return "<anonymous>".into();
+    };
+    let full = text(target, source);
+    let name = codeforme_core::clip(full.lines().next().unwrap_or(""), NAME_CHARS);
+    match owner_type(node, source) {
+        Some(owner) => format!("{owner}::{name}"),
+        None => name,
     }
+}
+
+/// What `node`, an anonymous function, is the direct value of.
+fn assigned_to<'t>(node: Node<'t>, spec: &LangSpec) -> Option<Node<'t>> {
+    let parent = node.parent()?;
+    // `a || function () {}`: the operands of an operator are not assigned to anything
+    if spec.binary_kinds.contains(&parent.kind()) {
+        return None;
+    }
+    let field = children(parent)
+        .into_iter()
+        .find_map(|(c, f)| (c.id() == node.id()).then_some(f))??;
+    ASSIGNED_TO_FIELDS
+        .iter()
+        .filter(|(_, value)| *value == field)
+        .find_map(|(target, _)| parent.child_by_field_name(target))
+        .filter(|t| t.id() != node.id())
+}
+
+/// The type a Rust method belongs to: `Type` for `impl Type`, `impl<T> Type<T>` and
+/// `impl Trait for Type`, the trait for a method in a `trait` block.
+fn owner_type<'a>(node: Node<'_>, source: &'a [u8]) -> Option<std::borrow::Cow<'a, str>> {
+    if node.kind() != "function_item" {
+        return None;
+    }
+    let block = node.parent().filter(|p| p.kind() == "declaration_list")?;
+    let owner = block.parent()?;
+    let mut ty = match owner.kind() {
+        "impl_item" => owner.child_by_field_name("type")?,
+        "trait_item" => owner.child_by_field_name("name")?,
+        _ => return None,
+    };
+    // `Foo<T>` and `&Foo` are `Foo`
+    while matches!(ty.kind(), "generic_type" | "reference_type") {
+        ty = ty.child_by_field_name("type")?;
+    }
+    Some(text(ty, source))
 }
 
 /// Parameters of a function, not counting a leading `self`/`cls` or a lone `void`.
