@@ -24,12 +24,12 @@ futures = "0.3"
 h2 = "0.4"
 httpdate = "1"
 hyper = "1"
+jiff = "0.2"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", features = ["formatting", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs", "io-util", "signal"] }
 tokio-util = "0.7"
 toml = "1"

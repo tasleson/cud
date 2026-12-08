@@ -81,6 +81,15 @@ pub struct TokenUsage {
     pub cache_read: u64,
     #[serde(default)]
     pub output: u64,
+    /// Some or all of these counts are estimates (chars/4), not server-reported: the
+    /// request was interrupted or failed, or the server sent no usage. Old ledger
+    /// records lack the field, which means `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl TokenUsage {
@@ -119,6 +128,7 @@ impl TokenUsage {
         }
         self.cache_read = self.cache_read.max(other.cache_read);
         self.output = self.output.max(other.output);
+        self.estimated = self.estimated || other.estimated;
     }
 }
 
@@ -129,6 +139,7 @@ impl AddAssign for TokenUsage {
         self.cache_write_1h = self.cache_write_1h.saturating_add(rhs.cache_write_1h);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
         self.output = self.output.saturating_add(rhs.output);
+        self.estimated = self.estimated || rhs.estimated;
     }
 }
 

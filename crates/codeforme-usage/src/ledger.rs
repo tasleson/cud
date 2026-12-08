@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use time::OffsetDateTime;
-use time::macros::format_description;
 
 const LEDGER_FILE: &str = "usage.jsonl";
 const APP_NAME: &str = "codeforme";
@@ -31,8 +29,11 @@ pub fn default_data_dir() -> Option<PathBuf> {
 pub struct LedgerEntry {
     /// Seconds since the Unix epoch.
     pub ts: i64,
-    /// UTC calendar date, `YYYY-MM-DD`.
+    /// Local calendar date, `YYYY-MM-DD`. Older records stored the UTC date; they keep it.
     pub date: String,
+    /// Full RFC 3339 timestamp with UTC offset. Absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
     pub session: String,
     pub provider: String,
     pub model: String,
@@ -41,22 +42,29 @@ pub struct LedgerEntry {
     pub cost: Option<Cost>,
 }
 
-/// Today's UTC date as `YYYY-MM-DD`.
+/// RFC 3339 with the local UTC offset, e.g. `2026-12-07T18:04:30-06:00`.
+const RFC3339_LOCAL: &str = "%Y-%m-%dT%H:%M:%S%:z";
+
+/// Today's date in the machine's local time zone, as `YYYY-MM-DD`.
+///
+/// Days are bucketed by local date because that is what "today" means to the user.
+/// Each entry also stores its full RFC 3339 timestamp (with offset), so the data stays
+/// unambiguous if the time zone changes.
 pub fn today() -> String {
-    format_date(OffsetDateTime::now_utc())
+    local_date(&jiff::Zoned::now())
 }
 
-fn format_date(t: OffsetDateTime) -> String {
-    t.format(format_description!("[year]-[month]-[day]"))
-        .expect("static format is valid")
+fn local_date(t: &jiff::Zoned) -> String {
+    t.date().to_string()
 }
 
 impl LedgerEntry {
     pub fn now(session: &str, record: &RequestRecord) -> LedgerEntry {
-        let now = OffsetDateTime::now_utc();
+        let now = jiff::Zoned::now();
         LedgerEntry {
-            ts: now.unix_timestamp(),
-            date: format_date(now),
+            ts: now.timestamp().as_second(),
+            date: local_date(&now),
+            time: Some(now.strftime(RFC3339_LOCAL).to_string()),
             session: session.into(),
             provider: record.provider.clone(),
             model: record.model.clone(),
@@ -187,6 +195,7 @@ mod tests {
         LedgerEntry {
             ts: 0,
             date: date.into(),
+            time: None,
             session: "s".into(),
             provider: "p".into(),
             model: model.into(),
@@ -214,6 +223,37 @@ mod tests {
         );
         assert_eq!(days["2026-01-02"].cost, Cost(7));
         assert_eq!(l.totals_by_model().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn old_records_without_new_fields_still_parse() {
+        // Written before `time` and `usage.estimated` existed.
+        let old = r#"{"ts":1,"date":"2026-01-01","session":"s","provider":"p","model":"m","usage":{"input":1,"cache_write_5m":0,"cache_write_1h":0,"cache_read":0,"output":2},"cost":5}"#;
+        let e: LedgerEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (e.date.as_str(), e.time, e.usage.estimated),
+            ("2026-01-01", None, false)
+        );
+    }
+
+    #[test]
+    fn new_entries_carry_local_date_and_offset_timestamp() {
+        let record = RequestRecord {
+            provider: "p".into(),
+            model: "m".into(),
+            usage: TokenUsage::default(),
+            cost: None,
+        };
+        let e = LedgerEntry::now("s", &record);
+        let time = e.time.unwrap();
+        // 2026-12-07T18:04:30-06:00 / +00:00: date part must equal the stored local date.
+        assert!(time.starts_with(&e.date), "{time} vs {}", e.date);
+        let tz = &time[time.len() - 6..];
+        assert!(
+            matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':',
+            "{time}"
+        );
+        assert_eq!(e.date, today());
     }
 
     #[test]

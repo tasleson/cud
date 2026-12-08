@@ -120,6 +120,7 @@ mod tests {
             cache_write_1h: w1,
             cache_read: read,
             output,
+            ..Default::default()
         }
     }
 
