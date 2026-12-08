@@ -4,7 +4,9 @@
 //! no terminal, process-group kill, timeout). What to run comes from `codeforme-lint`,
 //! which the permission prompt also asks, so it shows the commands that really run.
 
-use crate::process::{Ended, Limits, RunError, Spec, run as run_process, spawn_failure};
+use crate::process::{
+    Ended, Limits, PIPES_STILL_OPEN_NOTE, RunError, Spec, run as run_process, spawn_failure,
+};
 use crate::sandbox::SandboxConfig;
 use crate::walk::{Target, Visibility, clamp_results, lexical_rel};
 use async_trait::async_trait;
@@ -28,6 +30,7 @@ const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
 /// Lines of a failed linter's standard error shown.
 const FAILURE_LINES: usize = 12;
 const UNKNOWN_FLAG: &str = "unknown flag";
+const ALL_FILES_HIDDEN: &str = "all given files are hidden by permission rules";
 /// Keeps a linter's output free of escape sequences.
 const ENV: &[(&str, &str)] = &[("NO_COLOR", "1"), ("CARGO_TERM_COLOR", "never")];
 /// Credentials kept from the linters: they run the project's own code (build scripts,
@@ -170,6 +173,13 @@ impl Tool for Lint {
             ));
         }
         let files = workspace_files(&root, &input.files, &vis)?;
+        // an empty list means "the whole project", which is not what was asked for here
+        if !input.files.is_empty() && files.is_empty() {
+            return Ok(ToolOutput::text(format!(
+                "no linter ran: {ALL_FILES_HIDDEN}\n{}",
+                vis.note()
+            )));
+        }
         let plan = codeforme_lint::plan(&codeforme_lint::Request {
             root: &root,
             dir: &base,
@@ -188,8 +198,11 @@ impl Tool for Lint {
             report.status.push(format!("{id}: skipped, {why}"));
         }
         for run in &plan.runs {
-            let outcome = self.run_one(run, &root, &vis, timeout, ctx).await?;
-            report.add(run, outcome);
+            let mut notes = Vec::new();
+            let outcome = self
+                .run_one(run, &root, &vis, timeout, ctx, &mut notes)
+                .await?;
+            report.add(run, outcome, notes);
         }
         let limit = clamp_results(input.max_results, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS);
         Ok(ToolOutput::text(report.render(&plan, limit) + &vis.note()))
@@ -225,11 +238,22 @@ impl Lint {
         vis: &Visibility,
         timeout: Duration,
         ctx: &ToolContext,
+        notes: &mut Vec<String>,
     ) -> Result<Outcome, ToolError> {
         let (program, leading) = match self.programs.get(run.linter.id) {
             Some((p, l)) => (p.clone(), l.clone()),
             None => (run.program.clone(), Vec::new()),
         };
+        if !program_exists(&program, &run.cwd) {
+            return Ok(Outcome::NotInstalled(format!(
+                "`{program}` not found{}",
+                if program.contains('/') {
+                    ""
+                } else {
+                    " on PATH"
+                }
+            )));
+        }
         let mut args = [leading.as_slice(), run.args.as_slice()].concat();
         let mut retried = false;
         let scrubbed = secret_vars(std::env::vars_os().map(|(k, _)| k), &self.sandbox.scrub_env);
@@ -250,10 +274,15 @@ impl Lint {
             };
             let finished = match run_process(&spec, &self.sandbox, root, &ctx.cancel).await {
                 Ok(f) => f,
+                // The program was found, so what is missing is something it needs: the
+                // interpreter named on its first line, or the directory it runs in.
                 Err(RunError::Spawn { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    return Ok(Outcome::NotInstalled(format!("`{program}` not found")));
+                    return Ok(Outcome::Failed(format!(
+                        "could not be started: `{program}` exists but something it needs does not (its interpreter, or the directory `{}`)",
+                        run.cwd.display()
+                    )));
                 }
                 Err(RunError::Spawn { source, sandboxed }) => {
                     return Err(spawn_failure(run.linter.id, &source, sandboxed));
@@ -264,6 +293,16 @@ impl Lint {
                     )));
                 }
             };
+            for note in finished
+                .sandbox_note
+                .iter()
+                .map(String::as_str)
+                .chain(finished.pipes_open.then_some(PIPES_STILL_OPEN_NOTE))
+            {
+                if !notes.iter().any(|n| n == note) {
+                    notes.push(note.to_string());
+                }
+            }
             let status = match finished.ended {
                 Ended::Exited(st) => st,
                 Ended::TimedOut => return Ok(Outcome::TimedOut(timeout.as_secs())),
@@ -322,9 +361,28 @@ impl Lint {
             if raw.is_empty() && !ran_fine {
                 return Ok(failure(exit()));
             }
+            // the parsers skip lines they cannot read, so a cut shows only here
+            if finished.stdout.truncated() {
+                notes.push(format!(
+                    "the output was cut at {} MiB; findings after that point are missing",
+                    MAX_REPORT_BYTES >> 20
+                ));
+            }
             return Ok(Outcome::Found(select(run, raw, root, vis)));
         }
     }
+}
+
+/// Whether `program` can be started: a path (relative ones to the directory it runs in),
+/// or a name found in a directory of `PATH`. Checked first so that a missing program is
+/// told apart from a missing interpreter or directory, which also fail with "not found".
+fn program_exists(program: &str, cwd: &Path) -> bool {
+    let is_file = |p: &Path| p.is_file();
+    if program.contains('/') {
+        return is_file(&cwd.join(program));
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| is_file(&d.join(program))))
 }
 
 fn indent(text: &str) -> String {
@@ -363,8 +421,10 @@ struct Report {
 }
 
 impl Report {
-    fn add(&mut self, run: &Run, outcome: Outcome) {
+    fn add(&mut self, run: &Run, outcome: Outcome, notes: Vec<String>) {
         let id = run.linter.id;
+        self.status
+            .extend(notes.into_iter().map(|n| format!("{id}: {n}")));
         match outcome {
             Outcome::Found(diagnostics) => {
                 self.ran.push(id.to_string());
@@ -643,6 +703,102 @@ echo '{"reason":"compiler-message","message":{"message":"m","code":{"code":"clip
             out.starts_with("no linter ran\n")
                 && out.contains("ruff: not installed (`/nonexistent/ruff` not found)")
                 && out.contains("golangci-lint: not installed"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_program_by_name_is_looked_up_on_path() {
+        let f = Fixture::new(&[("pyproject.toml", "")]);
+        let tool = Lint::new(sandbox(SandboxMode::Off)).with_program(
+            "ruff",
+            "codeforme-surely-not-a-program",
+            &[],
+        );
+        let out = run(&f, &tool, json!({})).await;
+        assert!(
+            out.contains(
+                "ruff: not installed (`codeforme-surely-not-a-program` not found on PATH)"
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_interpreter_is_not_called_a_missing_linter() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new(&[("pyproject.toml", "")]);
+        let prog = f.dir.path().join("ruff-wrapper");
+        std::fs::write(&prog, "#!/nonexistent/interpreter\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = Lint::new(sandbox(SandboxMode::Off)).with_program(
+            "ruff",
+            &prog.display().to_string(),
+            &[],
+        );
+        let out = run(&f, &tool, json!({})).await;
+        assert!(
+            out.contains("ruff: could not be started") && out.contains("its interpreter"),
+            "{out}"
+        );
+        assert!(!out.contains("not installed"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn files_that_are_all_hidden_do_not_widen_to_the_whole_project() {
+        let mut f = ruff_fixture();
+        f.write("secret/s.py", b"import os\n");
+        f.deny(&["secret/**"]);
+        let tool = lint_with(&f, "ruff", "echo ran > ran.txt; echo '[]'");
+        let out = run(&f, &tool, json!({"files": ["secret/s.py"]})).await;
+        assert!(
+            out.starts_with("no linter ran: all given files are hidden by permission rules\n"),
+            "{out}"
+        );
+        assert!(!f.dir.path().join("ran.txt").exists());
+        // one visible file still runs
+        let out = run(&f, &tool, json!({"files": ["secret/s.py", "app/a.py"]})).await;
+        assert!(out.contains("ran ruff"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn truncated_output_is_reported_even_when_it_parses() {
+        let f = Fixture::new(&[("Cargo.toml", ""), ("src/lib.rs", "")]);
+        // one finding, then 17 MiB of blank lines the clippy parser skips without a word
+        let body = r#"echo '{"reason":"compiler-message","message":{"message":"m","code":null,"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":1,"column_start":1,"is_primary":true}]}}'
+head -c 17825792 /dev/zero | tr '\0' '\n'
+"#;
+        let tool = lint_with(&f, "clippy", body);
+        let out = run(&f, &tool, json!({})).await;
+        assert!(out.contains("ran clippy: 1 finding"), "{out}");
+        assert!(
+            out.contains(
+                "clippy: the output was cut at 16 MiB; findings after that point are missing"
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pipes_held_open_by_a_background_process_are_noted() {
+        if std::process::Command::new("setsid")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: setsid is not installed");
+            return;
+        }
+        let f = ruff_fixture();
+        let tool = lint_with(
+            &f,
+            "ruff",
+            "setsid -f sh -c 'echo $$ > escaped.pid; exec sleep 4'; until [ -s escaped.pid ]; do sleep 0.02; done; echo '[]'",
+        );
+        let out = run(&f, &tool, json!({})).await;
+        assert!(out.contains("ran ruff"), "{out}");
+        assert!(
+            out.contains(&format!("ruff: {PIPES_STILL_OPEN_NOTE}")),
             "{out}"
         );
     }
