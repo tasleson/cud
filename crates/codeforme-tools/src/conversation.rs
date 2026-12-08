@@ -173,6 +173,27 @@ fn read_range(f: &mut File, from: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(tail)
 }
 
+/// The whole of a regular file, as long as it was when opened. Anything else (a symlink to
+/// `/dev/zero`, a FIFO) is refused rather than read: it could be endless or block forever.
+fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let not_regular = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file (refusing to read it)",
+        )
+    };
+    // checked before opening, because opening a FIFO would wait for a writer
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut f = File::open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    read_range(&mut f, 0, meta.len())
+}
+
 /// Count messages and prompts by scanning the file line by line (no JSON parsing, and the
 /// file is never held in memory as a whole). `None` when there is no file.
 fn count_lines(path: &Path) -> Option<ConversationStats> {
@@ -283,6 +304,9 @@ impl SessionStore {
 
     /// The saved conversation of `id`.
     ///
+    /// This can repair the file (see [`Self::load_conversation_checked`]), so the caller
+    /// must hold the session's lock.
+    ///
     /// A conversation that ends in tool calls without results (the process died while they
     /// ran) is completed with error results, and those are saved too, so that it is valid
     /// to continue and the file stays append-only.
@@ -296,10 +320,14 @@ impl SessionStore {
     /// it) is removed from the file after a copy of it was saved next to it, and a warning
     /// says so. A damaged line anywhere else is an error: the history after it cannot be
     /// trusted, and guessing would change what the model is sent.
+    ///
+    /// Because of those repairs (truncating the file, appending the missing results) the
+    /// session lock must be held by the caller, or a live writer's data could be cut off.
+    /// A conversation file that is not a regular file is refused.
     pub fn load_conversation_checked(&self, id: &str) -> Result<LoadedConversation, SessionError> {
         self.load_meta(id)?;
         let path = self.conversation_path(id);
-        let bytes = fs::read(&path).map_err(|e| match e.kind() {
+        let bytes = read_regular_file(&path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => SessionError::Msg(format!(
                 "session `{id}` has no saved conversation (it was recorded before conversations \
                  were saved), so it cannot be resumed; its file changes can still be undone"
@@ -797,6 +825,39 @@ mod tests {
             .append(&Message::user_text("more"));
         assert_eq!(r.store.latest_in_workspace(&r.ws).unwrap().id, "a");
         assert!(r.store.latest_in_workspace(&r.ws.join("none")).is_none());
+    }
+
+    type Maker = fn(&Path) -> bool;
+
+    /// A conversation file that is a symlink to an endless device or a FIFO is an error,
+    /// not a hang or an out-of-memory.
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_refused_not_read() {
+        let r = rig();
+        let path = r.cp.session_dir().join(CONVERSATION_FILE);
+        // (how to put the special file at the path, the thing it needs to exist)
+        let makers: [(&str, Maker); 2] = [
+            ("dev_zero", |p| {
+                Path::new("/dev/zero").exists()
+                    && std::os::unix::fs::symlink("/dev/zero", p).is_ok()
+            }),
+            ("fifo", |p| {
+                std::process::Command::new("mkfifo")
+                    .arg(p)
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }),
+        ];
+        for (name, make) in makers {
+            let _ = fs::remove_file(&path);
+            if !make(&path) {
+                eprintln!("skipping {name}: cannot create it here");
+                continue;
+            }
+            let err = r.store.load_conversation("s1").unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{name}: {err}");
+        }
     }
 
     /// An undo adds a note to the next user message and rewrites nothing that was saved.
