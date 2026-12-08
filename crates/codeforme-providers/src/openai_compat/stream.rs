@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const DONE_SENTINEL: &str = "[DONE]";
+const REASONING_FIELDS: [&str; 2] = ["reasoning_content", "reasoning"];
 
 #[derive(Debug, Default)]
 struct PendingTool {
@@ -104,12 +105,14 @@ impl Decoder for OpenAiDecoder {
             return Ok(out);
         };
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        // `reasoning_content` is used by several compatible servers (DeepSeek, vLLM, ...).
-        if let Some(t) = delta
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-        {
+        // Servers disagree on the reasoning field: `reasoning_content` (DeepSeek, vLLM,
+        // LM Studio) or `reasoning` (some OpenRouter/gpt-oss setups). It is unsigned, so it
+        // is shown and counted but never sent back to the provider.
+        let reasoning = REASONING_FIELDS
+            .iter()
+            .filter_map(|f| delta.get(f).and_then(Value::as_str))
+            .find(|t| !t.is_empty());
+        if let Some(t) = reasoning {
             out.push(StreamEvent::ThinkingDelta(t.into()));
         }
         if let Some(t) = delta
@@ -222,6 +225,34 @@ data: {"choices":[{"delta":{},"finish_reason":"length"}]}
                 reason: StopReason::MaxTokens
             })
         );
+    }
+
+    #[test]
+    fn reasoning_fields_become_thinking_and_are_not_text() {
+        for field in ["reasoning_content", "reasoning"] {
+            let fixture = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"{field}\":\"let me \"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"{field}\":\"think\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"content\":\"answer\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let mut a = Assembler::new();
+            decode(&fixture, 11)
+                .unwrap()
+                .into_iter()
+                .for_each(|e| a.push(e));
+            let done = a.finish().unwrap();
+            assert_eq!(done.message.text(), "answer", "{field}");
+            assert_eq!(
+                done.message.content[0],
+                codeforme_core::ContentBlock::Thinking {
+                    thinking: "let me think".into(),
+                    signature: String::new()
+                },
+                "{field}"
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub struct Assembler {
     thinking_open: bool,
     usage: TokenUsage,
     stop: Option<StopReason>,
+    /// The server sent at least one usage snapshot.
+    saw_usage: bool,
+    /// Characters of model output seen so far (text, reasoning, tool names and input).
+    streamed_chars: u64,
 }
 
 /// Parse tool input defensively: empty means `{}`, anything but an object is an error.
@@ -64,6 +68,15 @@ impl Assembler {
     }
 
     pub fn push(&mut self, ev: StreamEvent) {
+        let chars = |s: &str| s.chars().count() as u64;
+        match &ev {
+            StreamEvent::TextDelta(t)
+            | StreamEvent::ThinkingDelta(t)
+            | StreamEvent::InputJsonDelta(t) => self.streamed_chars += chars(t),
+            StreamEvent::ToolUseStart { name, .. } => self.streamed_chars += chars(name),
+            StreamEvent::Usage(_) => self.saw_usage = true,
+            _ => {}
+        }
         match ev {
             StreamEvent::TextDelta(t) => {
                 self.thinking_open = false;
@@ -145,6 +158,16 @@ impl Assembler {
         self.usage
     }
 
+    /// Whether the server reported any usage for this response.
+    pub fn saw_usage(&self) -> bool {
+        self.saw_usage
+    }
+
+    /// Characters of output streamed so far; the basis for output token estimates.
+    pub fn streamed_chars(&self) -> u64 {
+        self.streamed_chars
+    }
+
     /// Finish; errors if the stream never reported a stop reason.
     pub fn finish(mut self) -> Result<Assembled, ProviderError> {
         self.finish_tool();
@@ -155,6 +178,8 @@ impl Assembler {
             message: Message::assistant(self.blocks),
             calls: self.calls,
             usage: self.usage,
+            saw_usage: self.saw_usage,
+            streamed_chars: self.streamed_chars,
             stop,
         })
     }
@@ -165,6 +190,8 @@ pub struct Assembled {
     pub message: Message,
     pub calls: Vec<ToolCall>,
     pub usage: TokenUsage,
+    pub saw_usage: bool,
+    pub streamed_chars: u64,
     pub stop: StopReason,
 }
 

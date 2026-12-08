@@ -366,10 +366,18 @@ async fn cancelled_run_still_records_partial_usage_in_the_ledger() {
     .expect("cancellation did not stop the run")
     .unwrap();
     assert_eq!(outcome.finish, FinishReason::Cancelled);
-    assert_eq!(agent.usage().total().usage, partial);
+    // Reported input is kept; the output placeholder (1) is below what was streamed
+    // ("partial" = 7 chars = 2 tokens), so output is estimated and flagged.
+    let want = TokenUsage {
+        input: 1000,
+        output: 2,
+        estimated: true,
+        ..Default::default()
+    };
+    assert_eq!(agent.usage().total().usage, want);
     let entries = ledger.read_all().unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].usage, partial);
+    assert_eq!(entries[0].usage, want);
 }
 
 #[tokio::test]
@@ -384,4 +392,107 @@ async fn stream_without_stop_reason_still_records_usage() {
     let result = a.run(&mut messages, &mut |_| {}).await;
     assert!(result.is_err());
     assert_eq!(a.usage().total().usage, partial);
+}
+
+/// Run `agent` until the token fires after a short delay.
+async fn run_until_cancelled(
+    agent: &mut Agent,
+    messages: &mut Vec<Message>,
+    token: CancellationToken,
+) -> codeforme_core::RunOutcome {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel();
+    });
+    tokio::time::timeout(Duration::from_secs(10), agent.run(messages, &mut |_| {}))
+        .await
+        .expect("cancellation did not stop the run")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_stream_without_any_server_usage_records_an_estimate() {
+    // OpenAI-style servers report usage only in the final chunk, so a cancelled stream
+    // has none: output comes from streamed characters (400 / 4 = 100 tokens).
+    let provider = Arc::new(
+        MockProvider::new(vec![vec![
+            StreamEvent::ThinkingDelta("r".repeat(100)),
+            StreamEvent::TextDelta("t".repeat(300)),
+        ]])
+        .hanging(),
+    );
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10).with_cancel(token.clone());
+    let mut messages = vec![Message::user_text("x".repeat(400))];
+    let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    let u = a.usage().total().usage;
+    assert!(u.estimated);
+    assert_eq!(u.output, 100);
+    assert!(
+        u.input >= 100,
+        "input estimated from the request size: {u:?}"
+    );
+}
+
+#[tokio::test]
+async fn completed_stream_without_usage_is_estimated_and_reported_usage_is_not() {
+    let provider = Arc::new(MockProvider::new(vec![
+        MockProvider::stopped(
+            vec![StreamEvent::TextDelta("t".repeat(40))],
+            TokenUsage::default(),
+            StopReason::EndTurn,
+        )
+        .into_iter()
+        .filter(|e| !matches!(e, StreamEvent::Usage(_)))
+        .collect(),
+    ]));
+    let (_, _, events) = run(&mut agent(provider, None, 10), "go").await;
+    let rec = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Request { record } => Some(record.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(rec.usage.estimated && rec.usage.output == 10);
+
+    // With server-reported usage nothing is flagged, whatever was streamed.
+    let provider = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+        "t",
+        usage(500),
+    )]));
+    let mut a = agent(provider, None, 10);
+    run(&mut a, "go").await;
+    assert!(!a.usage().total().usage.estimated);
+    assert_eq!(a.usage().total().usage.output, 500);
+}
+
+#[tokio::test]
+async fn input_estimate_builds_on_the_previous_reported_prompt() {
+    let first = TokenUsage {
+        input: 5000,
+        output: 10,
+        ..Default::default()
+    };
+    let provider = Arc::new(
+        MockProvider::new(vec![
+            MockProvider::tool_turn(&[("t", "echo", r#"{"text":"x"}"#)], first),
+            vec![StreamEvent::TextDelta("t".repeat(8))],
+        ])
+        .hanging_from(1),
+    );
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10).with_cancel(token.clone());
+    let mut messages = vec![Message::user_text("go")];
+    run_until_cancelled(&mut a, &mut messages, token).await;
+    let by_model = a.usage().requests();
+    assert_eq!(by_model.len(), 2);
+    let second = by_model[1].usage;
+    // 5000 reported + the assistant tool call and tool result added since (small).
+    assert!(
+        second.estimated && second.input >= 5000 && second.input < 5200,
+        "{second:?}"
+    );
+    assert_eq!(second.output, 2);
 }

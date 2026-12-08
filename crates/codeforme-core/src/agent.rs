@@ -4,13 +4,16 @@ use crate::assembler::{Assembler, ToolCall};
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, StreamEvent};
 use crate::tool::{ToolContext, ToolRegistry};
-use codeforme_usage::{RequestRecord, UsageTracker};
+use codeforme_usage::{RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// Heuristic for estimates when the server reports no usage: about 4 characters per
+/// token, a common rule of thumb for English text and code. Deliberately simple.
+pub const CHARS_PER_TOKEN: u64 = 4;
 pub const DEFAULT_MAX_ITERATIONS: usize = 50;
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +95,12 @@ pub struct RunOutcome {
     pub iterations: usize,
 }
 
+/// What was sent for the current request, for estimating its input.
+struct Sent {
+    est_input: u64,
+    messages: usize,
+}
+
 pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: ToolRegistry,
@@ -99,6 +108,9 @@ pub struct Agent {
     config: AgentConfig,
     usage: UsageTracker,
     cancel: CancellationToken,
+    /// Server-reported prompt tokens of the latest request and how many messages it
+    /// carried; the baseline for estimating the next request's input.
+    last_reported: Option<(u64, usize)>,
 }
 
 impl Agent {
@@ -116,6 +128,7 @@ impl Agent {
             config,
             usage,
             cancel: CancellationToken::new(),
+            last_reported: None,
         }
     }
 
@@ -159,6 +172,10 @@ impl Agent {
                 tools: self.tools.specs(),
                 max_tokens: self.config.max_tokens,
             };
+            let sent = Sent {
+                est_input: self.estimate_input(&request),
+                messages: request.messages.len(),
+            };
             let cancelled = RunOutcome {
                 finish: FinishReason::Cancelled,
                 iterations,
@@ -174,8 +191,8 @@ impl Agent {
                 let next = tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {
-                        // Tokens already reported (e.g. message_start) were still billed.
-                        self.record_partial(asm.usage(), on_event);
+                        // The request was billed even though we stopped listening.
+                        self.record_settled(&asm, &sent, true, on_event);
                         return Ok(cancelled);
                     }
                     next = stream.next() => next,
@@ -202,19 +219,26 @@ impl Agent {
             }
             if let Some(e) = stream_err {
                 // Tokens were still spent; account for them before failing.
-                self.record_partial(asm.usage(), on_event);
+                self.record_settled(&asm, &sent, true, on_event);
                 return Err(e.into());
             }
-            let partial = asm.usage();
+            let (reported, saw_usage, chars) = (asm.usage(), asm.saw_usage(), asm.streamed_chars());
             let assembled = match asm.finish() {
                 Ok(a) => a,
                 Err(e) => {
                     // The stream ended without a stop reason, but tokens were billed.
-                    self.record_partial(partial, on_event);
+                    self.settle_and_record(reported, saw_usage, chars, &sent, true, on_event);
                     return Err(e.into());
                 }
             };
-            self.record(assembled.usage, on_event);
+            self.settle_and_record(
+                assembled.usage,
+                assembled.saw_usage,
+                assembled.streamed_chars,
+                &sent,
+                false,
+                on_event,
+            );
 
             let mut message = assembled.message;
             if assembled.stop != StopReason::ToolUse {
@@ -287,22 +311,76 @@ impl Agent {
         }
     }
 
-    /// Record usage from an interrupted request, if any tokens were reported.
-    fn record_partial(
+    fn record_settled(
         &mut self,
-        usage: codeforme_usage::TokenUsage,
+        asm: &Assembler,
+        sent: &Sent,
+        partial: bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) {
-        if usage != codeforme_usage::TokenUsage::default() {
-            self.record(usage, on_event);
-        }
+        self.settle_and_record(
+            asm.usage(),
+            asm.saw_usage(),
+            asm.streamed_chars(),
+            sent,
+            partial,
+            on_event,
+        );
     }
 
-    fn record(
+    /// Record a request's usage, falling back to an estimate where the server did not
+    /// report it: no usage at all (cancelled, failed or truncated stream, or a server
+    /// without usage support), or a partial request whose reported output (e.g. the
+    /// placeholder in Anthropic's `message_start`) is below what was actually streamed.
+    fn settle_and_record(
         &mut self,
-        usage: codeforme_usage::TokenUsage,
+        reported: TokenUsage,
+        saw_usage: bool,
+        chars: u64,
+        sent: &Sent,
+        partial: bool,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) {
+        let est_output = chars.div_ceil(CHARS_PER_TOKEN);
+        let mut usage = reported;
+        if !saw_usage {
+            usage.input = sent.est_input;
+            usage.output = est_output;
+            usage.estimated = true;
+        } else if partial && reported.output < est_output {
+            usage.output = est_output;
+            usage.estimated = true;
+        }
+        if !usage.estimated {
+            self.last_reported = Some((usage.total_input(), sent.messages));
+        }
+        self.record(usage, on_event);
+    }
+
+    /// Estimated prompt tokens for `request`: the previous request's reported prompt
+    /// plus the characters of the messages added since, else the whole request.
+    fn estimate_input(&self, request: &ChatRequest) -> u64 {
+        let chars = |m: &Message| serde_json::to_string(m).map_or(0, |s| s.chars().count() as u64);
+        let (base, from) = match self.last_reported {
+            Some((prompt, n)) if n <= request.messages.len() => (prompt, n),
+            _ => {
+                let tools: usize = request
+                    .tools
+                    .iter()
+                    .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
+                    .sum();
+                (
+                    (request.system.chars().count() as u64 + tools as u64)
+                        .div_ceil(CHARS_PER_TOKEN),
+                    0,
+                )
+            }
+        };
+        let delta: u64 = request.messages[from..].iter().map(chars).sum();
+        base + delta.div_ceil(CHARS_PER_TOKEN)
+    }
+
+    fn record(&mut self, usage: TokenUsage, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
         let record = self
             .usage
             .record(self.provider.name(), &self.config.model, usage);

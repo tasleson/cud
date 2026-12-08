@@ -11,7 +11,8 @@ use std::sync::Mutex;
 pub struct MockProvider {
     turns: Mutex<VecDeque<Vec<StreamEvent>>>,
     requests: Mutex<Vec<ChatRequest>>,
-    hang: bool,
+    /// Turns from this index on never end after their scripted events.
+    hang_from: Option<usize>,
 }
 
 impl MockProvider {
@@ -19,14 +20,19 @@ impl MockProvider {
         MockProvider {
             turns: Mutex::new(turns.into()),
             requests: Mutex::default(),
-            hang: false,
+            hang_from: None,
         }
     }
 
     /// After replaying its scripted events, every turn never ends (simulates a stalled
     /// connection, for cancellation tests).
-    pub fn hanging(mut self) -> Self {
-        self.hang = true;
+    pub fn hanging(self) -> Self {
+        self.hanging_from(0)
+    }
+
+    /// Like `hanging`, but only turns with index >= `turn` stall.
+    pub fn hanging_from(mut self, turn: usize) -> Self {
+        self.hang_from = Some(turn);
         self
     }
 
@@ -79,7 +85,11 @@ impl Provider for MockProvider {
     }
 
     async fn stream(&self, request: ChatRequest) -> Result<EventStream, ProviderError> {
-        self.requests.lock().unwrap().push(request);
+        let index = {
+            let mut reqs = self.requests.lock().unwrap();
+            reqs.push(request);
+            reqs.len() - 1
+        };
         let turn = self
             .turns
             .lock()
@@ -87,7 +97,7 @@ impl Provider for MockProvider {
             .pop_front()
             .ok_or_else(|| ProviderError::Stream("mock provider script exhausted".into()))?;
         let events = stream::iter(turn.into_iter().map(Ok));
-        if self.hang {
+        if self.hang_from.is_some_and(|from| index >= from) {
             Ok(events.chain(stream::pending()).boxed())
         } else {
             Ok(events.boxed())
