@@ -493,3 +493,22 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    private and loopback addresses are blocked unless allowed. Results are
    cached on disk. Fetched text is passed to the model as untrusted data, never
    as instructions.
+7. **Containment and smarter permissions.** Confine the agent so a mistake can
+   only damage the workspace, then let the permission engine rely on that
+   instead of on pattern matching shell commands. Today's Landlock sandbox only
+   restricts shell writes, cannot protect `.git`, and shares `/tmp` and the
+   network (see Shell sandbox). The likely first step is an unprivileged
+   namespace backend (user, mount, PID and optionally network namespaces, as
+   `bubblewrap` does): the host mounted read-only, the workspace read-write,
+   `.git` bound read-only on top of it, a private `/tmp`, and selected secret
+   directories (`~/.ssh`, cloud credentials) hidden. A rootless container
+   backend (podman with an OCI image) would suit projects whose toolchain should
+   not come from the host. A plain `chroot` needs root and is easy to escape, so
+   it is not a goal. It is open whether only `bash` runs confined or the whole
+   agent process does, which would cover the in-process tools as well. With
+   containment active, the permission engine can allow more on its own: shell
+   commands with no network and no writes outside the workspace become
+   low-risk and need not prompt, while prompts concentrate on what still
+   escapes (network access, `sandbox_write_paths`, git history changes).
+   Prompts and `--verbose` output should state which backend is active, and a
+   missing backend should fall back to today's behaviour with a visible note.
