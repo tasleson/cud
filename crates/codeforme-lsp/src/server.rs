@@ -4,14 +4,14 @@
 use crate::LspError;
 use crate::client::{CallOpts, Client};
 use crate::launcher::Transport;
-use crate::position::Encoding;
+use crate::position::{Encoding, strip_bom};
 use crate::spec::ServerSpec;
 use crate::uri::{path_to_uri, uri_to_path};
 use lsp_types::{Diagnostic, Location, Position, Uri};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -26,6 +26,27 @@ const FIRST_SETTLE: Duration = Duration::from_millis(600);
 const LATER_SETTLE: Duration = Duration::from_millis(50);
 /// Files older than this many open documents are not re-read on every query.
 const MAX_RESYNC_DOCS: usize = 500;
+/// Default largest file sent to a server, and most text kept open in one server at a time.
+const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_MAX_OPEN_BYTES: usize = 16 * 1024 * 1024;
+
+/// How much text a server is given.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncLimits {
+    /// A larger file is refused: it is generated or data, and would stall the server.
+    pub max_file_bytes: u64,
+    /// When the open documents together exceed this, the least recently used are closed.
+    pub max_open_bytes: usize,
+}
+
+impl Default for SyncLimits {
+    fn default() -> SyncLimits {
+        SyncLimits {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_open_bytes: DEFAULT_MAX_OPEN_BYTES,
+        }
+    }
+}
 
 /// Timeouts of the operations on a server.
 #[derive(Debug, Clone)]
@@ -87,6 +108,8 @@ struct Doc {
     version: i32,
     text: String,
     stamp: Option<(u64, SystemTime)>,
+    /// When it was last asked for, by [`Server::clock`], for closing the least recent.
+    used: u64,
 }
 
 fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
@@ -103,6 +126,8 @@ pub struct Synced {
     pub seq_before: u64,
     /// Whether this sync sent the server something (the file was opened or had changed).
     pub sent: bool,
+    /// The version of the document the server has now.
+    pub version: i32,
 }
 
 /// Process groups of every live server, so that a process that exits through a path that
@@ -157,7 +182,10 @@ pub struct Server {
     caps: Capabilities,
     encoding: Encoding,
     timeouts: Timeouts,
+    limits: SyncLimits,
     docs: Mutex<HashMap<PathBuf, Doc>>,
+    /// Counts the uses of documents.
+    clock: AtomicU64,
     /// Serializes syncing, so that two queries cannot both open one file.
     sync_gate: tokio::sync::Mutex<()>,
     process: Mutex<Option<Process>>,
@@ -171,6 +199,7 @@ impl Server {
         root: &Path,
         transport: Transport,
         timeouts: &Timeouts,
+        limits: SyncLimits,
         cancel: &CancellationToken,
     ) -> Result<Arc<Server>, LspError> {
         let name = spec.name.clone();
@@ -241,7 +270,9 @@ impl Server {
             caps: Capabilities::from_json(&caps_json),
             encoding,
             timeouts: timeouts.clone(),
+            limits,
             docs: Mutex::default(),
+            clock: AtomicU64::new(0),
             sync_gate: tokio::sync::Mutex::new(()),
             process: Mutex::new(process),
             waited_for_index: AtomicBool::new(false),
@@ -326,30 +357,54 @@ impl Server {
 
     /// Make the server's copy of `path` equal the file on disk, opening it if needed, and
     /// bring the other open files up to date too (edits made by tools are never announced:
-    /// every query reads what is on disk).
+    /// every query reads what is on disk). A file over the size limit is refused; when the
+    /// open files together are over theirs, the least recently used are closed.
     pub async fn sync(&self, path: &Path) -> Result<Synced, LspError> {
         let _gate = self.sync_gate.lock().await;
         self.resync_others(path);
+        // The stamp is taken before the text: a write in between leaves a stamp older than
+        // the file, so that the next query reads it again rather than trusting stale text.
+        let stamp = stamp(path);
+        let max = self.limits.max_file_bytes;
+        if let Some((len, _)) = stamp
+            && len > max
+        {
+            return Err(LspError::Io(format!(
+                "{} is {len} bytes, over the {max} byte limit for files sent to a language server",
+                path.display()
+            )));
+        }
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| LspError::Io(format!("cannot read {}: {e}", path.display())))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| LspError::Io(format!("{} is not valid UTF-8 text", path.display())))?;
+        // a byte order mark is not a character of the first line, for us or for the server
+        let text = strip_bom(&text).to_string();
         let uri = path_to_uri(path);
         let seq_before = self.client.diagnostics_seq();
-        let sent = self.push(path, &uri, &text)?;
+        let (sent, version) = self.push(path, &uri, &text, stamp)?;
+        self.evict_over_budget(path);
         Ok(Synced {
             uri,
             text,
             seq_before,
             sent,
+            version,
         })
     }
 
-    /// Send `text` for `path` if the server's copy differs. `true` when something was sent.
-    fn push(&self, path: &Path, uri: &Uri, text: &str) -> Result<bool, LspError> {
+    /// Send `text` for `path` if the server's copy differs. `(true, version)` when
+    /// something was sent, with the version the server now has.
+    fn push(
+        &self,
+        path: &Path,
+        uri: &Uri,
+        text: &str,
+        stamp: Option<(u64, SystemTime)>,
+    ) -> Result<(bool, i32), LspError> {
+        let used = self.clock.fetch_add(1, Ordering::Relaxed);
         let mut docs = self.docs.lock().unwrap();
-        let st = stamp(path);
         match docs.get_mut(path) {
             None => {
                 self.client.notify(
@@ -366,15 +421,17 @@ impl Server {
                     Doc {
                         version: 1,
                         text: text.to_string(),
-                        stamp: st,
+                        stamp,
+                        used,
                     },
                 );
-                Ok(true)
+                Ok((true, 1))
             }
             Some(doc) if doc.text != text => {
                 doc.version += 1;
                 doc.text = text.to_string();
-                doc.stamp = st;
+                doc.stamp = stamp;
+                doc.used = used;
                 // one change without a range replaces the whole text, in every sync mode
                 self.client.notify(
                     "textDocument/didChange",
@@ -389,17 +446,48 @@ impl Server {
                         json!({"textDocument": {"uri": uri.as_str()}}),
                     )?;
                 }
-                Ok(true)
+                Ok((true, doc.version))
             }
             Some(doc) => {
-                doc.stamp = st;
-                Ok(false)
+                doc.stamp = stamp;
+                doc.used = used;
+                Ok((false, doc.version))
             }
         }
     }
 
+    /// Stop the server's copy of `path`.
+    fn close(&self, path: &Path) {
+        self.docs.lock().unwrap().remove(path);
+        let _ = self.client.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": path_to_uri(path).as_str()}}),
+        );
+    }
+
+    /// Close the least recently used documents other than `keep` until the open ones fit
+    /// the limit.
+    fn evict_over_budget(&self, keep: &Path) {
+        loop {
+            let victim = {
+                let docs = self.docs.lock().unwrap();
+                let total: usize = docs.values().map(|d| d.text.len()).sum();
+                if total <= self.limits.max_open_bytes {
+                    return;
+                }
+                docs.iter()
+                    .filter(|(p, _)| p.as_path() != keep)
+                    .min_by_key(|(_, d)| d.used)
+                    .map(|(p, _)| p.clone())
+            };
+            let Some(victim) = victim else { return };
+            tracing::debug!(target: LOG_TARGET, server = %self.name(), file = %victim.display(), "closing the least recently used file");
+            self.close(&victim);
+        }
+    }
+
     /// Bring every other open file up to date when its size or modification time moved,
-    /// and close those that were deleted.
+    /// and close those that were deleted or can no longer be sent.
     fn resync_others(&self, except: &Path) {
         let candidates: Vec<PathBuf> = {
             let docs = self.docs.lock().unwrap();
@@ -413,18 +501,20 @@ impl Server {
         };
         for p in candidates {
             let uri = path_to_uri(&p);
-            match std::fs::read_to_string(&p) {
-                Ok(text) => {
-                    let _ = self.push(&p, &uri, &text);
+            let before = stamp(&p);
+            let read = match before {
+                Some((len, _)) if len > self.limits.max_file_bytes => None,
+                _ => std::fs::read(&p)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok()),
+            };
+            match read {
+                Some(text) => {
+                    let _ = self.push(&p, &uri, strip_bom(&text), before);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.docs.lock().unwrap().remove(&p);
-                    let _ = self.client.notify(
-                        "textDocument/didClose",
-                        json!({"textDocument": {"uri": uri.as_str()}}),
-                    );
-                }
-                Err(_) => {}
+                // deleted, no longer text, too big or unreadable: a stale copy would
+                // answer for text that is gone
+                None => self.close(&p),
             }
         }
     }
@@ -579,11 +669,21 @@ impl Server {
         // what was sent is judged by its own publications; what was already open and
         // unchanged by the last one
         let after = if synced.sent { synced.seq_before } else { 0 };
-        let have = !synced.sent && self.client.published(uri).is_some();
+        let have = !synced.sent
+            && self
+                .client
+                .published(uri)
+                .is_some_and(|p| p.is_for(synced.version));
         let arrived = have
             || self
                 .client
-                .wait_published(uri, after, self.timeouts.diagnostics_settle, opts)
+                .wait_published(
+                    uri,
+                    after,
+                    synced.version,
+                    self.timeouts.diagnostics_settle,
+                    opts,
+                )
                 .await;
         if self.client.is_closed() {
             return Err(LspError::Crashed(self.name().to_string()));

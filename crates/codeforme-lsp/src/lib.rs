@@ -24,7 +24,9 @@ pub use error::LspError;
 pub use launcher::ProcessLauncher;
 pub use launcher::{LaunchRequest, Launcher, Transport, locate_program};
 pub use manager::Manager;
-pub use server::{Capabilities, Server, Synced, Timeouts, kill_all_servers, location_path};
+pub use server::{
+    Capabilities, Server, SyncLimits, Synced, Timeouts, kill_all_servers, location_path,
+};
 pub use spec::{ServerEntry, ServerSpec, builtin_specs, find_root, merge_specs};
 pub use uri::{path_to_uri, uri_to_path};
 

@@ -4,8 +4,8 @@
 use codeforme_lsp::fake::{MemLauncher, Options};
 use codeforme_lsp::position::{Encoding, Target, resolve, to_character};
 use codeforme_lsp::{
-    LspError, Manager, Position, ProcessLauncher, ServerEntry, ServerSpec, Timeouts, merge_specs,
-    path_to_uri,
+    LspError, Manager, Position, ProcessLauncher, ServerEntry, ServerSpec, SyncLimits, Timeouts,
+    merge_specs, path_to_uri,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -393,6 +393,95 @@ async fn a_failed_start_is_remembered_instead_of_launched_and_waited_for_again()
     assert!(f.manager.server_for(&a, &f.cancel).await.is_err());
     assert!(f.manager.server_for(&a, &f.cancel).await.is_ok());
     assert_eq!(launcher.launches(), 2);
+}
+
+#[tokio::test]
+async fn a_publication_for_an_older_version_is_not_taken_for_the_current_text() {
+    for stale_first_ms in [0, 200] {
+        let f = fixture(Options {
+            versioned: true,
+            stale_first_ms,
+            ..Options::default()
+        });
+        let a = f.write("d.rs", "ok\nline ERROR here\n");
+        let items = get(&f, &a).await.expect("published");
+        assert_eq!(items.len(), 1, "stale for {stale_first_ms}ms");
+        // after an edit the server first repeats the old version's (empty) answer
+        f.write("d.rs", "ok\nline ERROR here\nand ERROR there\n");
+        let items = get(&f, &a).await.expect("published");
+        assert_eq!(
+            items.len(),
+            2,
+            "after an edit, stale for {stale_first_ms}ms"
+        );
+    }
+}
+
+fn limited(f: &mut Fixture, limits: SyncLimits) {
+    f.manager = Manager::new(
+        fake_specs(None),
+        f.ws.clone(),
+        quick(),
+        Arc::new(f.launcher.clone()),
+    )
+    .with_sync_limits(limits);
+}
+
+#[tokio::test]
+async fn a_file_over_the_limit_is_refused_and_a_byte_order_mark_is_dropped() {
+    let mut f = fixture(Options::default());
+    limited(
+        &mut f,
+        SyncLimits {
+            max_file_bytes: 100,
+            ..SyncLimits::default()
+        },
+    );
+    let big = f.write("big.rs", &"x".repeat(101));
+    let server = f.manager.server_for(&big, &f.cancel).await.unwrap();
+    let err = server.sync(&big).await.err().unwrap().to_string();
+    assert!(err.contains("101 bytes, over the 100 byte limit"), "{err}");
+    assert!(server.open_files().is_empty());
+    let bom = f.write("bom.rs", "\u{feff}fn a() {}\n");
+    let synced = server.sync(&bom).await.unwrap();
+    assert_eq!(synced.text, "fn a() {}\n");
+}
+
+#[tokio::test]
+async fn the_least_recently_used_files_are_closed_when_too_much_is_open() {
+    let mut f = fixture(Options::default());
+    limited(
+        &mut f,
+        SyncLimits {
+            max_open_bytes: 25,
+            ..SyncLimits::default()
+        },
+    );
+    let [a, b, c] = ["a.rs", "b.rs", "c.rs"].map(|n| f.write(n, "0123456789\n"));
+    let server = f.manager.server_for(&a, &f.cancel).await.unwrap();
+    for p in [&a, &b] {
+        server.sync(p).await.unwrap();
+    }
+    // a is used again, so that b is the least recent when c arrives
+    server.sync(&a).await.unwrap();
+    server.sync(&c).await.unwrap();
+    assert_eq!(server.open_files(), vec![a.clone(), c.clone()]);
+    f.wait_log(&format!("didClose {}", path_to_uri(&b).as_str()))
+        .await;
+}
+
+#[tokio::test]
+async fn an_open_file_that_stops_being_text_is_closed_not_kept_stale() {
+    let f = fixture(Options::default());
+    let a = f.write("a.rs", "fn a() {}\n");
+    let b = f.write("b.rs", "fn b() {}\n");
+    let server = f.manager.server_for(&a, &f.cancel).await.unwrap();
+    server.sync(&a).await.unwrap();
+    std::fs::write(&a, [0xff, 0xfe, 0x00, 0x80, 0x81]).unwrap();
+    server.sync(&b).await.unwrap();
+    assert_eq!(server.open_files(), vec![b]);
+    f.wait_log(&format!("didClose {}", path_to_uri(&a).as_str()))
+        .await;
 }
 
 #[tokio::test]

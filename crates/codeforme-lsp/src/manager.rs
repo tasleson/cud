@@ -4,7 +4,7 @@
 
 use crate::LspError;
 use crate::launcher::{LaunchRequest, Launcher};
-use crate::server::{Server, Timeouts};
+use crate::server::{Server, SyncLimits, Timeouts};
 use crate::spec::{ServerSpec, find_root};
 use std::collections::HashMap;
 use std::future::Future;
@@ -48,6 +48,7 @@ pub struct Manager {
     timeouts: Timeouts,
     launcher: Arc<dyn Launcher>,
     start_cooldown: Duration,
+    limits: SyncLimits,
     slots: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Slot>>>>,
 }
 
@@ -65,8 +66,15 @@ impl Manager {
             timeouts,
             launcher,
             start_cooldown: START_RETRY_COOLDOWN,
+            limits: SyncLimits::default(),
             slots: Mutex::default(),
         }
+    }
+
+    /// How much text a server is given (the default suits most uses).
+    pub fn with_sync_limits(mut self, limits: SyncLimits) -> Manager {
+        self.limits = limits;
+        self
     }
 
     /// How long a failed start is remembered instead of tried again.
@@ -210,7 +218,7 @@ impl Manager {
                 server: spec.name.clone(),
                 reason: e.to_string(),
             })?;
-        Server::start(spec, root, transport, &self.timeouts, cancel).await
+        Server::start(spec, root, transport, &self.timeouts, self.limits, cancel).await
     }
 
     /// Run `op` on the server for `path`. If the server dies while it runs, start it

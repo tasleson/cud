@@ -45,6 +45,11 @@ pub struct Options {
     pub ignore_shutdown: bool,
     /// Never publish diagnostics.
     pub silent: bool,
+    /// Name the document version in every publication.
+    pub versioned: bool,
+    /// Publish, ahead of the real diagnostics of a version, an empty set for the version
+    /// before it, and send the real ones this many milliseconds later (needs `versioned`).
+    pub stale_first_ms: u64,
 }
 
 fn is_word(c: char) -> bool {
@@ -130,15 +135,30 @@ impl State {
             .collect()
     }
 
-    fn publish(&self, uri: &str) {
+    fn publish(&self, uri: &str, version: &Value) {
         if self.opts.pull_diagnostics || self.opts.silent {
             return;
         }
         let items = self.diagnostics(self.docs.get(uri).map_or("", String::as_str));
-        self.send(
-            &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-            "params": {"uri": uri, "diagnostics": items}}),
-        );
+        let message = |version: &Value, items: Vec<Value>| {
+            let mut params = json!({"uri": uri, "diagnostics": items});
+            if self.opts.versioned {
+                params["version"] = version.clone();
+            }
+            json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+        };
+        if self.opts.stale_first_ms == 0 {
+            self.send(&message(version, items));
+            return;
+        }
+        let before = json!(version.as_i64().unwrap_or(1) - 1);
+        self.send(&message(&before, Vec::new()));
+        let (out, real) = (self.out.clone(), message(version, items));
+        let delay = Duration::from_millis(self.opts.stale_first_ms);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = out.send(encode(&real));
+        });
     }
 
     /// (uri, text, line, char index, word) under the request's position.
@@ -229,7 +249,7 @@ impl State {
                     d["version"], d["languageId"]
                 ));
                 self.docs.insert(uri.to_string(), text.to_string());
-                self.publish(uri);
+                self.publish(uri, &d["version"]);
             }
             ("textDocument/didChange", None) => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
@@ -239,7 +259,7 @@ impl State {
                     params["textDocument"]["version"]
                 ));
                 self.docs.insert(uri.to_string(), text.to_string());
-                self.publish(uri);
+                self.publish(uri, &params["textDocument"]["version"]);
             }
             ("textDocument/didSave", None) => (self.log)("didSave"),
             ("textDocument/didClose", None) => {

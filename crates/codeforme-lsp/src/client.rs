@@ -40,6 +40,14 @@ pub struct Published {
     at: Instant,
 }
 
+impl Published {
+    /// Whether this is for document version `min_version` or a later one (a publication
+    /// that names no version is taken as current).
+    pub fn is_for(&self, min_version: i32) -> bool {
+        self.version.is_none_or(|v| v >= min_version)
+    }
+}
+
 struct State {
     diagnostics: HashMap<String, Published>,
     seq: u64,
@@ -473,19 +481,22 @@ impl Client {
     }
 
     /// Wait for a publication for `uri` numbered above `after` that no newer one follows
-    /// within `settle` (servers publish in several rounds: syntax first, then types).
-    /// `false` when none came in time, the connection ended, or `cancel` fired.
+    /// within `settle` (servers publish in several rounds: syntax first, then types). One
+    /// that names a document version older than `min_version` is for text that has been
+    /// replaced, and does not count. `false` when none came in time, the connection ended,
+    /// or `cancel` fired.
     pub async fn wait_published(
         &self,
         uri: &str,
         after: u64,
+        min_version: i32,
         settle: Duration,
         opts: CallOpts<'_>,
     ) -> bool {
         self.wait(opts, |s| {
             s.diagnostics
                 .get(uri)
-                .filter(|p| p.seq > after)
+                .filter(|p| p.seq > after && p.is_for(min_version))
                 .map(|p| settle.saturating_sub(p.at.elapsed()))
         })
         .await
