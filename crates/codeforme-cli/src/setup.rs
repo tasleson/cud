@@ -44,6 +44,7 @@ that old_string is unique. Prefer edit over write for existing files.
 - find_symbol: find where a function, type or constant is defined by name (exact or substring), optionally by kind; use it instead of grep when you want definitions, not uses.
 - find_risky_code: inventory unsafe blocks, unwrap/expect, panic-like macros, eval and similar risky constructs, skipping test code.
 - find_todos: list TODO/FIXME/HACK/XXX comments with author and age from git blame, oldest first.
+- spell_check: find known misspellings in identifiers, comments and strings (typos dictionary).
 - audit_dependencies: check Cargo.lock against the RustSec advisory database (downloads it; the user is asked first).
 - bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
 so never use it for searching or editing.

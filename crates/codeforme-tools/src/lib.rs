@@ -30,6 +30,7 @@ mod sandbox;
 mod scan_secrets;
 mod secrets;
 mod session;
+mod spell_check;
 mod syntax;
 #[cfg(test)]
 mod testutil;
@@ -70,6 +71,7 @@ pub use session::{
     Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
     UndoPlan, UndoReport,
 };
+pub use spell_check::SpellCheck;
 pub use write::Write;
 
 use codeforme_core::ToolRegistry;
@@ -95,6 +97,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(Glob)
         .register(FindDuplicates)
         .register(ScanSecrets)
+        .register(SpellCheck)
         .register(CodeMetrics)
         .register(Outline)
         .register(FindSymbol)
@@ -150,6 +153,7 @@ mod tests {
                 "outline",
                 "read_file",
                 "scan_secrets",
+                "spell_check",
                 "write"
             ]
         );
