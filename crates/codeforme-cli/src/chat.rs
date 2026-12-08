@@ -161,10 +161,11 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         cancel: None,
         replies,
     };
+    let signals = SignalWatcher::register()?;
     let (guard, mut terminal) = TerminalGuard::enter()?;
     spawn_input_thread(tx.clone());
     spawn_ticker(tx.clone());
-    spawn_signal_watcher(tx);
+    signals.spawn(tx);
     let last = chat.run_loop(&mut terminal, &mut app, rx).await;
     drop(terminal);
     drop(guard);
@@ -205,23 +206,38 @@ fn spawn_ticker(tx: UnboundedSender<Msg>) {
     });
 }
 
-/// SIGTERM and SIGHUP (the terminal window closing) end the session cleanly, which also
-/// puts the terminal back.
-fn spawn_signal_watcher(tx: UnboundedSender<Msg>) {
-    use tokio::signal::unix::{SignalKind, signal};
-    tokio::spawn(async move {
-        let (Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
+/// Signals that end the session cleanly, which also puts the terminal back. SIGINT and
+/// SIGQUIT only arrive from outside (`kill`): Ctrl-C and Ctrl-\\ are plain keys in raw mode.
+struct SignalWatcher {
+    streams: Vec<tokio::signal::unix::Signal>,
+}
+
+impl SignalWatcher {
+    /// Take over the signals. Done before the terminal goes raw, so there is no moment in
+    /// which a signal would kill the process with the terminal still switched.
+    fn register() -> Result<SignalWatcher> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let streams = [
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+            SignalKind::quit(),
+        ]
+        .into_iter()
+        .map(signal)
+        .collect::<std::io::Result<_>>()?;
+        Ok(SignalWatcher { streams })
+    }
+
+    fn spawn(self, tx: UnboundedSender<Msg>) {
+        for mut stream in self.streams {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                stream.recv().await;
+                let _ = tx.send(Msg::Quit);
+            });
         }
-        let _ = tx.send(Msg::Quit);
-    });
+    }
 }
 
 /// What a `/provider`, `/model` or `/effort` switch changed, for [`switch_warnings`].

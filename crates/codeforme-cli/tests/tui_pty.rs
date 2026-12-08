@@ -181,6 +181,40 @@ fn ctrl_c_on_an_empty_prompt_quits() {
     let _ = tui.child.wait();
 }
 
+/// The pid of the codeforme process (the child of the `sh -c` that `Tui::start` runs).
+fn codeforme_pid(tui: &Tui) -> String {
+    let sh = tui.child.process_id().expect("shell pid");
+    let out = std::process::Command::new("pgrep")
+        .args(["-P", &sh.to_string()])
+        .output()
+        .expect("run pgrep");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("no child of the shell {sh}"))
+        .to_string()
+}
+
+/// A signal from outside (`kill`) ends the session like any other way out: the terminal
+/// is restored.
+#[test]
+#[ignore = "needs a pty"]
+fn external_signals_restore_the_terminal() {
+    for signal in ["TERM", "HUP", "INT", "QUIT"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tui, _ws) = start_with_script(dir.path(), "[]");
+        tui.wait_for("ready", Duration::from_secs(20));
+        let pid = codeforme_pid(&tui);
+        let status = std::process::Command::new("kill")
+            .args([&format!("-{signal}"), &pid])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{signal} {pid}");
+        assert_restored(&tui, "EXIT=0");
+        let _ = tui.child.wait();
+    }
+}
+
 const WRITE_SCRIPT: &str = r#"[
   {"tools": [["w1", "write", "{\"path\": \"made.txt\", \"content\": \"hi\\n\"}"]]},
   {"text": "all done"}
