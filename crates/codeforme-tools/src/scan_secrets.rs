@@ -173,6 +173,7 @@ fn render(scan: &Scan, limit: usize, diff: bool) -> String {
 mod tests {
     use super::*;
     use crate::testutil::Fixture;
+    use std::path::Path;
 
     /// Built at runtime so the repository never contains a literal token.
     fn aws_key() -> String {
@@ -285,6 +286,18 @@ mod tests {
             err.to_string().contains("not inside a git repository"),
             "{err}"
         );
+    }
+
+    /// Test fixtures must be built from fragments: this repository's own sources (tracked,
+    /// non-ignored files) must scan clean, or push protection would reject the commit.
+    #[tokio::test]
+    async fn this_repository_contains_no_secrets() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ctx = ToolContext::new(repo);
+        let out = ScanSecrets.call(json!({}), &ctx).await.unwrap().content;
+        assert!(out.contains("0 possible secrets"), "{out}");
+        let files: usize = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert!(files > 50, "scan looked at too few files: {out}");
     }
 
     #[tokio::test]
