@@ -6,6 +6,7 @@ use crate::shell;
 use codeforme_core::{AllowAllPaths, PathFilter};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -108,9 +109,37 @@ impl PathFilter for DenyFilter {
     }
 }
 
+/// Switches a review turn on and off while the session keeps running. During one the model
+/// may inspect and report but not change anything: write tools and `bash` are denied, whatever
+/// the rules, `--yes` or earlier "always" answers say. The inspection tools, `lint` and the
+/// network tools keep their usual rules and prompts. Cheap to clone; all clones share the switch.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewLock(Arc<AtomicBool>);
+
+impl ReviewLock {
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether a review turn may run `req`.
+fn review_allows(req: &Request) -> bool {
+    match req.class {
+        ToolClass::ReadOnly | ToolClass::Network => true,
+        // `lint` is the only shell-class tool without a command line the model can choose
+        ToolClass::Shell => req.tool == "lint",
+        ToolClass::Write | ToolClass::Other => false,
+    }
+}
+
 pub struct Policy {
     config: PermissionsConfig,
     mode: Mode,
+    review: ReviewLock,
     /// "Always" answers from this session. Consulted after the configured deny rules.
     session: Mutex<Vec<Grant>>,
 }
@@ -462,8 +491,14 @@ impl Policy {
         Ok(Policy {
             config,
             mode,
+            review: ReviewLock::default(),
             session: Mutex::default(),
         })
+    }
+
+    /// The switch for review turns; see [`ReviewLock`].
+    pub fn review_lock(&self) -> ReviewLock {
+        self.review.clone()
     }
 
     /// Decide without asking anyone.
@@ -475,6 +510,13 @@ impl Policy {
             && let Some(why) = req.command.as_deref().and_then(bash_hard_deny)
         {
             return Decision::Deny(format!("this shell command is blocked ({why})"));
+        }
+        if self.review.is_set() && !review_allows(req) {
+            return Decision::Deny(
+                "this is a review turn: files cannot be changed and the shell is off. Inspect with the \
+                 read-only tools, lint and audit_dependencies, and report findings instead of fixing them"
+                    .into(),
+            );
         }
         // Network tools only read and still prompt, so --read-only leaves them be.
         if self.mode == Mode::ReadOnly
@@ -985,6 +1027,59 @@ mod tests {
                 Decision::Allow
             );
         }
+    }
+
+    #[test]
+    fn a_review_turn_denies_edits_and_the_shell_but_not_inspection() {
+        let rules = [("*", None, Action::Allow)];
+        let p = Policy::new(cfg(&rules, Action::Allow), Mode::AutoYes).unwrap();
+        // an earlier "always" for the shell would otherwise allow it
+        let ls = req("bash", json!({"command": "ls"}));
+        p.allow_always(&ls);
+        let edit = req(
+            "edit",
+            json!({"path": "a", "old_string": "a", "new_string": "b"}),
+        );
+        assert_eq!(p.decide(&ls), Decision::Allow);
+        let lock = p.review_lock();
+        lock.set(true);
+        for r in [
+            ls.clone(),
+            edit.clone(),
+            req("write", json!({"path": "a", "content": ""})),
+            req("apply_patch", json!({"patch": "--- a/x\n+++ b/x\n"})),
+            req("mystery", json!({})),
+        ] {
+            assert!(
+                matches!(p.decide(&r), Decision::Deny(m) if m.contains("review turn")),
+                "{}",
+                r.summary
+            );
+        }
+        for r in [
+            req("read_file", json!({"path": "a"})),
+            req("git_diff", json!({})),
+            req("lint", json!({})),
+            req("audit_dependencies", json!({})),
+        ] {
+            assert_eq!(p.decide(&r), Decision::Allow, "{}", r.summary);
+        }
+        // the switch is shared, and off again the same calls are allowed
+        lock.clone().set(false);
+        assert_eq!(p.decide(&ls), Decision::Allow);
+        assert_eq!(p.decide(&edit), Decision::Allow);
+        // without --yes lint and audit_dependencies still ask
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        p.review_lock().set(true);
+        assert_eq!(p.decide(&req("lint", json!({}))), Decision::Ask);
+        assert_eq!(
+            p.decide(&req("audit_dependencies", json!({}))),
+            Decision::Ask
+        );
+        assert_eq!(
+            p.decide(&req("grep", json!({"pattern": "x"}))),
+            Decision::Allow
+        );
     }
 
     #[test]

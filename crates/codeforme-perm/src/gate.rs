@@ -1,7 +1,7 @@
 //! The [`ToolGate`] that applies a [`Policy`] and asks the user when needed.
 
 use crate::request::{Request, describe};
-use crate::rules::{Decision, Policy};
+use crate::rules::{Decision, Policy, ReviewLock};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate};
 use serde_json::Value;
@@ -57,6 +57,10 @@ impl PermissionGate {
             prompter,
             prompt_lock: Mutex::new(()),
         }
+    }
+
+    pub fn review_lock(&self) -> ReviewLock {
+        self.policy.review_lock()
     }
 
     pub fn policy(&self) -> &Policy {
