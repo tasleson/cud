@@ -3,6 +3,7 @@
 use crate::{SessionsArgs, UndoArgs};
 use anyhow::{Context, Result, bail};
 use codeforme_core::{clip, plural};
+use codeforme_tools::SessionLock;
 use codeforme_tools::{SessionStore, SessionSummary, UndoAction, UndoPlan};
 use directories::ProjectDirs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -155,6 +156,9 @@ pub fn undo_with(
             .map(|m| m.id)
             .context("no session has changes to undo (see `codeforme sessions`)")?,
     };
+    // Undo rewrites the session's checkpoints and metadata: not while a chat is using it.
+    store.meta(&id)?;
+    let _lock = SessionLock::acquire(&store.dir().join(&id), &id)?;
     let plan = store.plan_undo(&id, args.steps.unwrap_or(1), cwd)?;
     write!(out, "{}", format_plan(&plan))?;
     if plan.other_workspace && !args.force {
@@ -252,6 +256,30 @@ mod tests {
             yes,
             force: false,
         }
+    }
+
+    #[test]
+    fn undo_is_refused_while_the_session_is_in_use() {
+        let (_d, store, ws) = setup();
+        let busy = SessionLock::acquire(&store.dir().join("s1"), "s1").unwrap();
+        for session in [None, Some("s1".to_string())] {
+            let a = UndoArgs {
+                session,
+                ..args(true)
+            };
+            let err = undo_with(&store, &a, &ws, || Ok(true), &mut Vec::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("session s1 is in use by pid ")
+                    && err.contains(&std::process::id().to_string()),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "new");
+        }
+        drop(busy);
+        undo_with(&store, &args(true), &ws, || Ok(true), &mut Vec::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
     }
 
     #[test]
