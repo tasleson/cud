@@ -1,10 +1,14 @@
 //! The agent loop: send, stream, run tools, repeat.
 
 use crate::assembler::{Assembler, ToolCall};
+use crate::compact::{
+    Compaction, CompactionConfig, CompactionMeta, CompactionReport, apply_compaction,
+    plan_compaction, should_compact, summary_message, summary_request, transcript_budget,
+};
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, StreamEvent};
 use crate::tool::{ToolContext, ToolGate, ToolRegistry};
-use codeforme_usage::{RequestRecord, TokenUsage, UsageTracker};
+use codeforme_usage::{RequestKind, RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
@@ -22,6 +26,25 @@ pub enum AgentError {
     Provider(#[from] ProviderError),
 }
 
+/// Why a compaction did not happen. The conversation is unchanged in every case.
+#[derive(Debug, thiserror::Error)]
+pub enum CompactError {
+    #[error("nothing to compact yet: the conversation is too short to replace any of it")]
+    NothingToCompact,
+    #[error("the session budget is used up, so there is no room for a summary request")]
+    BudgetExceeded,
+    #[error("the summary request failed: {0}")]
+    Provider(#[from] ProviderError),
+    #[error("the model returned an empty summary")]
+    EmptySummary,
+    #[error("the summary was cut off at the output token limit; raise `max_tokens` and try again")]
+    Truncated,
+    #[error("the model did not write a summary: {0}")]
+    Declined(String),
+    #[error("interrupted")]
+    Cancelled,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub model: String,
@@ -30,6 +53,7 @@ pub struct AgentConfig {
     pub max_tokens: Option<u32>,
     /// Guard against runaway tool loops.
     pub max_iterations: usize,
+    pub compaction: CompactionConfig,
 }
 
 impl AgentConfig {
@@ -39,6 +63,7 @@ impl AgentConfig {
             system: system.into(),
             max_tokens: None,
             max_iterations: DEFAULT_MAX_ITERATIONS,
+            compaction: CompactionConfig::default(),
         }
     }
 }
@@ -66,6 +91,23 @@ pub enum AgentEvent {
     },
     Request {
         record: RequestRecord,
+    },
+    /// A summary request is about to be made (see [`Agent::compact`]).
+    CompactionStarted {
+        automatic: bool,
+    },
+    /// Older turns were replaced by a summary. Token counts are estimates built on the
+    /// last usage the server reported.
+    Compacted {
+        automatic: bool,
+        tokens_before: u64,
+        tokens_after: u64,
+        replaced: usize,
+    },
+    /// An automatic compaction did not happen; the conversation is unchanged and the
+    /// turn goes on.
+    CompactionFailed {
+        error: String,
     },
 }
 
@@ -119,6 +161,17 @@ pub struct RunOutcome {
 struct Sent {
     est_input: u64,
     messages: usize,
+    kind: RequestKind,
+}
+
+/// Automatic compaction within one [`Agent::run`].
+#[derive(Default)]
+struct AutoCompact {
+    /// An attempt did not help (failed, or nothing to replace): no more in this run.
+    blocked: bool,
+    /// One succeeded: wait for the server to report the new prompt size before judging
+    /// the size again, because until then it is only a guess.
+    awaiting_report: bool,
 }
 
 pub struct Agent {
@@ -135,10 +188,14 @@ pub struct Agent {
     /// Told about every message the loop appends, so a UI can persist the conversation
     /// as it grows.
     on_message: Option<MessageSink>,
+    on_compaction: Option<CompactionSink>,
 }
 
 /// Callback for messages appended to the conversation by [`Agent::run`].
 pub type MessageSink = Box<dyn FnMut(&Message) + Send + Sync>;
+
+/// Callback for compactions, called before the conversation is replaced.
+pub type CompactionSink = Box<dyn FnMut(&Compaction) + Send + Sync>;
 
 /// Content of the synthetic result for a tool call that was cut short by cancellation.
 pub const INTERRUPTED_RESULT: &str =
@@ -169,6 +226,7 @@ impl Agent {
             gate,
             last_reported: None,
             on_message: None,
+            on_compaction: None,
         }
     }
 
@@ -190,6 +248,12 @@ impl Agent {
     /// results), in order. The caller's own messages are not reported.
     pub fn with_message_sink(mut self, sink: MessageSink) -> Agent {
         self.on_message = Some(sink);
+        self
+    }
+
+    /// Be told about every compaction, to save it with the conversation.
+    pub fn with_compaction_sink(mut self, sink: CompactionSink) -> Agent {
+        self.on_compaction = Some(sink);
         self
     }
 
@@ -230,7 +294,14 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<RunOutcome, AgentError> {
         let mut iterations = 0;
+        let mut auto = AutoCompact::default();
         loop {
+            if self.maybe_compact(messages, &mut auto, on_event).await {
+                return Ok(RunOutcome {
+                    finish: FinishReason::Cancelled,
+                    iterations,
+                });
+            }
             if self.usage.budget_exceeded() {
                 return Ok(RunOutcome {
                     finish: FinishReason::BudgetExceeded,
@@ -245,16 +316,11 @@ impl Agent {
             }
             iterations += 1;
 
-            let request = ChatRequest {
-                model: self.config.model.clone(),
-                system: self.config.system.clone(),
-                messages: messages.clone(),
-                tools: self.tools.specs(),
-                max_tokens: self.config.max_tokens,
-            };
+            let request = self.request_for(messages);
             let sent = Sent {
                 est_input: self.estimate_input(&request),
                 messages: request.messages.len(),
+                kind: RequestKind::Chat,
             };
             let cancelled = RunOutcome {
                 finish: FinishReason::Cancelled,
@@ -456,17 +522,23 @@ impl Agent {
             usage.output = est_output;
             usage.estimated = true;
         }
-        if !usage.estimated {
+        // Only a request that carried the conversation says how big it is.
+        if !usage.estimated && sent.kind == RequestKind::Chat {
             self.last_reported = Some((usage.total_input(), sent.messages));
         }
-        self.record(usage, on_event);
+        self.record(usage, sent.kind, on_event);
     }
 
     /// Estimated prompt tokens for `request`: the previous request's reported prompt
     /// plus the characters of the messages added since, else the whole request.
     fn estimate_input(&self, request: &ChatRequest) -> u64 {
+        self.estimate_with(request, self.last_reported)
+    }
+
+    /// [`Self::estimate_input`] against a given earlier report (`None`: from scratch).
+    fn estimate_with(&self, request: &ChatRequest, last: Option<(u64, usize)>) -> u64 {
         let chars = |m: &Message| serde_json::to_string(m).map_or(0, |s| s.chars().count() as u64);
-        let (base, from) = match self.last_reported {
+        let (base, from) = match last {
             Some((prompt, n)) if n <= request.messages.len() => (prompt, n),
             _ => {
                 let tools: usize = request
@@ -485,11 +557,194 @@ impl Agent {
         base + delta.div_ceil(CHARS_PER_TOKEN)
     }
 
-    fn record(&mut self, usage: TokenUsage, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+    fn record(
+        &mut self,
+        usage: TokenUsage,
+        kind: RequestKind,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) {
         let record = self
             .usage
-            .record(self.provider.name(), &self.config.model, usage);
+            .record_kind(self.provider.name(), &self.config.model, usage, kind);
         on_event(AgentEvent::Request { record });
+    }
+
+    /// The request that carries `messages` as the conversation.
+    fn request_for(&self, messages: &[Message]) -> ChatRequest {
+        ChatRequest {
+            model: self.config.model.clone(),
+            system: self.config.system.clone(),
+            messages: messages.to_vec(),
+            tools: self.tools.specs(),
+            max_tokens: self.config.max_tokens,
+        }
+    }
+
+    /// The model's context window, when known.
+    pub fn context_window(&self) -> Option<u64> {
+        self.usage.pricing().context_window(&self.config.model)
+    }
+
+    /// Compact before the next request when the prompt it would carry has reached the
+    /// configured share of the window. The size is the last reported prompt plus an
+    /// estimate for what was added since. Returns true when the user cancelled.
+    async fn maybe_compact(
+        &mut self,
+        messages: &mut Vec<Message>,
+        auto: &mut AutoCompact,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> bool {
+        if auto.awaiting_report && self.last_reported.is_some() {
+            auto.awaiting_report = false;
+        }
+        if auto.blocked || auto.awaiting_report {
+            return false;
+        }
+        let used = self.estimate_input(&self.request_for(messages));
+        if !should_compact(
+            used,
+            self.context_window(),
+            self.config.compaction.auto_threshold_pct,
+        ) {
+            return false;
+        }
+        match self.compact(messages, None, true, on_event).await {
+            Ok(_) => auto.awaiting_report = true,
+            Err(CompactError::Cancelled) => return true,
+            // The budget check right after this stops the run.
+            Err(CompactError::BudgetExceeded) => {}
+            Err(e) => {
+                auto.blocked = true;
+                if !matches!(e, CompactError::NothingToCompact) {
+                    on_event(AgentEvent::CompactionFailed {
+                        error: e.to_string(),
+                    });
+                }
+            }
+        }
+        false
+    }
+
+    /// Replace the older part of `messages` with a summary written by the model.
+    ///
+    /// The summary is an ordinary request (same provider and model, no tools) recorded in
+    /// the usage ledger as [`RequestKind::Compaction`], and it counts against the budget.
+    /// Whatever goes wrong (an error, an empty or cut-off summary, cancellation) leaves
+    /// `messages` as it was; the request is billed all the same.
+    pub async fn compact(
+        &mut self,
+        messages: &mut Vec<Message>,
+        focus: Option<&str>,
+        automatic: bool,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<CompactionReport, CompactError> {
+        if self.usage.budget_exceeded() {
+            return Err(CompactError::BudgetExceeded);
+        }
+        let plan = plan_compaction(messages, self.config.compaction.keep_turns)
+            .ok_or(CompactError::NothingToCompact)?;
+        let tokens_before = self.estimate_input(&self.request_for(messages));
+        let request = summary_request(
+            &self.config.model,
+            &messages[..plan.head],
+            focus,
+            self.config.max_tokens,
+            transcript_budget(self.context_window()),
+        );
+        let sent = Sent {
+            est_input: self.estimate_with(&request, None),
+            messages: request.messages.len(),
+            kind: RequestKind::Compaction,
+        };
+        on_event(AgentEvent::CompactionStarted { automatic });
+        let mut stream = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                self.settle_and_record(TokenUsage::default(), false, 0, &sent, true, on_event);
+                return Err(CompactError::Cancelled);
+            }
+            r = self.provider.stream(request) => r?,
+        };
+        let mut asm = Assembler::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    self.record_settled(&asm, &sent, true, on_event);
+                    return Err(CompactError::Cancelled);
+                }
+                next = stream.next() => next,
+            };
+            match next {
+                None => break,
+                Some(Ok(ev)) => asm.push(ev),
+                Some(Err(e)) => {
+                    self.record_settled(&asm, &sent, true, on_event);
+                    return Err(e.into());
+                }
+            }
+        }
+        let (reported, saw_usage, chars) = (asm.usage(), asm.saw_usage(), asm.streamed_chars());
+        let assembled = match asm.finish() {
+            Ok(a) => a,
+            Err(e) => {
+                self.settle_and_record(reported, saw_usage, chars, &sent, true, on_event);
+                return Err(e.into());
+            }
+        };
+        self.settle_and_record(
+            assembled.usage,
+            assembled.saw_usage,
+            assembled.streamed_chars,
+            &sent,
+            false,
+            on_event,
+        );
+        match assembled.stop {
+            StopReason::EndTurn | StopReason::StopSequence => {}
+            StopReason::MaxTokens => return Err(CompactError::Truncated),
+            StopReason::Refusal { category } => {
+                return Err(CompactError::Declined(format!(
+                    "refused (category: {})",
+                    category.as_deref().unwrap_or("unspecified")
+                )));
+            }
+            other => return Err(CompactError::Declined(format!("{other:?}"))),
+        }
+        let text = assembled.message.text();
+        if text.trim().is_empty() {
+            return Err(CompactError::EmptySummary);
+        }
+        let summary = summary_message(&text);
+        let after = apply_compaction(messages, plan.kept, summary.clone());
+        let tokens_after = self.estimate_with(&self.request_for(&after), None);
+        let compaction = Compaction {
+            summary,
+            meta: CompactionMeta {
+                kept: plan.kept,
+                tokens_before,
+                tokens_after,
+                automatic,
+            },
+        };
+        if let Some(sink) = &mut self.on_compaction {
+            sink(&compaction);
+        }
+        *messages = after;
+        // The report described the old conversation.
+        self.last_reported = None;
+        on_event(AgentEvent::Compacted {
+            automatic,
+            tokens_before,
+            tokens_after,
+            replaced: plan.head,
+        });
+        Ok(CompactionReport {
+            tokens_before,
+            tokens_after,
+            replaced: plan.head,
+            kept: plan.kept,
+        })
     }
 
     /// Run all calls concurrently; results come back in call order, all in one list.

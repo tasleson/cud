@@ -807,6 +807,9 @@ impl App {
                 ..
             } => self.finish_tool(&id, is_error, &content),
             AgentEvent::Request { record } => self.status.record(&record),
+            AgentEvent::CompactionStarted { .. }
+            | AgentEvent::Compacted { .. }
+            | AgentEvent::CompactionFailed { .. } => {}
         }
     }
 

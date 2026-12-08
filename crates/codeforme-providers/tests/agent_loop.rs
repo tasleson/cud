@@ -708,3 +708,333 @@ async fn cancel_during_tools_answers_every_tool_call_and_reports_it() {
     );
     assert_eq!(*seen.lock().unwrap(), messages[1..]);
 }
+
+// ---- compaction ---------------------------------------------------------------------
+
+const SMALL_WINDOW: u64 = 1_000;
+
+/// An agent on a model with a 1,000 token window.
+fn compacting_agent(
+    provider: Arc<MockProvider>,
+    budget: Option<f64>,
+    threshold: Option<f64>,
+) -> Agent {
+    let mut pricing = PricingTable::builtin();
+    pricing.extend_context_windows([(MODEL.to_string(), SMALL_WINDOW)]);
+    let mut tools = ToolRegistry::new();
+    tools.register(Echo);
+    let mut config = AgentConfig::new(MODEL, "sys");
+    config.compaction.auto_threshold_pct = threshold;
+    Agent::new(
+        provider,
+        tools,
+        ToolContext::new("."),
+        config,
+        UsageTracker::new("test", pricing).with_budget(budget.map(Cost::from_usd)),
+        Arc::new(AllowAllGate),
+    )
+}
+
+/// A turn that reports `input` prompt tokens, as a server does.
+fn usage_in(input: u64) -> TokenUsage {
+    TokenUsage {
+        input,
+        output: 5,
+        ..Default::default()
+    }
+}
+
+fn echo_turn(id: &str, input_tokens: u64) -> Vec<StreamEvent> {
+    MockProvider::tool_turn(&[(id, "echo", r#"{"text":"x"}"#)], usage_in(input_tokens))
+}
+
+/// Three prompts answered, then a fourth that starts a tool call.
+fn history() -> Vec<Message> {
+    let reply = |t: &str| Message::assistant(vec![ContentBlock::Text { text: t.into() }]);
+    vec![
+        Message::user_text("one"),
+        reply("a1"),
+        Message::user_text("two"),
+        reply("a2"),
+        Message::user_text("three"),
+    ]
+}
+
+async fn run_on(
+    agent: &mut Agent,
+    messages: &mut Vec<Message>,
+) -> (codeforme_core::RunOutcome, Vec<AgentEvent>) {
+    let mut events = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent.run(messages, &mut |e| events.push(e)),
+    )
+    .await
+    .expect("agent loop hung")
+    .expect("agent run failed");
+    (outcome, events)
+}
+
+fn kinds(a: &Agent) -> Vec<codeforme_usage::RequestKind> {
+    a.usage().requests().iter().map(|r| r.kind).collect()
+}
+
+#[tokio::test]
+async fn crossing_the_threshold_compacts_before_the_next_request_between_tool_pairs() {
+    use codeforme_usage::RequestKind::{Chat, Compaction};
+    let provider = Arc::new(MockProvider::new(vec![
+        // reports 900 of 1000 tokens: past 80% before the next request
+        echo_turn("t1", 900),
+        MockProvider::text_turn("THE SUMMARY", usage_in(850)),
+        MockProvider::text_turn("all done", usage_in(200)),
+    ]));
+    let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = saved.clone();
+    let mut a = compacting_agent(provider.clone(), None, Some(80.0))
+        .with_compaction_sink(Box::new(move |c| sink.lock().unwrap().push(c.clone())));
+    let mut messages = history();
+    let (outcome, events) = run_on(&mut a, &mut messages).await;
+    assert_eq!(outcome.finish, FinishReason::EndTurn);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    // the summary request: its own prompt, no tools, the old turns as text
+    assert!(requests[1].tools.is_empty());
+    assert_eq!(requests[1].system, codeforme_core::SUMMARY_SYSTEM);
+    assert!(requests[1].messages[0].text().contains("[user]\none"));
+    // the request after it starts with the summary, then the two latest prompts and the
+    // open tool call with its result, none of it touched
+    let sent = &requests[2].messages;
+    assert!(sent[0].text().contains("THE SUMMARY"));
+    assert_eq!(sent[1].text(), codeforme_core::SUMMARY_ACK);
+    assert_eq!(sent[2], Message::user_text("two"));
+    assert!(matches!(sent[5].content[0], ContentBlock::ToolUse { .. }));
+    assert_eq!(results(&sent[6]), vec![("t1", "echo:x", false)]);
+    assert_eq!(sent.len(), 7);
+    // the caller's conversation is the compacted one, plus the final answer
+    assert_eq!(messages.len(), 8);
+    assert_eq!(messages[7].text(), "all done");
+
+    // billed and attributed: three requests, the middle one a compaction
+    assert_eq!(kinds(&a), vec![Chat, Compaction, Chat]);
+    assert_eq!(a.usage().total().requests, 3);
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].meta.kept, 5);
+    assert!(saved[0].meta.automatic);
+    assert!(saved[0].meta.tokens_after < saved[0].meta.tokens_before);
+    let n = |f: fn(&AgentEvent) -> bool| events.iter().filter(|e| f(e)).count();
+    assert_eq!(
+        n(|e| matches!(e, AgentEvent::CompactionStarted { automatic: true })),
+        1
+    );
+    assert_eq!(
+        n(|e| matches!(e, AgentEvent::Compacted { replaced: 2, .. })),
+        1
+    );
+    assert_eq!(n(|e| matches!(e, AgentEvent::CompactionFailed { .. })), 0);
+}
+
+#[tokio::test]
+async fn below_the_threshold_or_with_it_disabled_nothing_is_compacted() {
+    for (threshold, tokens) in [(Some(80.0), 700), (None, 990)] {
+        let provider = Arc::new(MockProvider::new(vec![
+            echo_turn("t1", tokens),
+            MockProvider::text_turn("done", usage_in(tokens)),
+        ]));
+        let mut a = compacting_agent(provider.clone(), None, threshold);
+        let mut messages = history();
+        let (outcome, _) = run_on(&mut a, &mut messages).await;
+        assert_eq!(outcome.finish, FinishReason::EndTurn);
+        assert_eq!(provider.requests().len(), 2, "{threshold:?} {tokens}");
+        assert_eq!(messages.len(), 8);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_summary_keeps_the_history_and_is_not_retried_in_that_run() {
+    use codeforme_usage::RequestKind::{Chat, Compaction};
+    // (what the summary request answers, expected words in the failure)
+    let cases = [
+        (
+            MockProvider::text_turn("  \n", usage_in(10)),
+            "empty summary",
+        ),
+        (
+            MockProvider::stopped(
+                vec![StreamEvent::TextDelta("half".into())],
+                usage_in(10),
+                StopReason::MaxTokens,
+            ),
+            "cut off",
+        ),
+        (
+            vec![StreamEvent::Stop {
+                reason: StopReason::Refusal { category: None },
+            }],
+            "refused",
+        ),
+    ];
+    for (summary_turn, want) in cases {
+        let provider = Arc::new(MockProvider::new(vec![
+            echo_turn("t1", 900),
+            summary_turn,
+            // still over the threshold, and the run goes on, but no second summary request
+            echo_turn("t2", 950),
+            MockProvider::text_turn("done", usage_in(960)),
+        ]));
+        let mut a = compacting_agent(provider.clone(), None, Some(80.0));
+        let mut messages = history();
+        let (outcome, events) = run_on(&mut a, &mut messages).await;
+        assert_eq!(outcome.finish, FinishReason::EndTurn, "{want}");
+        assert_eq!(provider.requests().len(), 4, "{want}: one summary attempt");
+        // nothing was replaced: the original five, the two tool rounds and the answer
+        assert_eq!(messages.len(), 5 + 2 + 2 + 1, "{want}");
+        assert_eq!(messages[0], Message::user_text("one"));
+        assert_eq!(kinds(&a), vec![Chat, Compaction, Chat, Chat], "{want}");
+        let failures: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::CompactionFailed { error } => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{want}");
+        assert!(failures[0].contains(want), "{}", failures[0]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Compacted { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_summary_stream_that_breaks_leaves_the_history_alone() {
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_turn("t1", 900),
+        // ends without a stop reason
+        vec![StreamEvent::TextDelta("half a summ".into())],
+        MockProvider::text_turn("done", usage_in(300)),
+    ]));
+    let mut a = compacting_agent(provider, None, Some(80.0));
+    let mut messages = history();
+    let (outcome, events) = run_on(&mut a, &mut messages).await;
+    assert_eq!(outcome.finish, FinishReason::EndTurn);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::CompactionFailed { .. }))
+    );
+    assert_eq!(messages.len(), 5 + 2 + 1);
+    assert_eq!(messages[0], Message::user_text("one"));
+}
+
+#[tokio::test]
+async fn cancelling_during_the_summary_stops_the_run_with_the_history_intact() {
+    use codeforme_usage::RequestKind::{Chat, Compaction};
+    let provider = Arc::new(
+        MockProvider::new(vec![
+            echo_turn("t1", 900),
+            // the summary starts and never ends
+            vec![StreamEvent::TextDelta("partial".into())],
+        ])
+        .hanging_from(1),
+    );
+    let token = CancellationToken::new();
+    let mut a = compacting_agent(provider, None, Some(80.0)).with_cancel(token.clone());
+    let mut messages = history();
+    let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    assert_eq!(messages.len(), 7);
+    assert_eq!(messages[0], Message::user_text("one"));
+    // the interrupted summary was still billed, as an estimate, and tagged
+    assert_eq!(kinds(&a), vec![Chat, Compaction]);
+    assert!(a.usage().requests()[1].usage.estimated);
+}
+
+#[tokio::test]
+async fn the_budget_is_enforced_for_the_summary_request() {
+    let provider = Arc::new(MockProvider::new(vec![]));
+    // a zero budget is used up already
+    let mut a = compacting_agent(provider.clone(), Some(0.0), Some(80.0));
+    let mut messages = history();
+    messages.push(Message::assistant(vec![ContentBlock::Text {
+        text: "a3".into(),
+    }]));
+    messages.push(Message::user_text("four"));
+    let err = a
+        .compact(&mut messages, None, false, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, codeforme_core::CompactError::BudgetExceeded),
+        "{err}"
+    );
+    assert!(provider.requests().is_empty());
+    assert_eq!(messages.len(), 7);
+}
+
+#[tokio::test]
+async fn a_summary_that_pushes_the_session_over_budget_ends_the_run() {
+    // 1 USD budget; the summary alone costs more (opus output at $20/MTok)
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_turn("t1", 900),
+        MockProvider::text_turn(
+            "SUMMARY",
+            TokenUsage {
+                input: 10,
+                output: 60_000,
+                ..Default::default()
+            },
+        ),
+    ]));
+    let mut a = compacting_agent(provider.clone(), Some(1.0), Some(80.0));
+    let mut messages = history();
+    let (outcome, _) = run_on(&mut a, &mut messages).await;
+    assert_eq!(outcome.finish, FinishReason::BudgetExceeded);
+    assert_eq!(provider.requests().len(), 2);
+    // the summary itself was applied: the spend was made, so the work is not thrown away
+    assert!(messages[0].text().contains("SUMMARY"));
+}
+
+#[tokio::test]
+async fn manual_compaction_needs_something_to_replace_and_takes_a_focus() {
+    let provider = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+        "S",
+        usage_in(10),
+    )]));
+    let mut a = compacting_agent(provider.clone(), None, None);
+    // one exchange: too short
+    let mut short = vec![
+        Message::user_text("hi"),
+        Message::assistant(vec![ContentBlock::Text { text: "yo".into() }]),
+    ];
+    let err = a
+        .compact(&mut short, None, false, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        codeforme_core::CompactError::NothingToCompact
+    ));
+    assert!(provider.requests().is_empty());
+
+    // longer: works even though automatic compaction is off, and passes the focus on
+    let mut messages = history();
+    messages.push(Message::assistant(vec![ContentBlock::Text {
+        text: "a3".into(),
+    }]));
+    let report = a
+        .compact(&mut messages, Some("the parser"), false, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!((report.replaced, report.kept), (2, 4));
+    assert!(
+        provider.requests()[0].messages[0]
+            .text()
+            .contains("focus on this: the parser")
+    );
+    assert_eq!(messages.len(), 2 + 4);
+    assert_eq!(kinds(&a), vec![codeforme_usage::RequestKind::Compaction]);
+}
