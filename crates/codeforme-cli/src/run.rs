@@ -9,7 +9,7 @@ use crate::{AgentArgs, RunArgs};
 use anyhow::Result;
 use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
 use codeforme_perm::{LintAccess, Mode, Prompter, UnavailablePrompter};
-use codeforme_usage::Cost;
+use codeforme_usage::{Cost, count};
 use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
@@ -167,6 +167,26 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
                 } else {
                     eprintln!("[tool] {name}");
                 }
+            }
+            AgentEvent::Compacted {
+                tokens_before,
+                tokens_after,
+                replaced,
+                ..
+            } => {
+                if wrote_text {
+                    println!();
+                    wrote_text = false;
+                }
+                eprintln!(
+                    "[compacted] ~{} -> ~{} tokens ({replaced} message{} summarized)",
+                    count(tokens_before),
+                    count(tokens_after),
+                    plural(replaced)
+                );
+            }
+            AgentEvent::CompactionFailed { error } => {
+                eprintln!("warning: could not compact the conversation: {error}");
             }
             AgentEvent::ToolResult {
                 name,

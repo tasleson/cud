@@ -713,14 +713,29 @@ async fn cancel_during_tools_answers_every_tool_call_and_reports_it() {
 
 const SMALL_WINDOW: u64 = 1_000;
 
+/// Pricing in which the model has a 1,000 token window.
+fn small_window_pricing() -> PricingTable {
+    let mut pricing = PricingTable::builtin();
+    pricing.extend_context_windows([(MODEL.to_string(), SMALL_WINDOW)]);
+    pricing
+}
+
 /// An agent on a model with a 1,000 token window.
 fn compacting_agent(
     provider: Arc<MockProvider>,
     budget: Option<f64>,
     threshold: Option<f64>,
 ) -> Agent {
-    let mut pricing = PricingTable::builtin();
-    pricing.extend_context_windows([(MODEL.to_string(), SMALL_WINDOW)]);
+    let tracker =
+        UsageTracker::new("test", small_window_pricing()).with_budget(budget.map(Cost::from_usd));
+    compacting_agent_tracked(provider, threshold, tracker)
+}
+
+fn compacting_agent_tracked(
+    provider: Arc<MockProvider>,
+    threshold: Option<f64>,
+    tracker: UsageTracker,
+) -> Agent {
     let mut tools = ToolRegistry::new();
     tools.register(Echo);
     let mut config = AgentConfig::new(MODEL, "sys");
@@ -730,7 +745,7 @@ fn compacting_agent(
         tools,
         ToolContext::new("."),
         config,
-        UsageTracker::new("test", pricing).with_budget(budget.map(Cost::from_usd)),
+        tracker,
         Arc::new(AllowAllGate),
     )
 }
@@ -996,6 +1011,40 @@ async fn a_summary_that_pushes_the_session_over_budget_ends_the_run() {
     assert_eq!(provider.requests().len(), 2);
     // the summary itself was applied: the spend was made, so the work is not thrown away
     assert!(messages[0].text().contains("SUMMARY"));
+}
+
+#[tokio::test]
+async fn compaction_requests_reach_the_ledger_tagged_and_are_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = codeforme_usage::Ledger::at(dir.path().join("usage.jsonl"));
+    let provider = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+        "S",
+        TokenUsage {
+            input: 1_000_000,
+            output: 100_000,
+            ..Default::default()
+        },
+    )]));
+    let tracker = UsageTracker::new("test", small_window_pricing()).with_ledger(ledger.clone());
+    let mut a = compacting_agent_tracked(provider, None, tracker);
+    let mut messages = history();
+    messages.push(Message::assistant(vec![ContentBlock::Text {
+        text: "a3".into(),
+    }]));
+    a.compact(&mut messages, None, false, &mut |_| {})
+        .await
+        .unwrap();
+    let entries = ledger.read_all().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, codeforme_usage::RequestKind::Compaction);
+    // opus: $5/MTok in, $25/MTok out would be $7.50; whatever the table says, it is priced
+    assert!(entries[0].cost.is_some());
+    let day = &ledger.daily_totals().unwrap()[&entries[0].date];
+    assert_eq!(day.requests, 1);
+    assert_eq!(
+        ledger.compaction_totals().unwrap()[&entries[0].date].requests,
+        1
+    );
 }
 
 #[tokio::test]

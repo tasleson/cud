@@ -386,6 +386,7 @@ impl Prepared {
         // Unset unless asked for: only Anthropic has a built-in default; other servers
         // apply their own limits.
         agent_config.max_tokens = options.max_tokens.or(config.max_tokens);
+        agent_config.compaction = config.compaction()?;
         let workspace = std::env::current_dir()?;
         let sessions =
             sessions_dir().context("cannot determine the data directory for sessions")?;
@@ -423,6 +424,7 @@ impl Prepared {
             notices: options.notices.clone(),
         })?;
         let sink_writer = wiring.conversation.clone();
+        let compaction_writer = wiring.conversation.clone();
         let agent = Agent::new(
             choice.provider,
             wiring.registry,
@@ -431,7 +433,8 @@ impl Prepared {
             tracker,
             wiring.gate,
         )
-        .with_message_sink(Box::new(move |m| sink_writer.append(m)));
+        .with_message_sink(Box::new(move |m| sink_writer.append(m)))
+        .with_compaction_sink(Box::new(move |c| compaction_writer.append_compaction(c)));
         Ok(Session {
             agent,
             resumed_messages: messages.len(),
@@ -577,6 +580,7 @@ mod tests {
         })
         .unwrap();
         let sink = w.conversation.clone();
+        let compaction_sink = w.conversation.clone();
         let agent = Agent::new(
             provider,
             w.registry,
@@ -585,7 +589,8 @@ mod tests {
             UsageTracker::new(id, PricingTable::builtin()),
             w.gate,
         )
-        .with_message_sink(Box::new(move |m| sink.append(m)));
+        .with_message_sink(Box::new(move |m| sink.append(m)))
+        .with_compaction_sink(Box::new(move |c| compaction_sink.append_compaction(c)));
         (agent, w.conversation)
     }
 
@@ -724,6 +729,131 @@ mod tests {
         assert_eq!(saved, resumed);
         let s = &r.store.list()[0];
         assert_eq!(s.conversation.map(|c| (c.turns, c.messages)), Some((2, 6)));
+    }
+
+    /// Every tool result in a request body follows the call it answers, in both formats,
+    /// and the conversation starts with a user message.
+    fn assert_no_orphan_results(anthropic_body: &str, openai_body: &str) {
+        let list = |body: &str| -> Vec<serde_json::Value> {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            v["messages"].as_array().unwrap().clone()
+        };
+        let a = list(anthropic_body);
+        assert_eq!(a[0]["role"], "user");
+        for (i, m) in a.iter().enumerate() {
+            let has = |kind: &str| {
+                m["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|b| b["type"] == kind))
+            };
+            if has("tool_result") {
+                assert!(
+                    i > 0 && {
+                        let p = &a[i - 1];
+                        p["content"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_use"))
+                    },
+                    "orphan tool_result at {i}"
+                );
+            }
+        }
+        let o: Vec<_> = list(openai_body)
+            .into_iter()
+            .filter(|m| m["role"] != "system")
+            .collect();
+        assert_eq!(o[0]["role"], "user");
+        for (i, m) in o.iter().enumerate() {
+            if m["role"] == "tool" {
+                // results follow their assistant message (or other results of it)
+                let mut j = i;
+                while j > 0 && o[j]["role"] == "tool" {
+                    j -= 1;
+                }
+                assert!(o[j]["tool_calls"].is_array(), "orphan tool message at {i}");
+            }
+        }
+    }
+
+    /// Compacting, saving, resuming and sending the next request, with the kept tail
+    /// holding a tool call and its result: the model gets a valid conversation in both
+    /// provider formats, and what was compacted away is still in the file.
+    #[tokio::test]
+    async fn a_compacted_session_resumes_with_a_valid_request_in_both_formats() {
+        let r = rig();
+        let provider = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+            "The user wants a.txt read. Done.",
+            usage(),
+        )]));
+        let (mut agent, writer) = agent_for(&r, "c1", false, provider.clone(), "mock");
+        let reply = |t: &str| Message::assistant(vec![ContentBlock::Text { text: t.into() }]);
+        let mut messages = vec![
+            Message::user_text("hello"),
+            reply("hi"),
+            Message::user_text("what is in a.txt?"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read_file".into(),
+                input: serde_json::json!({"path": "a.txt"}),
+            }]),
+            Message::user(vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "one\ntwo".into(),
+                is_error: false,
+            }]),
+            reply("two lines"),
+            Message::user_text("thanks"),
+            reply("welcome"),
+        ];
+        messages.iter().for_each(|m| writer.append(m));
+        let original = messages.clone();
+        let report = agent
+            .compact(&mut messages, Some("a.txt"), false, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!((report.replaced, report.kept), (2, 6));
+        assert!(writer.take_error().is_none());
+
+        // a new process resumes: the same compacted conversation, from the file
+        let resumed = r.store.load_conversation("c1").unwrap();
+        assert_eq!(resumed, messages);
+        assert!(resumed[0].text().contains("The user wants a.txt read"));
+        // the whole history is still saved, and listed as such
+        assert_eq!(r.store.list()[0].conversation.map(|c| c.messages), Some(8));
+        let text =
+            std::fs::read_to_string(r.sessions.join("c1").join("conversation.jsonl")).unwrap();
+        for (line, m) in text.lines().zip(&original) {
+            assert_eq!(line, serde_json::to_string(m).unwrap());
+        }
+
+        // the next request on the resumed conversation is valid for both providers
+        let second = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+            "ok",
+            usage(),
+        )]));
+        let (mut agent, writer) = agent_for(&r, "c1", true, second.clone(), "mock");
+        let mut resumed = resumed;
+        let turn = user_turn("continue", None);
+        writer.append(&turn);
+        resumed.push(turn);
+        agent.run(&mut resumed, &mut |_| {}).await.unwrap();
+        let sent = &second.requests()[0];
+        assert!(
+            sent.messages[0]
+                .text()
+                .contains("The user wants a.txt read")
+        );
+        assert!(sent.messages.len() < original.len() + 2);
+        let (anthropic_body, openai_body) = bodies(&ChatRequest {
+            model: "claude-opus-5-5".into(),
+            system: system_prompt(),
+            messages: sent.messages.clone(),
+            tools: agent_tools(&r),
+            max_tokens: None,
+        });
+        assert_no_orphan_results(&anthropic_body, &openai_body);
+        // and what the second run saved loads back the same
+        assert_eq!(r.store.load_conversation("c1").unwrap(), resumed);
     }
 
     fn agent_tools(r: &Rig) -> Vec<codeforme_core::ToolSpec> {

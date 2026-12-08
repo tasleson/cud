@@ -1,6 +1,7 @@
 //! `$XDG_CONFIG_HOME/codeforme/config.toml`.
 
 use anyhow::{Context, Result, bail};
+use codeforme_core::{CompactionConfig, DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_KEEP_TURNS};
 use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
@@ -56,6 +57,12 @@ pub struct Config {
     pub budget_usd: Option<f64>,
     pub max_iterations: Option<usize>,
     pub max_tokens: Option<u32>,
+    /// Compact the conversation by itself near the context window (default true).
+    pub auto_compact: Option<bool>,
+    /// Share of the context window, in percent, at which that happens (default 80).
+    pub compact_threshold_pct: Option<f64>,
+    /// Latest user prompts that stay verbatim when compacting (default 2).
+    pub compact_keep_turns: Option<usize>,
     /// `[permissions]`: default action and rules for tool calls.
     #[serde(default)]
     pub permissions: PermissionsConfig,
@@ -122,6 +129,24 @@ impl Config {
                 .filter_map(|(m, e)| Some((m.clone(), e.context_window?))),
         );
         table
+    }
+
+    /// When and how the conversation is compacted.
+    pub fn compaction(&self) -> Result<CompactionConfig> {
+        let pct = self
+            .compact_threshold_pct
+            .unwrap_or(DEFAULT_COMPACT_THRESHOLD_PCT);
+        if !(pct > 0.0 && pct <= 100.0) {
+            bail!("compact_threshold_pct must be above 0 and at most 100, got {pct}");
+        }
+        let keep_turns = self.compact_keep_turns.unwrap_or(DEFAULT_KEEP_TURNS);
+        if keep_turns == 0 {
+            bail!("compact_keep_turns must be at least 1");
+        }
+        Ok(CompactionConfig {
+            auto_threshold_pct: self.auto_compact.unwrap_or(true).then_some(pct),
+            keep_turns,
+        })
     }
 
     pub fn effort(&self) -> Result<Option<Effort>> {
@@ -317,6 +342,33 @@ cache_read = 0.0
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn compaction_settings_have_defaults_and_are_checked() {
+        let on = |t: Option<f64>, k| CompactionConfig {
+            auto_threshold_pct: t,
+            keep_turns: k,
+        };
+        // (config text, expected settings or a word the error must contain)
+        let cases: [(&str, Result<CompactionConfig, &str>); 8] = [
+            ("", Ok(on(Some(80.0), 2))),
+            ("compact_threshold_pct = 65.5", Ok(on(Some(65.5), 2))),
+            ("compact_threshold_pct = 100", Ok(on(Some(100.0), 2))),
+            ("auto_compact = false", Ok(on(None, 2))),
+            ("compact_keep_turns = 5", Ok(on(Some(80.0), 5))),
+            ("compact_threshold_pct = 0", Err("compact_threshold_pct")),
+            ("compact_threshold_pct = 120", Err("compact_threshold_pct")),
+            ("compact_keep_turns = 0", Err("compact_keep_turns")),
+        ];
+        for (text, want) in cases {
+            let got = Config::parse(text).unwrap().compaction();
+            match want {
+                Ok(w) => assert_eq!(got.unwrap(), w, "{text}"),
+                Err(word) => assert!(got.unwrap_err().to_string().contains(word), "{text}"),
+            }
+        }
+        assert!(Config::parse("compact_threshold_pct = \"x\"").is_err());
     }
 
     #[test]
