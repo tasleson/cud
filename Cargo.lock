@@ -308,6 +308,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeforme-perm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "codeforme-core",
+ "globset",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "codeforme-providers"
 version = "0.1.0"
 dependencies = [

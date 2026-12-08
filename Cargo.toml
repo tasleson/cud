@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-usage", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli"]
+members = ["crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 codeforme-usage = { path = "crates/codeforme-usage" }
+codeforme-perm = { path = "crates/codeforme-perm" }
 codeforme-core = { path = "crates/codeforme-core" }
 codeforme-providers = { path = "crates/codeforme-providers" }
 codeforme-tools = { path = "crates/codeforme-tools" }
@@ -33,6 +34,7 @@ httpdate = "1"
 hyper = "1"
 ignore = "0.4"
 jiff = "1"
+regex = "1"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
