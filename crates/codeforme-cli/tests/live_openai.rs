@@ -189,7 +189,7 @@ async fn grep_then_edit_then_undo() {
     assert!(edited.contains("howdy"), "file not edited: {edited}");
 
     let store = SessionStore::new(&sessions);
-    let plan = store.plan_undo("live", 10).unwrap();
+    let plan = store.plan_undo("live", 10, &ws).unwrap();
     store.apply_undo(&plan, false).unwrap();
     assert_eq!(
         std::fs::read_to_string(ws.join("lib.rs")).unwrap(),

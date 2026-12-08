@@ -359,6 +359,10 @@ pub struct UndoFile {
 #[derive(Debug)]
 pub struct UndoPlan {
     pub meta: SessionMeta,
+    /// The session's recorded workspace is not the one the undo was asked from (the
+    /// recorded root comes from `meta.json`, which is not trusted): applying the plan
+    /// needs `force`.
+    pub other_workspace: bool,
     /// Turns that will be reverted, newest first.
     pub turns: Vec<u32>,
     /// Files in path order.
@@ -511,7 +515,28 @@ impl SessionStore {
     /// must be a plain file of the turn's own `blobs` directory, and modes are masked.
     /// One bad entry refuses the whole undo, so a damaged checkpoint never causes a
     /// partial restore.
-    pub fn plan_undo(&self, id: &str, steps: usize) -> Result<UndoPlan, SessionError> {
+    ///
+    /// `current_root` is the workspace the user is working in. A session recorded for a
+    /// different one is planned but flagged ([`UndoPlan::other_workspace`]), and one
+    /// recorded for `/` or for the home directory itself is refused: no agent run works
+    /// there, so the metadata is damaged or forged.
+    pub fn plan_undo(
+        &self,
+        id: &str,
+        steps: usize,
+        current_root: &Path,
+    ) -> Result<UndoPlan, SessionError> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.plan_undo_with_home(id, steps, current_root, home.as_deref())
+    }
+
+    fn plan_undo_with_home(
+        &self,
+        id: &str,
+        steps: usize,
+        current_root: &Path,
+        home: Option<&Path>,
+    ) -> Result<UndoPlan, SessionError> {
         let meta = self.load_meta(id)?;
         let mut turns = self.turns(id);
         if turns.is_empty() {
@@ -527,6 +552,19 @@ impl SessionStore {
                 meta.workspace_root.display()
             ))
         })?;
+        let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
+        if root.parent().is_none() || home.as_ref() == Some(&root) {
+            return Err(SessionError::Msg(format!(
+                "session `{id}` records {} as its workspace, which is too broad to undo in \
+                 (the file system root or your home directory itself); the session metadata is \
+                 damaged or was not written by an agent run. Refusing to undo anything",
+                root.display()
+            )));
+        }
+        let current = current_root
+            .canonicalize()
+            .unwrap_or_else(|_| current_root.to_path_buf());
+        let other_workspace = root != current;
         let confine = |path: &Path| -> Result<(), SessionError> {
             check_confined(path, &meta.workspace_root, &root).map_err(|why| {
                 SessionError::Msg(format!(
@@ -601,6 +639,7 @@ impl SessionStore {
         dirs.dedup();
         Ok(UndoPlan {
             meta,
+            other_workspace,
             turns,
             files: by_path.into_values().collect(),
             dirs,
@@ -615,6 +654,14 @@ impl SessionStore {
             .conflicts()
             .map(|f| f.path.display().to_string())
             .collect();
+        if !force && plan.other_workspace {
+            return Err(SessionError::Msg(format!(
+                "session {} recorded the workspace {}, which is not the current one; \
+                 nothing was changed. Use --force to undo there anyway",
+                plan.meta.id,
+                plan.meta.workspace_root.display()
+            )));
+        }
         if !force && !conflicts.is_empty() {
             return Err(SessionError::Msg(format!(
                 "{} changed since the agent last wrote {}; undoing would discard those changes. \
@@ -881,7 +928,7 @@ mod tests {
         }
 
         fn undo(&self, steps: usize) -> UndoReport {
-            let plan = self.store.plan_undo("s1", steps).unwrap();
+            let plan = self.store.plan_undo("s1", steps, &self.ws).unwrap();
             self.store.apply_undo(&plan, false).unwrap()
         }
     }
@@ -903,7 +950,7 @@ mod tests {
         assert_eq!((summary.turns, summary.files_changed), (3, 3));
 
         // one step: only turn 3 is reverted
-        let plan = r.store.plan_undo("s1", 1).unwrap();
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
         assert_eq!(plan.turns, vec![3]);
         assert_eq!(plan.files.len(), 1);
         r.store.apply_undo(&plan, false).unwrap();
@@ -926,7 +973,7 @@ mod tests {
         // the directory the agent created for it is gone too
         assert!(!r.ws.join("sub").exists());
         // nothing left
-        let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        let e = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
         assert!(e.contains("no changes to undo"), "{e}");
         assert_eq!(r.store.list()[0].files_changed, 0);
     }
@@ -960,7 +1007,7 @@ mod tests {
         r.cp.begin_turn();
         r.edit("a.txt", "x", "y").await;
         r.write("new.txt", "n").await;
-        let plan = r.store.plan_undo("s1", 1).unwrap();
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
         let listed: Vec<(String, UndoAction)> = plan
             .files
             .iter()
@@ -979,7 +1026,7 @@ mod tests {
             ]
         );
         assert_eq!(r.read("a.txt"), "y\n");
-        assert_eq!(r.store.plan_undo("s1", 1).unwrap().files.len(), 2);
+        assert_eq!(r.store.plan_undo("s1", 1, &r.ws).unwrap().files.len(), 2);
     }
 
     /// Overwrite turn 1's checkpoint with `entries` (as JSON) and a blob `0` holding
@@ -1048,7 +1095,7 @@ mod tests {
                 json!([]),
             );
             fs::write(r.ws.join("ok.txt"), "keep").unwrap();
-            let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+            let e = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
             assert!(
                 e.contains(want) && e.contains("refusing"),
                 "{path} {blob:?}: {e}"
@@ -1068,10 +1115,10 @@ mod tests {
             json!([{"path": r.ws.join("a"), "existed": true, "blob": null, "mode": null}]),
             json!([]),
         );
-        let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        let e = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
         assert!(e.contains("incomplete"), "{e}");
         craft(&r, json!([]), json!([r.ws.join("../elsewhere")]));
-        let e = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        let e = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
         assert!(e.contains("`..`"), "{e}");
     }
 
@@ -1087,7 +1134,7 @@ mod tests {
                 json!([entry(&r.ws.join("f"), Some("0"), Some(raw))]),
                 json!([]),
             );
-            let plan = r.store.plan_undo("s1", 1).unwrap();
+            let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
             r.store.apply_undo(&plan, false).unwrap();
             let mode = fs::metadata(r.ws.join("f")).unwrap().permissions().mode();
             assert_eq!(mode & 0o7777, 0o755, "{raw:o}");
@@ -1135,7 +1182,7 @@ mod tests {
                 After::Edit => fs::write(r.ws.join("a.txt"), "by hand\n").unwrap(),
                 After::Delete => fs::remove_file(r.ws.join("a.txt")).unwrap(),
             }
-            let plan = r.store.plan_undo("s1", 1).unwrap();
+            let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
             assert_eq!(plan.conflicts().count(), usize::from(conflict));
             if conflict {
                 let e = r.store.apply_undo(&plan, false).unwrap_err().to_string();
@@ -1145,7 +1192,7 @@ mod tests {
                     fs::read_to_string(r.ws.join("a.txt")).ok().as_deref() == Some("by hand\n"),
                     matches!(after, After::Edit)
                 );
-                assert!(r.store.plan_undo("s1", 1).is_ok());
+                assert!(r.store.plan_undo("s1", 1, &r.ws).is_ok());
             }
             r.store.apply_undo(&plan, true).unwrap();
             assert_eq!(r.read("a.txt"), "a0\n");
@@ -1155,7 +1202,7 @@ mod tests {
         r.cp.begin_turn();
         r.write("new.txt", "mine\n").await;
         fs::write(r.ws.join("new.txt"), "edited\n").unwrap();
-        let plan = r.store.plan_undo("s1", 1).unwrap();
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
         assert!(r.store.apply_undo(&plan, false).is_err());
         assert!(r.ws.join("new.txt").exists());
         r.store.apply_undo(&plan, true).unwrap();
@@ -1166,7 +1213,7 @@ mod tests {
         r.edit("a.txt", "a0", "a1").await;
         r.cp.begin_turn();
         r.edit("a.txt", "a1", "a2").await;
-        let plan = r.store.plan_undo("s1", 2).unwrap();
+        let plan = r.store.plan_undo("s1", 2, &r.ws).unwrap();
         assert_eq!(plan.conflicts().count(), 0);
         r.store.apply_undo(&plan, false).unwrap();
         assert_eq!(r.read("a.txt"), "a0\n");
@@ -1179,7 +1226,7 @@ mod tests {
         r.write("keep/new/deeper/f.txt", "1").await;
         r.write("fresh/g.txt", "2").await;
         r.write("fresh/more/h.txt", "3").await;
-        let plan = r.store.plan_undo("s1", 1).unwrap();
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
         assert_eq!(plan.dirs.len(), 4, "{:?}", plan.dirs);
         // somebody puts a file into one of them afterwards
         fs::write(r.ws.join("keep/new/mine.txt"), "x").unwrap();
@@ -1197,7 +1244,7 @@ mod tests {
     #[test]
     fn unknown_session_and_notes() {
         let r = Rig::new(&[]);
-        let e = r.store.plan_undo("nope", 1).unwrap_err().to_string();
+        let e = r.store.plan_undo("nope", 1, &r.ws).unwrap_err().to_string();
         assert!(e.contains("no session `nope`"), "{e}");
         r.env.recorder().note("bash: make");
         let log = fs::read_to_string(r.cp.session_dir().join(LOG_FILE)).unwrap();
@@ -1289,7 +1336,7 @@ mod tests {
         .await
         .unwrap();
 
-        let plan = r.store.plan_undo("s1", 1).unwrap();
+        let plan = r.store.plan_undo("s1", 1, &r.ws).unwrap();
         assert_eq!(plan.files.len(), 4, "{:?}", plan.files);
         assert_eq!(plan.conflicts().count(), 0);
         r.store.apply_undo(&plan, false).unwrap();
@@ -1377,7 +1424,7 @@ mod tests {
             let mut e = entry(&path, Some("0"), Some(0o644));
             e["git"] = json!(git);
             craft(&r, json!([e]), json!([]));
-            match (r.store.plan_undo("s1", 1), want) {
+            match (r.store.plan_undo("s1", 1, &r.ws), want) {
                 (Ok(_), None) => {}
                 (Err(e), Some(w)) => assert!(e.to_string().contains(w), "{path:?}: {e}"),
                 (got, want) => panic!("{path:?} git={git}: {got:?} vs {want:?}"),
@@ -1389,7 +1436,88 @@ mod tests {
         let mut e = entry(&r.ws.join(".git/hooks/pre-commit"), Some("0"), Some(0o755));
         e["git"] = json!(true);
         craft(&r, json!([e]), json!([]));
-        let err = r.store.plan_undo("s1", 1).unwrap_err().to_string();
+        let err = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
         assert!(err.contains("workspace's own .git"), "{err}");
+    }
+
+    fn rewrite_recorded_root(r: &Rig, root: &Path) {
+        let meta = SessionMeta {
+            id: "s1".into(),
+            workspace_root: root.to_path_buf(),
+            started_at: 100,
+            prompt: "do things".into(),
+            model: None,
+        };
+        fs::write(
+            r.cp.session_dir().join(META_FILE),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_recorded_elsewhere_needs_force_and_broad_roots_are_refused() {
+        let r = Rig::new(&[("a.txt", "a0\n")]);
+        r.cp.begin_turn();
+        r.edit("a.txt", "a0", "a1").await;
+        let elsewhere = r._dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+
+        // same workspace, spelled differently: fine
+        let via_dot = r.ws.join(".");
+        assert!(
+            !r.store
+                .plan_undo("s1", 1, &via_dot)
+                .unwrap()
+                .other_workspace
+        );
+        // another directory: planned, flagged, and not applied without force
+        let plan = r.store.plan_undo("s1", 1, &elsewhere).unwrap();
+        assert!(plan.other_workspace);
+        assert_eq!(plan.meta.workspace_root, r.ws);
+        let e = r.store.apply_undo(&plan, false).unwrap_err().to_string();
+        assert!(
+            e.contains(&r.ws.display().to_string()) && e.contains("--force"),
+            "{e}"
+        );
+        assert_eq!(r.read("a.txt"), "a1\n");
+        r.store.apply_undo(&plan, true).unwrap();
+        assert_eq!(r.read("a.txt"), "a0\n");
+
+        // (recorded root, home directory) pairs that must be refused outright
+        let home = r._dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        for (n, (recorded, home)) in [
+            (Path::new("/"), None),
+            (Path::new("/"), Some(home.as_path())),
+            (home.as_path(), Some(home.as_path())),
+            (&home.join("../home"), Some(home.as_path())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            r.cp.begin_turn();
+            r.write(&format!("new{n}.txt"), "x").await;
+            rewrite_recorded_root(&r, recorded);
+            let e = r
+                .store
+                .plan_undo_with_home("s1", 1, recorded, home)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("too broad"), "{recorded:?}: {e}");
+            rewrite_recorded_root(&r, &r.ws);
+        }
+        // a directory below home is a normal workspace
+        let project = home.join("project");
+        fs::create_dir(&project).unwrap();
+        rewrite_recorded_root(&r, &project);
+        let e = r
+            .store
+            .plan_undo_with_home("s1", 1, &project, Some(&home))
+            .map(|_| ());
+        assert!(
+            !matches!(&e, Err(m) if m.to_string().contains("too broad")),
+            "{e:?}"
+        );
     }
 }

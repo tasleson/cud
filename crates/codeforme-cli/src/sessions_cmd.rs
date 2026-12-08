@@ -91,6 +91,12 @@ pub fn format_plan(plan: &UndoPlan) -> String {
         };
         out.push_str(&format!("  {verb}  {}{note}\n", rel.display()));
     }
+    if plan.other_workspace {
+        out.push_str(&format!(
+            "  note: the session recorded the workspace {}, which is not the current directory; --force is required\n",
+            plan.meta.workspace_root.display()
+        ));
+    }
     if !plan.dirs.is_empty() {
         out.push_str(&format!(
             "  and remove {} director{} the agent created, if empty\n",
@@ -116,16 +122,15 @@ pub fn undo_with(
             .map(|m| m.id)
             .context("no session has changes to undo (see `codeforme sessions`)")?,
     };
-    let plan = store.plan_undo(&id, args.steps.unwrap_or(1))?;
-    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let plan = store.plan_undo(&id, args.steps.unwrap_or(1), cwd)?;
     write!(out, "{}", format_plan(&plan))?;
-    if plan.meta.workspace_root != cwd_canon {
-        writeln!(
-            out,
-            "warning: this session ran in {} but you are in {}; files are restored by absolute path",
+    if plan.other_workspace && !args.force {
+        bail!(
+            "this session ran in {} but you are in {}; files are restored by absolute path there. \
+             Nothing was changed. Run `codeforme undo` from that directory, or re-run with --force",
             plan.meta.workspace_root.display(),
-            cwd_canon.display()
-        )?;
+            cwd.display()
+        );
     }
     let conflicts: Vec<String> = plan
         .conflicts()
@@ -292,12 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn warns_when_run_from_another_directory() {
-        let (d, store, _ws) = setup();
+    fn another_directory_needs_force_and_names_the_recorded_workspace() {
+        let (d, store, ws) = setup();
         let mut out = Vec::new();
-        undo_with(&store, &args(true), d.path(), || Ok(true), &mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("warning: this session ran in"), "{text}");
+        let e = undo_with(&store, &args(true), d.path(), || Ok(true), &mut out).unwrap_err();
+        let (e, text) = (e.to_string(), String::from_utf8(out).unwrap());
+        let recorded = ws.display().to_string();
+        assert!(e.contains(&recorded) && e.contains("--force"), "{e}");
+        assert!(
+            text.contains(&format!("recorded the workspace {recorded}")),
+            "{text}"
+        );
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "new");
+        // with --force it goes ahead
+        let mut forced = args(true);
+        forced.force = true;
+        undo_with(&store, &forced, d.path(), || Ok(true), &mut Vec::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
     }
 
     #[test]

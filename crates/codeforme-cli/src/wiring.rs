@@ -454,7 +454,7 @@ mod tests {
 
         // Undo restores the pre-edit content.
         let store = SessionStore::new(&sessions);
-        let plan = store.plan_undo("sess", 1).unwrap();
+        let plan = store.plan_undo("sess", 1, &ws).unwrap();
         assert_eq!(plan.files.len(), 1);
         store.apply_undo(&plan, false).unwrap();
         assert_eq!(

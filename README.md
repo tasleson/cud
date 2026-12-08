@@ -194,8 +194,10 @@ changed). `codeforme undo` restores the files of the most recent session's last
 turn after listing them; `--steps N` goes back N turns, `--session ID` picks a
 session, `--yes` skips the confirmation. Files the agent created are deleted, and
 directories it created are removed again when they are empty. The workspace root
-is stored, so undo works from any directory (it warns when the directory
-differs). The git index is never touched.
+is stored with the session and used to confine every restored path. It is read from
+disk and not trusted: undo run from a different directory than the recorded workspace
+lists the recorded root and refuses without `--force`, and a session that records `/` or
+your home directory itself is refused outright. The git index is never touched.
 
 The checkpoint also records what the agent last wrote to each file. If a file has
 changed since (you edited it, or a shell command did), undo lists it and stops
