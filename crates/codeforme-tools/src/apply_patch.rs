@@ -9,7 +9,7 @@
 //! A hunk is tried at its stated line first, exactly and then ignoring whitespace. Only if
 //! that fails is it searched for within [`MAX_OFFSET_LINES`] of the stated line, and then
 //! it must be the only place it fits: a hunk that fits in several places is refused
-//! rather than guessed. The offset and fuzz used are reported in the tool output.
+//! rather than guessed. The line each hunk was applied at, and any offset and fuzz used, are reported in the tool output.
 //!
 //! Patch text is normalized to `\n` first and files are re-encoded to their own line
 //! ending once on write, so CRLF patches and files compose.
@@ -19,8 +19,8 @@ use crate::fsutil::{atomic_write_with_mode, resolve_for_write};
 use crate::textfile::{MAX_EDIT_BYTES, TextFile};
 use async_trait::async_trait;
 use codeforme_core::{
-    PatchOp, Tool, ToolContext, ToolError, ToolOutput, normalize_patch, parse_options, parse_patch,
-    plural,
+    PatchOp, Tool, ToolContext, ToolError, ToolOutput, created_file_modes, normalize_patch,
+    parse_options, parse_patch, plural,
 };
 use diffy::patch_set::PatchSet;
 use diffy::{Hunk, Line};
@@ -66,7 +66,7 @@ impl Tool for ApplyPatch {
          delete or rename a file that you have not read in this session or that changed on disk since; creating a \
          new file needs no read. Hunks are applied at their stated line numbers; if the context is not there they \
          are searched for within 200 lines and must match in exactly one place (otherwise add more context). Hunks \
-         may differ slightly in whitespace or outer context lines, and the offset and fuzz used are reported. \
+         may differ slightly in whitespace or outer context lines, and the line each hunk went to, with any offset and fuzz used, is reported. \
          All-or-nothing: if any hunk fails to apply, no file is changed. Paths are relative to the workspace root \
          (a/ and b/ prefixes are stripped)."
     }
@@ -89,8 +89,9 @@ impl Tool for ApplyPatch {
                 "patch is larger than {MAX_PATCH_BYTES} bytes"
             )));
         }
+        let modes = created_file_modes(&patch);
         let patch = normalize_patch(&patch).into_owned();
-        let plan = parse_plan(&patch, ctx)?;
+        let plan = parse_plan(&patch, &modes, ctx)?;
         let paths: Vec<PathBuf> = plan.touched().cloned().collect();
         let _guard = self.env.lock(&paths).await;
         let env = self.env.clone();
@@ -114,6 +115,8 @@ struct FileJob {
     action: Action,
     /// Index into the parsed patch set.
     index: usize,
+    /// Permission bits of a file the patch creates (`new file mode`).
+    create_mode: Option<u32>,
 }
 
 struct Plan {
@@ -132,7 +135,7 @@ impl Plan {
     }
 }
 
-fn parse_plan(patch: &str, ctx: &ToolContext) -> Result<Plan, ToolError> {
+fn parse_plan(patch: &str, modes: &[Option<u32>], ctx: &ToolContext) -> Result<Plan, ToolError> {
     let root = &ctx.workspace_root;
     let files = parse_patch(patch, root).map_err(parse_error)?;
     let mut jobs = Vec::new();
@@ -168,6 +171,7 @@ fn parse_plan(patch: &str, ctx: &ToolContext) -> Result<Plan, ToolError> {
             shown,
             action,
             index,
+            create_mode: modes.get(index).copied().flatten(),
         });
     }
     if jobs.is_empty() {
@@ -263,7 +267,7 @@ fn execute(env: &Arc<ToolEnv>, plan: Plan, patch: &str) -> Result<ToolOutput, To
                 (
                     PlannedFile {
                         file: TextFile::from_new(String::new()),
-                        mode: None,
+                        mode: job.create_mode.map(|m| m & MODE_MASK),
                     },
                     job.path.clone(),
                     job.shown.clone(),
@@ -290,7 +294,7 @@ fn execute(env: &Arc<ToolEnv>, plan: Plan, patch: &str) -> Result<ToolOutput, To
                 ToolError::Failed(format!("{}: {why}. No files were changed.", job.shown))
             })?;
             shift += applied.line_delta;
-            notes.extend(applied.note);
+            notes.push(applied.note);
         }
         let result = PlannedFile {
             file: TextFile { body, ..base.file },
@@ -386,8 +390,8 @@ fn push_line(out: &mut String, piece: &str) {
 }
 
 struct HunkApplied {
-    /// Set when the hunk needed an offset, fuzz or whitespace tolerance.
-    note: Option<String>,
+    /// Where the hunk went, and the offset, fuzz or whitespace tolerance it needed.
+    note: String,
     /// Lines the hunk added minus lines it removed.
     line_delta: isize,
 }
@@ -517,17 +521,16 @@ fn apply_hunk(
             })
             .sum();
         let offset = pos as isize - want_at as isize;
-        let note = (offset != 0 || fuzz > 0 || loose).then(|| {
+        let at = pos - skip_l + 1;
+        let note = if offset != 0 || fuzz > 0 || loose {
             let mut how = vec![format!("offset {offset:+}"), format!("fuzz {fuzz}")];
             if loose {
                 how.push("whitespace differences ignored".into());
             }
-            format!(
-                "hunk {number} applied at line {} with {}",
-                pos - skip_l + 1,
-                how.join(", ")
-            )
-        });
+            format!("hunk {number} applied at line {at} with {}", how.join(", "))
+        } else {
+            format!("hunk {number} applied at line {at}")
+        };
         return Ok(HunkApplied { note, line_delta });
     }
     let first = lines
@@ -775,6 +778,12 @@ rename to new/moved.txt
         let patch = "--- a/f\n+++ b/f\n@@ -2,2 +2,5 @@\n l2\n+n1\n+n2\n+n3\n l3\n@@ -8,2 +11,2 @@\n l8\n-l9\n+L9\n";
         let out = apply(&f, patch).await.unwrap();
         assert!(!out.contains("offset"), "{out}");
+        // every hunk says where it went, not only the ones that moved
+        assert!(
+            out.contains("  f: hunk 1 applied at line 2\n")
+                && out.contains("  f: hunk 2 applied at line 11\n"),
+            "{out}"
+        );
         assert_eq!(
             f.read("f"),
             "l1\nl2\nn1\nn2\nn3\nl3\nl4\nl5\nl6\nl7\nl8\nL9\nl10\n"
@@ -1046,6 +1055,42 @@ rename to new/moved.txt
                 assert!(!f.exists("run.sh"));
                 assert_eq!(mode(&f, dest), 0o755, "{patch}");
             }
+        }
+
+        #[tokio::test]
+        async fn created_files_get_the_mode_from_the_patch() {
+            let body =
+                "index 0000000..e69de29\n--- /dev/null\n+++ b/new.sh\n@@ -0,0 +1 @@\n+echo\n";
+            // (header line, expected permission bits)
+            for (header, want) in [
+                ("new file mode 100755", 0o755),
+                ("new file mode 100644", 0o644),
+                ("new file mode 100600", 0o600),
+                ("new file mode 100700", 0o700),
+                ("new file mode 100664", 0o664),
+                ("new file mode 104755", 0o755),
+            ] {
+                let f = Fixture::new(&[]);
+                let patch = format!("diff --git a/new.sh b/new.sh\n{header}\n{body}");
+                apply(&f, &patch).await.unwrap();
+                assert_eq!(f.read("new.sh"), "echo\n");
+                assert_eq!(mode(&f, "new.sh"), want, "{header}");
+            }
+            // without a mode header the default stays
+            let f = Fixture::new(&[]);
+            apply(&f, "--- /dev/null\n+++ b/new.sh\n@@ -0,0 +1 @@\n+echo\n")
+                .await
+                .unwrap();
+            assert_eq!(mode(&f, "new.sh"), 0o644);
+            // an empty file created by a header-only patch too
+            let f = Fixture::new(&[]);
+            apply(
+                &f,
+                "diff --git a/e b/e\nnew file mode 100755\nindex 0000000..e69de29\n",
+            )
+            .await
+            .unwrap();
+            assert_eq!(mode(&f, "e"), 0o755);
         }
 
         /// Writes fail for one path, after another file was already deleted.

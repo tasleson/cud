@@ -14,7 +14,9 @@ pub use agent::{
 };
 pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use message::{ContentBlock, Message, Role, StopReason};
-pub use patch::{PatchFile, PatchOp, normalize_patch, parse_options, parse_patch};
+pub use patch::{
+    PatchFile, PatchOp, created_file_modes, normalize_patch, parse_options, parse_patch,
+};
 pub use provider::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolSpec};
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;

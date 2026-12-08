@@ -71,9 +71,12 @@ agent's file tools; the shell can write it (see "Shell sandbox").
 `apply_patch` tries each hunk at its stated line first (exactly, then ignoring
 whitespace). Only if the context is not there does it search within 200 lines,
 and then the hunk must fit in exactly one place: otherwise the patch fails with
-`hunk N is ambiguous: matches at lines X, Y; add more context`. The offset and
-fuzz used are reported. CRLF patches, CRLF files and `\ No newline at end of
-file` markers are handled, and a renamed file keeps its permissions.
+`hunk N is ambiguous: matches at lines X, Y; add more context`. The output says
+where every hunk went (`hunk 2 applied at line 11`), plus the offset and fuzz when it
+needed any. CRLF patches, CRLF files and `\ No newline at end of file` markers are
+handled, a renamed file keeps its permissions, and a created file gets the mode of a
+`new file mode` header (`100755` is executable; other regular-file modes are masked to
+their permission bits, so `100600` is `0600`).
 
 ## Permissions
 

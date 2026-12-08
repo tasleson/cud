@@ -32,14 +32,83 @@ impl PatchFile {
     }
 }
 
-/// Patches written on Windows (or pasted through tools that add `\r`) carry CRLF; the
-/// parser and the hunk matcher work on `\n` only.
-pub fn normalize_patch(patch: &str) -> Cow<'_, str> {
-    if patch.contains("\r\n") {
-        Cow::Owned(patch.replace("\r\n", "\n"))
-    } else {
-        Cow::Borrowed(patch)
+/// Header lines that carry a file mode in git-style patches.
+const MODE_HEADERS: &[&str] = &[
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+];
+/// `100644` and `100755`: the only regular-file modes the diff parser accepts.
+const MODE_PLAIN: &str = "100644";
+const MODE_EXECUTABLE: &str = "100755";
+/// File type bits of an octal mode, and the value for a regular file.
+const TYPE_MASK: u32 = 0o170_000;
+const TYPE_REGULAR: u32 = 0o100_000;
+const PERMISSION_MASK: u32 = 0o777;
+
+/// A regular-file mode other than `100644`/`100755` (`100600`, `100664`, ...), which the
+/// parser would reject, reduced to the one of those two with the same executable bit.
+fn simplified_mode(mode: &str) -> Option<&'static str> {
+    let value = u32::from_str_radix(mode, 8).ok()?;
+    if mode == MODE_PLAIN || mode == MODE_EXECUTABLE || value & TYPE_MASK != TYPE_REGULAR {
+        return None;
     }
+    Some(if value & 0o111 != 0 {
+        MODE_EXECUTABLE
+    } else {
+        MODE_PLAIN
+    })
+}
+
+/// Patches written on Windows (or pasted through tools that add `\r`) carry CRLF; the
+/// parser and the hunk matcher work on `\n` only. Unusual regular-file modes in git
+/// headers are folded into `100644`/`100755` so that they do not fail the parse; read them
+/// with [`created_file_modes`] before they are lost.
+pub fn normalize_patch(patch: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(patch);
+    if patch.contains("\r\n") {
+        text = Cow::Owned(patch.replace("\r\n", "\n"));
+    }
+    let header_mode = |line: &str| -> Option<(&'static str, &str)> {
+        let prefix = MODE_HEADERS.iter().find(|p| line.starts_with(*p))?;
+        let simple = simplified_mode(line[prefix.len()..].trim())?;
+        Some((simple, *prefix))
+    };
+    if text.lines().any(|l| header_mode(l).is_some()) {
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            match header_mode(line.trim_end_matches('\n')) {
+                Some((simple, prefix)) => {
+                    out.push_str(prefix);
+                    out.push_str(simple);
+                    out.push('\n');
+                }
+                None => out.push_str(line),
+            }
+        }
+        text = Cow::Owned(out);
+    }
+    text
+}
+
+/// The permission bits of the file each `diff --git` block creates (`new file mode`),
+/// in patch order, `None` for blocks that create nothing or a non-regular file. Pass the
+/// patch as received, before [`normalize_patch`].
+pub fn created_file_modes(patch: &str) -> Vec<Option<u32>> {
+    let mut modes: Vec<Option<u32>> = Vec::new();
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            modes.push(None);
+        } else if let Some(mode) = line.strip_prefix("new file mode ")
+            && let Some(slot) = modes.last_mut()
+            && let Ok(value) = u32::from_str_radix(mode.trim(), 8)
+            && value & TYPE_MASK == TYPE_REGULAR
+        {
+            *slot = Some(value & PERMISSION_MASK);
+        }
+    }
+    modes
 }
 
 /// diffy's git mode only recognizes `diff --git` headers, so plain diffs need unidiff mode.
@@ -151,5 +220,42 @@ mod tests {
             assert_eq!(ops(patch).unwrap(), want, "{patch:?}");
         }
         assert!(ops("--- a/x\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n").is_err());
+    }
+
+    #[test]
+    fn unusual_regular_modes_parse_and_are_reported() {
+        let new_file = |mode: &str| {
+            format!(
+                "diff --git a/f b/f\nnew file mode {mode}\nindex 0000000..e69de29\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n"
+            )
+        };
+        // (mode as written, expected permission bits)
+        for (mode, want) in [
+            ("100644", Some(0o644)),
+            ("100755", Some(0o755)),
+            ("100600", Some(0o600)),
+            ("100664", Some(0o664)),
+            ("100700", Some(0o700)),
+            ("104755", Some(0o755)),
+            ("120000", None),
+            ("garbage", None),
+        ] {
+            let patch = new_file(mode);
+            assert_eq!(created_file_modes(&patch), vec![want], "{mode}");
+            if want.is_some() {
+                assert_eq!(
+                    ops(&patch).unwrap(),
+                    vec![PatchOp::Create("f".into())],
+                    "{mode}"
+                );
+            }
+        }
+        // one entry per diff --git block, in order
+        let two = format!(
+            "{}diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+b\n",
+            new_file("100755")
+        );
+        assert_eq!(created_file_modes(&two), vec![Some(0o755), None]);
+        assert!(created_file_modes("--- a/x\n+++ b/x\n").is_empty());
     }
 }
