@@ -117,6 +117,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
     let (json_mode, verbose) = (args.json, args.verbose);
     let mut messages = vec![Message::user_text(&args.prompt)];
     let mut wrote_text = false;
+    let mut in_thinking = false;
     let mut on_event = |event: AgentEvent| {
         if json_mode {
             if let Ok(line) = serde_json::to_string(&event) {
@@ -125,12 +126,27 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
             return;
         }
         match event {
+            AgentEvent::Thinking { text } if verbose => {
+                if !in_thinking {
+                    eprint!("[thinking] ");
+                    in_thinking = true;
+                }
+                eprint!("{text}");
+            }
             AgentEvent::Text { text } => {
+                if in_thinking {
+                    eprintln!();
+                    in_thinking = false;
+                }
                 wrote_text = true;
                 print!("{text}");
                 let _ = std::io::stdout().flush();
             }
             AgentEvent::ToolCall { name, input, .. } => {
+                if in_thinking {
+                    eprintln!();
+                    in_thinking = false;
+                }
                 if wrote_text {
                     println!();
                     wrote_text = false;
@@ -178,6 +194,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
             "session": tracker.session_id(),
             "model": model,
             "usage": total.usage,
+            "estimated": total.usage.estimated,
             "cost_usd": (total.unpriced_requests == 0).then(|| total.cost.as_usd()),
             "unpriced_requests": total.unpriced_requests,
             "today_cost_usd": today.as_ref().filter(|t| t.unpriced_requests == 0).map(|t| t.cost.as_usd()),

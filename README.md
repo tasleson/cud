@@ -76,4 +76,26 @@ output = 0.0
 cache_read = 0.0
 ```
 
-Usage is appended to `$XDG_DATA_HOME/codeforme/usage.jsonl` (UTC dates).
+Usage is appended to `$XDG_DATA_HOME/codeforme/usage.jsonl`. Days (and
+`usage --today`) use your local date; each record also stores an RFC 3339
+timestamp with its UTC offset. Older records without one keep their stored date
+(UTC).
+
+When a request ends without server-reported usage (Ctrl-C, an error, a
+truncated stream, or a server that sends no usage), codeforme records an
+estimate (about 4 characters per token; input is built from the previous
+reported prompt size plus the new messages). Estimates are marked `estimated`
+in the ledger and JSON summary and shown with a `~` in the text summary and
+`usage` table. Reasoning streamed in `reasoning_content`/`reasoning` is shown
+with `--verbose`, counted in estimates, and never sent back to the server.
+
+## Live test
+
+An opt-in test runs one tool-using turn against a real OpenAI-compatible
+server. It is ignored by default and does nothing unless both variables are set:
+
+```
+CODEFORME_LIVE_OPENAI_BASE_URL=http://localhost:1234/v1 \
+CODEFORME_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
+  cargo test -p codeforme-cli --test live_openai -- --ignored --nocapture
+```

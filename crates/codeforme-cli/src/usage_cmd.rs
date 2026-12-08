@@ -1,7 +1,7 @@
 //! `codeforme usage`.
 
 use crate::UsageArgs;
-use crate::report::{usage_header, usage_row};
+use crate::report::{ESTIMATE_NOTE, usage_header, usage_row};
 use anyhow::{Context, Result, anyhow};
 use codeforme_usage::{Ledger, Totals, today};
 
@@ -35,6 +35,9 @@ pub fn usage(args: &UsageArgs) -> Result<()> {
     }
     if rows.len() > 1 {
         println!("{}", usage_row("total", "", &grand));
+    }
+    if grand.usage.estimated {
+        println!("{ESTIMATE_NOTE}");
     }
     Ok(())
 }
