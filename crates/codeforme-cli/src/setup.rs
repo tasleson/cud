@@ -6,7 +6,8 @@ use crate::sessions_cmd::sessions_dir;
 use crate::wiring::{WiringOptions, wire};
 use anyhow::{Context, Result, anyhow, bail};
 use codeforme_core::{
-    Agent, AgentConfig, AgentEvent, CancellationToken, Message, Provider, RunOutcome, ToolContext,
+    Agent, AgentConfig, AgentEvent, CancellationToken, Message, Provider, RunOutcome,
+    SYSTEM_GUIDELINES, ToolContext,
 };
 use codeforme_perm::{Mode, Prompter};
 use codeforme_providers::anthropic::Effort;
@@ -21,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Byte-stable on purpose (no dates, paths or other per-run data) so provider-side prompt
 /// caching keeps hitting.
-pub const SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal, working in the user's workspace. \
+const BASE_SYSTEM_PROMPT: &str = "You are codeforme, a coding agent running in a terminal, working in the user's workspace. \
 Inspect the workspace with tools before answering questions about it. File paths are relative to the workspace root. \
 Be concise and accurate.
 
@@ -36,6 +37,8 @@ that old_string is unique. Prefer edit over write for existing files.
 - write: create a new file or replace a whole file.
 - diff: compare two files, or a file against proposed text.
 - git_status, git_diff, git_log, git_blame: read-only repository inspection; use them instead of git in bash.
+- find_duplicates: find duplicated code blocks, within and across files.
+- scan_secrets: find hard-coded credentials in files, or in the added lines of the uncommitted changes (diff=true).
 - bash: builds, tests and commands that have no dedicated tool. It is time-limited and its file changes cannot be undone, \
 so never use it for searching or editing.
 
@@ -44,6 +47,11 @@ Working rules:
 - Never edit a file you have not read. If a tool says the file changed since you read it, read it again.
 - If a call is refused with \"permission denied\", do not repeat it; explain what you wanted to do or take another approach.
 - Verify your changes (build or run tests) when that is practical, and report what you did briefly.";
+
+/// The full system prompt: the tool guide followed by the code quality guidelines.
+pub fn system_prompt() -> String {
+    format!("{BASE_SYSTEM_PROMPT}\n\n{SYSTEM_GUIDELINES}")
+}
 
 /// Model name reported by the scripted test provider (a priced one, so costs show).
 const MOCK_MODEL: &str = "claude-opus-5-5";
@@ -362,7 +370,7 @@ impl Prepared {
                 choice.model
             ));
         }
-        let mut agent_config = AgentConfig::new(&choice.model, SYSTEM_PROMPT);
+        let mut agent_config = AgentConfig::new(&choice.model, system_prompt());
         if let Some(n) = config.max_iterations {
             agent_config.max_iterations = n;
         }
@@ -561,12 +569,23 @@ mod tests {
             provider,
             w.registry,
             ToolContext::new(&r.ws),
-            AgentConfig::new("claude-opus-5-5", SYSTEM_PROMPT),
+            AgentConfig::new("claude-opus-5-5", system_prompt()),
             UsageTracker::new(id, PricingTable::builtin()),
             w.gate,
         )
         .with_message_sink(Box::new(move |m| sink.append(m)));
         (agent, w.conversation)
+    }
+
+    #[test]
+    fn system_prompt_carries_the_guidelines_and_names_the_quality_tools() {
+        let p = system_prompt();
+        assert!(p.ends_with(SYSTEM_GUIDELINES));
+        for tool in ["find_duplicates", "scan_secrets"] {
+            assert!(p.contains(tool), "{tool}");
+        }
+        // byte-stable, so prompt caching keeps hitting
+        assert_eq!(p, system_prompt());
     }
 
     fn bodies(req: &ChatRequest) -> (String, String) {
@@ -597,7 +616,7 @@ mod tests {
         assert_eq!(loaded, messages, "the stored history is not rewritten");
         let request = |messages: Vec<Message>| ChatRequest {
             model: "claude-opus-5-5".into(),
-            system: SYSTEM_PROMPT.into(),
+            system: system_prompt(),
             messages,
             tools: agent_tools(&r),
             max_tokens: None,
@@ -650,7 +669,7 @@ mod tests {
         assert_eq!(loaded, messages);
         let request = |messages: Vec<Message>, model: &str| ChatRequest {
             model: model.into(),
-            system: SYSTEM_PROMPT.into(),
+            system: system_prompt(),
             messages,
             tools: agent_tools(&r),
             max_tokens: None,
