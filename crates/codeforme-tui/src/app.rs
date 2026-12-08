@@ -28,6 +28,13 @@ const SUMMARY_MAX_CHARS: usize = 100;
 /// How long a permission prompt ignores keys after it opens. The input box takes typing
 /// while a turn runs, so without this a word half typed when the prompt appears would answer it.
 pub const MODAL_KEY_GUARD: Duration = Duration::from_millis(300);
+/// A key typed this recently before a prompt opened means the user is mid-typing.
+const RECENT_TYPING: Duration = Duration::from_millis(150);
+/// The longer guard for a prompt that opened while the user was typing.
+const MODAL_KEY_GUARD_TYPING: Duration = Duration::from_millis(600);
+/// A key dropped by the guard restarts it, but never beyond this long after the prompt opened,
+/// so a held-down key cannot lock the prompt for good.
+const MODAL_KEY_GUARD_MAX: Duration = Duration::from_millis(1000);
 /// Prompts remembered for Up/Down recall.
 const HISTORY_MAX: usize = 200;
 /// Keys of the arguments worth showing in a tool call's summary, in order of preference.
@@ -418,6 +425,10 @@ pub struct App {
     /// The time of the event being handled, and when the open modal appeared.
     now: Instant,
     modal_opened: Instant,
+    /// Keys to a permission prompt are dropped until this time.
+    modal_guard_until: Instant,
+    /// When the last key reached the input box (no modal open).
+    last_typed: Option<Instant>,
     queued: VecDeque<PermissionPrompt>,
     history: Vec<String>,
     /// Position in `history` while recalling, and the text typed before recalling started.
@@ -470,6 +481,8 @@ impl App {
             workspace,
             now: Instant::now(),
             modal_opened: Instant::now(),
+            modal_guard_until: Instant::now(),
+            last_typed: None,
             queued: VecDeque::new(),
             history: Vec::new(),
             recall: None,
@@ -663,7 +676,7 @@ impl App {
                 match self.modal {
                     None => {
                         self.modal = Some(Modal::Permission { prompt, scroll: 0 });
-                        self.modal_opened = self.now;
+                        self.start_key_guard();
                         self.modal_view.set(ViewMetrics::default());
                     }
                     Some(_) => self.queued.push_back(prompt),
@@ -735,8 +748,32 @@ impl App {
             .queued
             .pop_front()
             .map(|prompt| Modal::Permission { prompt, scroll: 0 });
-        self.modal_opened = self.now;
+        self.start_key_guard();
         self.modal_view.set(ViewMetrics::default());
+    }
+
+    /// A modal just opened: ignore keys for a while, longer when the user was typing.
+    fn start_key_guard(&mut self) {
+        let typing = self
+            .last_typed
+            .is_some_and(|t| self.now.saturating_duration_since(t) < RECENT_TYPING);
+        self.modal_opened = self.now;
+        self.modal_guard_until = self.now
+            + if typing {
+                MODAL_KEY_GUARD_TYPING
+            } else {
+                MODAL_KEY_GUARD
+            };
+    }
+
+    /// Whether keys to the open permission prompt are being dropped at `now`.
+    pub fn key_guard_active_at(&self, now: Instant) -> bool {
+        matches!(self.modal, Some(Modal::Permission { .. })) && now < self.modal_guard_until
+    }
+
+    /// [`App::key_guard_active_at`] for the current time, for drawing.
+    pub fn key_guard_active(&self) -> bool {
+        self.key_guard_active_at(Instant::now())
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
@@ -791,6 +828,12 @@ impl App {
         if self.modal.is_some() {
             return self.on_modal_key(key);
         }
+        // Sending the prompt is not typing ahead: the question it provokes may come at once.
+        let sends = key.code == KeyCode::Enter
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        self.last_typed = if sends { None } else { Some(self.now) };
         match key.code {
             KeyCode::PageUp => self.scroll_up(self.page()),
             KeyCode::PageDown => self.scroll_down(self.page()),
@@ -854,9 +897,11 @@ impl App {
         {
             return Vec::new();
         }
-        let guarded = matches!(self.modal, Some(Modal::Permission { .. }))
-            && self.now.saturating_duration_since(self.modal_opened) < MODAL_KEY_GUARD;
-        if guarded {
+        if self.key_guard_active_at(self.now) {
+            // still typing: wait for the keys to stop, within limits
+            self.modal_guard_until = self
+                .modal_guard_until
+                .max((self.now + MODAL_KEY_GUARD).min(self.modal_opened + MODAL_KEY_GUARD_MAX));
             return Vec::new();
         }
         let scroll = match &mut self.modal {
@@ -1106,7 +1151,7 @@ mod tests {
 
     /// Pretend the open modal appeared long ago, past the key guard.
     fn settle(app: &mut App) {
-        app.modal_opened = Instant::now().checked_sub(MODAL_KEY_GUARD * 2).unwrap();
+        app.modal_guard_until = Instant::now().checked_sub(MODAL_KEY_GUARD).unwrap();
     }
 
     fn type_text(app: &mut App, text: &str) {
@@ -1444,7 +1489,7 @@ mod tests {
             assert_eq!(!fx.is_empty(), answered, "{ms}ms {modifiers:?}");
             assert_eq!(app.modal.is_none(), answered, "{ms}ms {modifiers:?}");
         }
-        // the next queued question gets its own guard
+        // the next queued question gets its own guard (and the dropped key restarts it)
         let mut app = app();
         app.update_at(Event::Permission(prompt(1, None)), t0);
         app.update_at(Event::Permission(prompt(2, None)), t0);
@@ -1454,7 +1499,7 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !app.update_at(key(KeyCode::Char('y')), at(2 * guard))
+            !app.update_at(key(KeyCode::Char('y')), at(2 * guard + 50))
                 .is_empty()
         );
         // Ctrl-C still cancels inside the guard
@@ -1465,6 +1510,76 @@ mod tests {
             at(1),
         );
         assert!(app.modal.is_none());
+    }
+
+    /// (ms the user last typed before the prompt opened, if at all; keys sent to the prompt
+    /// as (ms after it opened, char); whether the last one answered it and whether the hint
+    /// was showing just before it)
+    type GuardCase = (Option<u64>, Vec<(u64, char)>, bool, bool);
+
+    #[test]
+    fn key_guard_extends_while_the_user_is_typing() {
+        let guard = MODAL_KEY_GUARD.as_millis() as u64;
+        let typing = MODAL_KEY_GUARD_TYPING.as_millis() as u64;
+        let max = MODAL_KEY_GUARD_MAX.as_millis() as u64;
+        let cases: [GuardCase; 8] = [
+            // no typing: the plain guard
+            (None, vec![(guard - 1, 'y')], false, true),
+            (None, vec![(guard, 'y')], true, false),
+            // typed long before: plain guard
+            (Some(400), vec![(guard, 'y')], true, false),
+            // typed just before the prompt: the longer guard
+            (Some(100), vec![(guard + 10, 'y')], false, true),
+            (Some(100), vec![(typing, 'y')], true, false),
+            // a dropped key restarts the guard from itself
+            (
+                None,
+                vec![(guard - 50, 'x'), (guard + 40, 'y')],
+                false,
+                true,
+            ),
+            (
+                None,
+                vec![(guard - 50, 'x'), (2 * guard - 50, 'y')],
+                true,
+                false,
+            ),
+            // but not past the cap: keys every 200ms cannot hold it forever
+            (
+                None,
+                (0..=max / 200).map(|i| (i * 200, 'y')).collect(),
+                true,
+                false,
+            ),
+        ];
+        for (typed_before, keys, answered, hint) in cases {
+            let t0 = Instant::now() + Duration::from_secs(10);
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            let mut app = app();
+            if let Some(ms) = typed_before {
+                app.update_at(key(KeyCode::Char('a')), t0 - Duration::from_millis(ms));
+            }
+            app.update_at(Event::Permission(prompt(7, None)), t0);
+            let (last, rest) = keys.split_last().unwrap();
+            for &(ms, c) in rest {
+                app.update_at(key(KeyCode::Char(c)), at(ms));
+            }
+            assert_eq!(app.key_guard_active_at(at(last.0)), hint, "{keys:?}");
+            let fx = app.update_at(key(KeyCode::Char(last.1)), at(last.0));
+            assert_eq!(!fx.is_empty(), answered, "{typed_before:?} {keys:?}");
+        }
+    }
+
+    /// Sending the prompt right before the question opens is not typing ahead.
+    #[test]
+    fn sending_the_prompt_does_not_lengthen_the_key_guard() {
+        let t0 = Instant::now() + Duration::from_secs(10);
+        let mut app = app();
+        app.update_at(key(KeyCode::Char('g')), t0 - Duration::from_millis(60));
+        app.update_at(key(KeyCode::Enter), t0 - Duration::from_millis(50));
+        app.update_at(Event::Permission(prompt(1, None)), t0);
+        let later = t0 + MODAL_KEY_GUARD;
+        assert!(!app.key_guard_active_at(later));
     }
 
     #[test]

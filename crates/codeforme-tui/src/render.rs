@@ -41,6 +41,8 @@ const INPUT_MAX_ROWS: u16 = 8;
 const STATUS_MAX_ROWS: usize = 3;
 const TOOL_RESULT_MAX_LINES: usize = 20;
 const MODAL_MAX_WIDTH: u16 = 84;
+/// Shown in place of the key list while a permission prompt is still ignoring keys.
+const KEYS_GUARDED_HINT: &str = " keys enabled in a moment ";
 const SEPARATOR: &str = " \u{2502} ";
 pub const INPUT_TITLE: &str = " Enter sends | Alt+Enter newline | /help ";
 pub const PLACEHOLDER: &str = "Ask codeforme to work on this directory...";
@@ -472,7 +474,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Some(Modal::Permission { prompt, scroll }) => {
             let width = modal_text_width(area);
             let title = format!(" Allow {}? ", sanitize(&prompt.tool));
-            let keys = if prompt.always.is_some() {
+            let keys = if app.key_guard_active() {
+                KEYS_GUARDED_HINT
+            } else if prompt.always.is_some() {
                 " y yes | n no | a always | Esc deny | arrows scroll "
             } else {
                 " y yes | n no | Esc deny | arrows scroll "
@@ -922,15 +926,36 @@ mod tests {
     #[test]
     fn permission_modal() {
         let mut app = conversation();
+        // opened long ago: the key guard is over and the key list shows
+        let opened = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        app.update_at(
+            Event::Permission(PermissionPrompt {
+                id: 1,
+                tool: "bash".into(),
+                summary: "bash: cargo test --workspace".into(),
+                preview: Some("- old line\n+ new line".into()),
+                always: Some("`bash` commands starting with `cargo test`".into()),
+            }),
+            opened,
+        );
+        assert!(matches!(app.modal, Some(Modal::Permission { .. })));
+        assert_snapshot("permission", &screen(&app));
+    }
+
+    /// While the prompt ignores keys it says so, in place of the key list.
+    #[test]
+    fn permission_modal_explains_the_key_guard() {
+        let mut app = app();
         app.update(Event::Permission(PermissionPrompt {
             id: 1,
             tool: "bash".into(),
-            summary: "bash: cargo test --workspace".into(),
-            preview: Some("- old line\n+ new line".into()),
-            always: Some("`bash` commands starting with `cargo test`".into()),
+            summary: "bash: ls".into(),
+            preview: None,
+            always: None,
         }));
-        assert!(matches!(app.modal, Some(Modal::Permission { .. })));
-        assert_snapshot("permission", &screen(&app));
+        let s = screen(&app);
+        assert!(s.contains("keys enabled in a moment"), "{s}");
+        assert!(!s.contains("y yes"), "{s}");
     }
 
     #[test]

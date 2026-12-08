@@ -249,7 +249,9 @@ lose its prompt cache for it, so after `/model`, `/effort` or `/provider` a warn
 that the next request rebuilds the cache and costs more. A permission question opens a
 modal: `y` yes, `n` no, `a` always (the exact rule it would add is shown), Esc deny,
 arrows and PageUp/PageDown scroll. Keys are ignored for the first 300 ms after it
-opens, so text typed while a turn ran cannot answer it, and Ctrl/Alt chords never do.
+opens (600 ms if you were typing just before), and a dropped key restarts the wait for
+up to a second, so text typed while a turn ran cannot answer it; the key list is
+replaced by "keys enabled in a moment" meanwhile. Ctrl/Alt chords never answer.
 Long preview lines wrap, and a "N more lines below" row shows while part of the body
 is out of view. Cancelling the turn closes it. Warnings that `run` prints to stderr
 (for example that a shell command changed `.git/hooks`) appear in the transcript.
