@@ -16,11 +16,15 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Lines moved by one turn of the mouse wheel.
 pub const WHEEL_LINES: usize = 3;
 /// Most characters of a tool call's one-line summary.
 const SUMMARY_MAX_CHARS: usize = 100;
+/// How long a permission prompt ignores keys after it opens. The input box takes typing
+/// while a turn runs, so without this a word half typed when the prompt appears would answer it.
+pub const MODAL_KEY_GUARD: Duration = Duration::from_millis(300);
 /// Prompts remembered for Up/Down recall.
 const HISTORY_MAX: usize = 200;
 /// Keys of the arguments worth showing in a tool call's summary, in order of preference.
@@ -404,6 +408,9 @@ pub struct App {
     pub scroll_top: Option<usize>,
     pub view: Cell<ViewMetrics>,
     workspace: PathBuf,
+    /// The time of the event being handled, and when the open modal appeared.
+    now: Instant,
+    modal_opened: Instant,
     queued: VecDeque<PermissionPrompt>,
     history: Vec<String>,
     /// Position in `history` while recalling, and the text typed before recalling started.
@@ -452,6 +459,8 @@ impl App {
             scroll_top: None,
             view: Cell::new(ViewMetrics::default()),
             workspace,
+            now: Instant::now(),
+            modal_opened: Instant::now(),
             queued: VecDeque::new(),
             history: Vec::new(),
             recall: None,
@@ -583,6 +592,13 @@ impl App {
 
     /// Apply one event; the returned effects are for the caller to carry out, in order.
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        self.update_at(event, Instant::now())
+    }
+
+    /// [`App::update`] with the time of the event given, so the key guard can be tested
+    /// without sleeping.
+    pub fn update_at(&mut self, event: Event, now: Instant) -> Vec<Effect> {
+        self.now = now;
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Key(_) => Vec::new(),
@@ -618,7 +634,10 @@ impl App {
             }
             Event::Permission(prompt) => {
                 match self.modal {
-                    None => self.modal = Some(Modal::Permission { prompt, scroll: 0 }),
+                    None => {
+                        self.modal = Some(Modal::Permission { prompt, scroll: 0 });
+                        self.modal_opened = self.now;
+                    }
                     Some(_) => self.queued.push_back(prompt),
                 }
                 Vec::new()
@@ -639,6 +658,7 @@ impl App {
                             preview,
                             scroll: 0,
                         });
+                        self.modal_opened = self.now;
                     }
                     Ok(_) => {}
                     Err(e) => self.push_notice(NoticeLevel::Error, e),
@@ -686,6 +706,7 @@ impl App {
             .queued
             .pop_front()
             .map(|prompt| Modal::Permission { prompt, scroll: 0 });
+        self.modal_opened = self.now;
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
@@ -796,6 +817,18 @@ impl App {
     }
 
     fn on_modal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        // Ctrl-C and Ctrl-D were handled before; other Ctrl/Alt chords are never an answer.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Vec::new();
+        }
+        let guarded = matches!(self.modal, Some(Modal::Permission { .. }))
+            && self.now.saturating_duration_since(self.modal_opened) < MODAL_KEY_GUARD;
+        if guarded {
+            return Vec::new();
+        }
         let scroll = match &mut self.modal {
             Some(Modal::Permission { scroll, .. } | Modal::Undo { scroll, .. }) => scroll,
             None => return Vec::new(),
@@ -1034,6 +1067,11 @@ mod tests {
 
     fn ctrl_key(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    /// Pretend the open modal appeared long ago, past the key guard.
+    fn settle(app: &mut App) {
+        app.modal_opened = Instant::now().checked_sub(MODAL_KEY_GUARD * 2).unwrap();
     }
 
     fn type_text(app: &mut App, text: &str) {
@@ -1290,6 +1328,7 @@ mod tests {
                 always.then_some("`edit` on files under `src/`"),
             )));
             assert!(app.modal.is_some());
+            settle(&mut app);
             let fx = app.update(key(code));
             match want {
                 Some(answer) => {
@@ -1312,6 +1351,7 @@ mod tests {
     fn permission_modal_takes_the_keys_and_scrolls() {
         let mut app = app();
         app.update(Event::Permission(prompt(1, None)));
+        settle(&mut app);
         // typing goes nowhere while the modal is open
         type_text(&mut app, "zzz");
         assert_eq!(app.input_text(), "");
@@ -1339,6 +1379,57 @@ mod tests {
         assert!(
             matches!(&app.modal, Some(Modal::Permission { prompt, scroll: 0 }) if prompt.id == 2)
         );
+    }
+
+    /// Keys typed as the prompt pops up must not answer it; Ctrl/Alt chords never do.
+    #[test]
+    fn permission_modal_ignores_type_ahead_and_modified_keys() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let guard = MODAL_KEY_GUARD.as_millis() as u64;
+        // (key time after opening in ms, modifiers, answered)
+        let cases = [
+            (0, KeyModifiers::NONE, false),
+            (guard - 1, KeyModifiers::NONE, false),
+            (guard, KeyModifiers::NONE, true),
+            (guard + 500, KeyModifiers::NONE, true),
+            (guard + 500, KeyModifiers::CONTROL, false),
+            (guard + 500, KeyModifiers::ALT, false),
+            (
+                guard + 500,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                false,
+            ),
+        ];
+        for (ms, modifiers, answered) in cases {
+            let mut app = app();
+            app.update_at(Event::Permission(prompt(7, None)), t0);
+            let ev = Event::Key(KeyEvent::new(KeyCode::Char('y'), modifiers));
+            let fx = app.update_at(ev, at(ms));
+            assert_eq!(!fx.is_empty(), answered, "{ms}ms {modifiers:?}");
+            assert_eq!(app.modal.is_none(), answered, "{ms}ms {modifiers:?}");
+        }
+        // the next queued question gets its own guard
+        let mut app = app();
+        app.update_at(Event::Permission(prompt(1, None)), t0);
+        app.update_at(Event::Permission(prompt(2, None)), t0);
+        app.update_at(key(KeyCode::Char('n')), at(guard));
+        assert!(
+            app.update_at(key(KeyCode::Char('y')), at(guard + 10))
+                .is_empty()
+        );
+        assert!(
+            !app.update_at(key(KeyCode::Char('y')), at(2 * guard))
+                .is_empty()
+        );
+        // Ctrl-C still cancels inside the guard
+        let mut app = self::app();
+        app.update_at(Event::Permission(prompt(1, None)), t0);
+        app.update_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            at(1),
+        );
+        assert!(app.modal.is_none());
     }
 
     #[test]

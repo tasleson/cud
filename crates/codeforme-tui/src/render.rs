@@ -686,8 +686,10 @@ mod tests {
             always: None,
         }));
         assert!(screen(&app).contains("+ line 0"));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
         for _ in 0..30 {
-            app.update(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+            let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            app.update_at(down, later);
         }
         let s = screen(&app);
         assert!(s.contains("+ line 39") && !s.contains("+ line 0\n"), "{s}");

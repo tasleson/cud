@@ -96,6 +96,11 @@ impl Tui {
         self.screen.lock().unwrap().screen().contents()
     }
 
+    /// Wait out the permission prompt's key guard so the next key is taken as an answer.
+    fn after_key_guard(&self) {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).unwrap();
         self.writer.flush().unwrap();
@@ -286,6 +291,7 @@ fn permission_modal_is_answered_with_a_key() {
         !ws.join("made.txt").exists(),
         "nothing is written before the answer"
     );
+    tui.after_key_guard();
     tui.send(b"y");
     tui.wait_for("all done", Duration::from_secs(10));
     assert_eq!(
@@ -306,6 +312,7 @@ fn esc_denies_and_ctrl_c_closes_the_modal() {
     tui.send(b"make a file\r");
     tui.wait_for("Allow write?", Duration::from_secs(10));
     // Esc alone is also the start of escape sequences; give the terminal a moment to tell
+    tui.after_key_guard();
     tui.send(b"\x1b");
     tui.wait_for("all done", Duration::from_secs(10));
     assert!(!ws.join("made.txt").exists(), "denied");
@@ -348,6 +355,7 @@ fn slash_commands_help_effort_undo_and_clear() {
     // a turn that writes a file, approved with y
     tui.send(b"make a file\r");
     tui.wait_for("Allow write?", Duration::from_secs(10));
+    tui.after_key_guard();
     tui.send(b"y");
     tui.wait_for("all done", Duration::from_secs(10));
     assert!(ws.join("made.txt").exists());
