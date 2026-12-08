@@ -730,6 +730,7 @@ mod tests {
                 model: "claude-opus-5-5".into(),
                 usage,
                 cost: PricingTable::builtin().cost("claude-opus-5-5", &usage),
+                kind: Default::default(),
             },
         })
     }

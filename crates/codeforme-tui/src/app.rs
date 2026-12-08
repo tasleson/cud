@@ -1996,6 +1996,7 @@ mod tests {
                 model: "claude-opus-5-5".into(),
                 usage: usage(),
                 cost: None,
+                kind: Default::default(),
             },
         }));
         assert_eq!(app.status.run.requests, 1);
@@ -2027,6 +2028,7 @@ mod tests {
                     model: "claude-opus-5-5".into(),
                     usage,
                     cost,
+                    kind: Default::default(),
                 },
             }));
         };

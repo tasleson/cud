@@ -1,7 +1,7 @@
 //! Persistent usage ledger: one JSON object per line under the XDG data dir.
 
 use crate::cost::{Cost, TokenUsage};
-use crate::tracker::RequestRecord;
+use crate::tracker::{RequestKind, RequestRecord};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +40,10 @@ pub struct LedgerEntry {
     pub usage: TokenUsage,
     /// `None` when the model had no known price.
     pub cost: Option<Cost>,
+    /// What the request was for. Absent (a chat request) in older records, and readers
+    /// that predate it ignore the field.
+    #[serde(default, skip_serializing_if = "RequestKind::is_chat")]
+    pub kind: RequestKind,
 }
 
 /// RFC 3339 with the local UTC offset, e.g. `2026-12-07T18:04:30-06:00`.
@@ -70,6 +74,7 @@ impl LedgerEntry {
             model: record.model.clone(),
             usage: record.usage,
             cost: record.cost,
+            kind: record.kind,
         }
     }
 }
@@ -182,6 +187,20 @@ impl Ledger {
         Ok(out)
     }
 
+    /// Totals of the compaction requests per date (see [`RequestKind::Compaction`]); they
+    /// are also part of the totals above.
+    pub fn compaction_totals(&self) -> Result<BTreeMap<String, Totals>, LedgerError> {
+        let mut days: BTreeMap<String, Totals> = BTreeMap::new();
+        for e in self
+            .read_all()?
+            .into_iter()
+            .filter(|e| e.kind == RequestKind::Compaction)
+        {
+            days.entry(e.date.clone()).or_default().add(&e);
+        }
+        Ok(days)
+    }
+
     pub fn today_total(&self) -> Result<Totals, LedgerError> {
         Ok(self.daily_totals()?.remove(&today()).unwrap_or_default())
     }
@@ -204,6 +223,7 @@ mod tests {
                 ..Default::default()
             },
             cost: cost.map(Cost),
+            kind: RequestKind::Chat,
         }
     }
 
@@ -237,12 +257,41 @@ mod tests {
     }
 
     #[test]
+    fn compaction_requests_are_tagged_and_counted_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Ledger::at(dir.path().join("u.jsonl"));
+        l.append(&entry("2026-01-01", "a", 10, Some(100))).unwrap();
+        l.append(&LedgerEntry {
+            kind: RequestKind::Compaction,
+            ..entry("2026-01-01", "a", 4, Some(40))
+        })
+        .unwrap();
+        // a chat entry has no `kind` on disk, a compaction one says so
+        let text = fs::read_to_string(l.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("kind"), "{}", lines[0]);
+        assert!(lines[1].contains(r#""kind":"compaction""#), "{}", lines[1]);
+        // everything is in the ordinary totals, and the compaction part is also known
+        let all = &l.daily_totals().unwrap()["2026-01-01"];
+        assert_eq!(
+            (all.requests, all.usage.output, all.cost),
+            (2, 14, Cost(140))
+        );
+        let c = &l.compaction_totals().unwrap()["2026-01-01"];
+        assert_eq!((c.requests, c.usage.output, c.cost), (1, 4, Cost(40)));
+        let back = l.read_all().unwrap();
+        assert_eq!(back[1].kind, RequestKind::Compaction);
+        assert_eq!(back[0].kind, RequestKind::Chat);
+    }
+
+    #[test]
     fn new_entries_carry_local_date_and_offset_timestamp() {
         let record = RequestRecord {
             provider: "p".into(),
             model: "m".into(),
             usage: TokenUsage::default(),
             cost: None,
+            kind: RequestKind::Chat,
         };
         let e = LedgerEntry::now("s", &record);
         let time = e.time.unwrap();

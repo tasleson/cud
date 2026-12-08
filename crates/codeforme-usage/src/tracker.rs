@@ -3,8 +3,26 @@
 use crate::cost::{Cost, TokenUsage};
 use crate::ledger::{Ledger, LedgerEntry};
 use crate::pricing::PricingTable;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// What a model request was for. Compaction summaries are billed like any request but are
+/// not part of the conversation, so they are kept apart in the ledger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    /// A turn of the conversation.
+    #[default]
+    Chat,
+    /// The request that summarizes older turns (`/compact` or automatic compaction).
+    Compaction,
+}
+
+impl RequestKind {
+    pub fn is_chat(&self) -> bool {
+        *self == RequestKind::Chat
+    }
+}
 
 /// One completed model request.
 #[derive(Debug, Clone, Serialize)]
@@ -14,6 +32,9 @@ pub struct RequestRecord {
     pub usage: TokenUsage,
     /// `None` when the model has no known price.
     pub cost: Option<Cost>,
+    /// Left out of the JSON for an ordinary request.
+    #[serde(skip_serializing_if = "RequestKind::is_chat")]
+    pub kind: RequestKind,
 }
 
 /// Aggregate for one model within a session.
@@ -99,14 +120,27 @@ impl UsageTracker {
         self.pricing.get(model).is_some()
     }
 
-    /// Record a finished request and return its record.
+    /// Record a finished request of the conversation and return its record.
     pub fn record(&mut self, provider: &str, model: &str, usage: TokenUsage) -> RequestRecord {
+        self.record_kind(provider, model, usage, RequestKind::Chat)
+    }
+
+    /// Record a finished request of the given kind. Every kind counts towards the totals
+    /// and the budget.
+    pub fn record_kind(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: TokenUsage,
+        kind: RequestKind,
+    ) -> RequestRecord {
         let cost = self.pricing.cost(model, &usage);
         let record = RequestRecord {
             provider: provider.into(),
             model: model.into(),
             usage,
             cost,
+            kind,
         };
         self.by_model
             .entry(model.into())
@@ -190,6 +224,23 @@ mod tests {
             // the totals are this tracker's own
             assert_eq!(t.total().requests, 1);
         }
+    }
+
+    #[test]
+    fn compaction_requests_count_towards_totals_and_budget() {
+        let mut t = tracker(Some(1.0));
+        let r = t.record_kind("a", "claude-opus-5-5", out(50_000), RequestKind::Compaction);
+        assert_eq!(r.kind, RequestKind::Compaction);
+        assert_eq!(t.total().requests, 1);
+        assert!(t.budget_exceeded());
+        // chat is the default, and is left out of the JSON
+        let chat = t.record("a", "claude-opus-5-5", out(1));
+        assert!(!serde_json::to_string(&chat).unwrap().contains("kind"));
+        assert!(
+            serde_json::to_string(&r)
+                .unwrap()
+                .contains(r#""kind":"compaction""#)
+        );
     }
 
     #[test]

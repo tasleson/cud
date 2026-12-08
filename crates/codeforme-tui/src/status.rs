@@ -187,6 +187,7 @@ mod tests {
             model: model.into(),
             usage,
             cost: status.pricing().cost(model, &usage),
+            kind: Default::default(),
         }
     }
 
