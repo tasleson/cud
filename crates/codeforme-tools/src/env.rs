@@ -82,6 +82,8 @@ pub type NoticeSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct ToolEnv {
     reads: Mutex<HashMap<PathBuf, FileStamp>>,
+    /// Files the edit tools wrote this session, for tools that report on what changed.
+    written: Mutex<BTreeSet<PathBuf>>,
     /// Weak, so a path's lock disappears once nobody holds or awaits it and the map
     /// cannot grow with every path ever touched.
     locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
@@ -98,6 +100,7 @@ impl ToolEnv {
     pub fn with_notices(recorder: Arc<dyn Recorder>, notices: Option<NoticeSink>) -> Arc<ToolEnv> {
         Arc::new(ToolEnv {
             reads: Mutex::default(),
+            written: Mutex::default(),
             locks: Mutex::default(),
             recorder,
             notices,
@@ -132,6 +135,11 @@ impl ToolEnv {
     /// Remember that the agent has seen `path` in the given state.
     pub fn record_read(&self, path: &Path, stamp: FileStamp) {
         self.reads.lock().unwrap().insert(path.to_path_buf(), stamp);
+    }
+
+    /// The files written through [`Self::commit`] so far, in path order.
+    pub fn written_files(&self) -> Vec<PathBuf> {
+        self.written.lock().unwrap().iter().cloned().collect()
     }
 
     /// Fail unless the agent has read `path` and it is unchanged since. `shown` is the
@@ -228,6 +236,7 @@ impl ToolEnv {
         atomic_write_with_mode(path, bytes, mode)
             .map_err(|e| ToolError::Failed(format!("cannot write {shown}: {e}")))?;
         self.recorder.after_write(path, bytes);
+        self.written.lock().unwrap().insert(path.to_path_buf());
         let stamp = FileStamp::of(path)
             .map_err(|e| ToolError::Failed(format!("cannot stat {shown}: {e}")))?;
         self.record_read(path, stamp);
@@ -259,6 +268,7 @@ mod tests {
         // our own write refreshes the stamp
         env.commit(&p, b"three", "f").unwrap();
         env.check_fresh(&p, "f").unwrap();
+        assert_eq!(env.written_files(), [p]);
     }
 
     #[tokio::test]

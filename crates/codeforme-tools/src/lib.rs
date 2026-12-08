@@ -28,6 +28,7 @@ mod process;
 mod read_file;
 mod sandbox;
 mod scan_secrets;
+mod scrub;
 mod secrets;
 mod session;
 mod spell_check;
