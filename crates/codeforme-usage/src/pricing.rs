@@ -61,15 +61,26 @@ impl ModelPrice {
     }
 }
 
+/// One `[models."id"]` table of the built-in data: a price plus optional model facts.
+#[derive(Debug, Clone, Deserialize)]
+struct ModelEntry {
+    #[serde(flatten)]
+    price: ModelPrice,
+    /// Maximum prompt size in tokens.
+    #[serde(default)]
+    context_window: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PricingFile {
     #[serde(default)]
-    models: BTreeMap<String, ModelPrice>,
+    models: BTreeMap<String, ModelEntry>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PricingTable {
     models: BTreeMap<String, ModelPrice>,
+    context_windows: BTreeMap<String, u64>,
 }
 
 impl PricingTable {
@@ -79,9 +90,26 @@ impl PricingTable {
 
     pub fn from_toml(text: &str) -> Result<PricingTable, PricingError> {
         let file: PricingFile = toml::from_str(text)?;
-        Ok(PricingTable {
-            models: file.models,
-        })
+        let mut table = PricingTable::default();
+        for (name, entry) in file.models {
+            if let Some(w) = entry.context_window {
+                table.context_windows.insert(name.clone(), w);
+            }
+            table.models.insert(name, entry.price);
+        }
+        Ok(table)
+    }
+
+    /// Add or replace context window sizes in tokens (user config overrides). A size of
+    /// zero is meaningless and ignored.
+    pub fn extend_context_windows(&mut self, windows: impl IntoIterator<Item = (String, u64)>) {
+        self.context_windows
+            .extend(windows.into_iter().filter(|(_, w)| *w > 0));
+    }
+
+    /// The model's context window in tokens, when known.
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.context_windows.get(model).copied()
     }
 
     /// Add or replace prices (user config overrides).
@@ -191,6 +219,40 @@ mod tests {
     #[test]
     fn builtin_has_only_seeded_models() {
         assert_eq!(PricingTable::builtin().len(), 4);
+    }
+
+    #[test]
+    fn context_windows_are_builtin_for_claude_and_overridable() {
+        let mut t = PricingTable::builtin();
+        for m in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert_eq!(t.context_window(m), Some(1_000_000), "{m}");
+        }
+        assert_eq!(t.context_window("qwen3-coder"), None);
+        t.extend_context_windows([
+            ("qwen3-coder".to_string(), 262_144),
+            ("claude-opus-5-5".to_string(), 200_000),
+            ("zero".to_string(), 0),
+        ]);
+        assert_eq!(t.context_window("qwen3-coder"), Some(262_144));
+        assert_eq!(t.context_window("claude-opus-5-5"), Some(200_000));
+        assert_eq!(t.context_window("zero"), None);
+        // a price override leaves the window alone
+        t.extend([(
+            "claude-sonnet-5-5".to_string(),
+            ModelPrice {
+                input: 1.0,
+                output: 1.0,
+                cache_read: 1.0,
+                cache_write_5m: None,
+                cache_write_1h: None,
+            },
+        )]);
+        assert_eq!(t.context_window("claude-sonnet-5-5"), Some(1_000_000));
     }
 
     #[test]

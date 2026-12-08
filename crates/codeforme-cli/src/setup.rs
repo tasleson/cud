@@ -11,7 +11,7 @@ use codeforme_core::{
 use codeforme_perm::{Mode, Prompter};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tools::{ConversationWriter, SessionMeta, SessionStore, user_turn};
-use codeforme_usage::{Cost, Ledger, PricingTable, UsageTracker};
+use codeforme_usage::{Cost, Ledger, UsageTracker};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -211,8 +211,7 @@ impl Prepared {
         first_prompt: &str,
     ) -> Result<Session> {
         let Prepared { previous, choice } = self;
-        let mut pricing = PricingTable::builtin();
-        pricing.extend(config.pricing.clone());
+        let pricing = config.pricing_table();
         let budget = options.budget.or(config.budget_usd);
         if let Some(b) = budget.filter(|b| !b.is_finite() || *b < 0.0) {
             bail!("budget must be a non-negative number of USD, got {b}");
@@ -338,7 +337,7 @@ mod tests {
     use codeforme_providers::anthropic::{self, AnthropicConfig};
     use codeforme_providers::openai_compat::{self, OpenAiCompatConfig};
     use codeforme_tools::{Checkpoints, SandboxMode};
-    use codeforme_usage::TokenUsage;
+    use codeforme_usage::{PricingTable, TokenUsage};
 
     fn usage() -> TokenUsage {
         TokenUsage {

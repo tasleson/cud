@@ -5,7 +5,7 @@ use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
 use codeforme_tools::SandboxMode;
-use codeforme_usage::ModelPrice;
+use codeforme_usage::{ModelPrice, PricingTable};
 use directories::ProjectDirs;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -38,6 +38,14 @@ pub struct ProviderEntry {
     pub max_tokens_param: Option<String>,
 }
 
+/// `[models."id"]`: facts about a model that the built-in data lacks or gets wrong.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntry {
+    /// Maximum prompt size in tokens; enables the context meter in the TUI.
+    pub context_window: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -62,6 +70,9 @@ pub struct Config {
     /// Price overrides, USD per MTok, keyed by model id.
     #[serde(default)]
     pub pricing: BTreeMap<String, ModelPrice>,
+    /// Model facts such as the context window, keyed by model id.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelEntry>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -91,6 +102,18 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Config> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// The built-in prices and context windows with this config's overrides applied.
+    pub fn pricing_table(&self) -> PricingTable {
+        let mut table = PricingTable::builtin();
+        table.extend(self.pricing.clone());
+        table.extend_context_windows(
+            self.models
+                .iter()
+                .filter_map(|(m, e)| Some((m.clone(), e.context_window?))),
+        );
+        table
     }
 
     pub fn effort(&self) -> Result<Option<Effort>> {
@@ -227,6 +250,29 @@ cache_read = 0.0
         assert_eq!(c.effort().unwrap(), Some(Effort::Xhigh));
         assert_eq!(c.providers.len(), 2);
         assert_eq!(c.pricing["llama-3.3-70b"].output, 0.79);
+    }
+
+    #[test]
+    fn model_context_window_overrides_the_builtin_data() {
+        let c = Config::parse(
+            r#"
+            [models."qwen3-coder"]
+            context_window = 262144
+            [models."claude-opus-5-5"]
+            context_window = 200000
+            "#,
+        )
+        .unwrap();
+        let t = c.pricing_table();
+        assert_eq!(t.context_window("qwen3-coder"), Some(262_144));
+        assert_eq!(t.context_window("claude-opus-5-5"), Some(200_000));
+        assert_eq!(t.context_window("claude-sonnet-5-5"), Some(1_000_000));
+        assert!(t.get("claude-opus-5-5").is_some(), "prices stay");
+        assert!(Config::parse("[models.x]\nbogus = 1").is_err());
+        assert_eq!(
+            Config::default().pricing_table().context_window("nope"),
+            None
+        );
     }
 
     #[test]

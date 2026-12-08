@@ -2,23 +2,28 @@
 # Cache writes are derived: 1.25x input for the 5 minute TTL, 2.0x for 1 hour.
 # Only models with verified prices belong here; everything else is "unknown"
 # and can be added through the user config ([pricing."model-id"]).
+# `context_window` (tokens) is optional; models without one show token counts only.
 
 [models."claude-opus-5-5"]
 input = 4.0
 output = 20.0
 cache_read = 0.20
+context_window = 1000000
 
 [models."claude-sonnet-5-5"]
 input = 2.0
 output = 10.0
 cache_read = 0.10
+context_window = 1000000
 
 [models."claude-haiku-5-5"]
 input = 0.10
 output = 0.50
 cache_read = 0.01
+context_window = 1000000
 
 [models."claude-fable-5-2"]
 input = 8.0
 output = 40.0
 cache_read = 0.20
+context_window = 1000000

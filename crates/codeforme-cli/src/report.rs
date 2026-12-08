@@ -1,21 +1,9 @@
 //! Human-readable usage reporting.
 
-use codeforme_usage::{Cost, ModelTotals, Totals};
+use codeforme_usage::{ModelTotals, Totals, cost_label, count, count_est};
 use std::fmt::Write;
 
 pub const UNKNOWN_COST_HINT: &str = "cost: unknown (add pricing to config)";
-
-fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
 
 /// Explains the `~` marker on this run's figures (and the usage table's).
 pub const ESTIMATE_NOTE: &str = "~ = estimated (about 4 characters per token): a request was interrupted or failed, or the server reported no usage";
@@ -25,21 +13,6 @@ pub const TODAY_ESTIMATE_NOTE: &str = "~ = today's total includes estimated reco
 
 /// Shown in place of a today figure that cannot be priced but contains estimates.
 const TODAY_UNKNOWN_ESTIMATED: &str = "unknown (includes estimates)";
-
-/// `count` with a `~` prefix for estimated figures.
-fn count_est(n: u64, estimated: bool) -> String {
-    format!("{}{}", if estimated { "~" } else { "" }, count(n))
-}
-
-/// `$x`, with a note when some requests could not be priced; `~` when estimated.
-pub fn cost_label(cost: Cost, unpriced: u64, requests: u64, estimated: bool) -> String {
-    let tilde = if estimated { "~" } else { "" };
-    match (unpriced, requests) {
-        (0, _) => format!("{tilde}{cost}"),
-        (u, r) if u >= r => "unknown".into(),
-        (u, _) => format!("{tilde}{cost} + {u} unpriced"),
-    }
-}
 
 /// Two-line summary of one run, plus today's total when known.
 pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
@@ -110,19 +83,7 @@ pub fn usage_header() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codeforme_usage::TokenUsage;
-
-    #[test]
-    fn count_table() {
-        for (n, want) in [
-            (0, "0"),
-            (999, "999"),
-            (1000, "1,000"),
-            (1234567, "1,234,567"),
-        ] {
-            assert_eq!(count(n), want);
-        }
-    }
+    use codeforme_usage::{Cost, TokenUsage};
 
     #[test]
     fn summary_known_and_unknown_cost() {
@@ -155,8 +116,6 @@ mod tests {
         };
         let s = run_summary(&unknown, None);
         assert!(s.contains("cost: unknown (add pricing to config)"), "{s}");
-        assert_eq!(cost_label(Cost(1), 1, 3, false), "$0.0000 + 1 unpriced");
-        assert_eq!(cost_label(Cost(1), 0, 3, true), "~$0.0000");
 
         let est = TokenUsage {
             input: 7,
