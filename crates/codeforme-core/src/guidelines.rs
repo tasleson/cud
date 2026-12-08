@@ -2,10 +2,15 @@
 //! review step. [`SYSTEM_GUIDELINES`] is sent with every request, so it stays short;
 //! [`REVIEW_CHECKLIST`] is the longer form a reviewer works through item by item.
 
+/// The system prompt section is sent with every request; keep it under this many bytes.
+#[cfg(test)]
+const MAX_SYSTEM_GUIDELINES_BYTES: usize = 1500;
+
 /// Short form for the system prompt. Byte-stable, so provider-side prompt caching keeps
 /// hitting.
 pub const SYSTEM_GUIDELINES: &str = "Code quality guidelines, apply them to every change you make:
-- DRY: reuse existing helpers; do not copy code. Run find_duplicates after larger changes.
+- DRY: reuse existing helpers; do not copy code. After adding or moving a lot of code, run find_duplicates on the changed directory and merge \
+repeats.
 - KISS: pick the simplest design that works; avoid needless abstraction and cleverness.
 - YAGNI: build only what was asked, with no speculative options or hooks.
 - Rust API guidelines (when writing Rust): follow naming conventions, implement common traits, \
@@ -13,8 +18,8 @@ return Result with informative errors, avoid unwrap in library code, keep unsafe
 - Secure coding (OWASP): validate input at trust boundaries; never build shell commands, SQL or paths \
 from untrusted text; keep secrets out of source and logs; confine file access to the intended \
 directory; do not deserialize untrusted data into arbitrary types; use vetted crypto, never invent your own.
-- Before finishing a change, use scan_secrets with diff=true to check for leaked credentials, \
-and the other quality tools when they are relevant.";
+- In a git repository, run scan_secrets with diff=true before finishing a change that touches \
+config, credentials or auth code, and fix what it reports.";
 
 /// Longer form for a review of a diff. Every item is a question a reviewer can answer
 /// yes or no for the changed code.
@@ -84,7 +89,7 @@ mod tests {
     #[test]
     fn system_guidelines_stay_short() {
         assert!(
-            SYSTEM_GUIDELINES.len() < 1500,
+            SYSTEM_GUIDELINES.len() < MAX_SYSTEM_GUIDELINES_BYTES,
             "{}",
             SYSTEM_GUIDELINES.len()
         );
