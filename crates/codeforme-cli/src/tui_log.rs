@@ -26,11 +26,14 @@ pub fn open(dir: &Path, max_bytes: u64) -> io::Result<File> {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > max_bytes) {
         std::fs::rename(&path, dir.join(ROTATED_LOG_FILE))?;
     }
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(PRIVATE_FILE_MODE)
-        .open(path)
+        .open(path)?;
+    // a log that already existed keeps its old mode otherwise
+    file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -53,6 +56,11 @@ mod tests {
         open(&dir, MAX_LOG_BYTES).unwrap();
         assert_eq!(mode(&dir), PRIVATE_DIR_MODE);
         assert_eq!(mode(&dir.join(TUI_LOG_FILE)), PRIVATE_FILE_MODE);
+        // so is an existing, more open log
+        let log = dir.join(TUI_LOG_FILE);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open(&dir, MAX_LOG_BYTES).unwrap();
+        assert_eq!(mode(&log), PRIVATE_FILE_MODE);
     }
 
     /// (size of the log before, cap, log kept, older log kept as .1)
