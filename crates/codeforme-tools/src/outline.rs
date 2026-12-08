@@ -60,8 +60,9 @@ impl Tool for Outline {
     fn description(&self) -> &str {
         "Show the structure of source files with tree-sitter: functions, methods, structs, classes, \
          enums, traits, interfaces, impls, modules, constants, type aliases and macros, nested the way \
-         they are in the file. One line per definition, indented by nesting: `start-end kind signature`, \
-         where the signature is the declaration up to its body. Use it to find your way around a file \
+         they are in the file. One line per definition, indented by nesting: `start-end signature`, \
+         where the signature is the declaration up to its body, starting with its own keyword (`fn`, \
+         `def`, `struct`, `const`, `type`) where the language has one. Use it to find your way around a file \
          before reading it, then read_file with offset and limit. Supports Rust, Python, JavaScript, \
          TypeScript (and TSX), Go, C and C++ by file extension; other files are reported as unsupported. \
          Takes one `path` or several in `paths` (at most 20); a directory is refused, use find_symbol \
@@ -161,11 +162,10 @@ fn outline_files(
 
 fn definition_line(d: &Definition) -> String {
     format!(
-        "{}{}-{} {} {}\n",
+        "{}{}-{} {}\n",
         "  ".repeat(d.depth),
         d.line,
         d.end_line,
-        d.kind.label(),
         d.signature
     )
 }
@@ -196,38 +196,30 @@ mod tests {
         (
             "a.rs",
             "pub struct A;\nimpl A {\n    pub fn go(&self) {}\n}\n",
-            "  3-3 method pub fn go(&self)",
+            "  3-3 pub fn go(&self)",
         ),
         (
             "a.py",
             "class A:\n    def go(self):\n        pass\n",
-            "  2-3 method def go(self):",
+            "  2-3 def go(self):",
         ),
-        ("a.js", "class A {\n  go() {}\n}\n", "  2-2 method go()"),
+        ("a.js", "class A {\n  go() {}\n}\n", "  2-2 go()"),
         (
             "a.ts",
             "interface A {\n  go(): void;\n}\n",
-            "  2-2 method go(): void",
+            "  2-2 go(): void",
         ),
-        (
-            "a.tsx",
-            "const A = () => <b/>;\n",
-            "1-1 function const A = () =>",
-        ),
+        ("a.tsx", "const A = () => <b/>;\n", "1-1 const A = () =>"),
         (
             "a.go",
             "type A struct{}\nfunc (a A) Go() {}\n",
-            "2-2 method func (a A) Go()",
+            "2-2 func (a A) Go()",
         ),
-        (
-            "a.c",
-            "int go(void) { return 0; }\n",
-            "1-1 function int go(void)",
-        ),
+        ("a.c", "int go(void) { return 0; }\n", "1-1 int go(void)"),
         (
             "a.cpp",
             "class A {\n  void go() {}\n};\n",
-            "  2-2 method void go()",
+            "  2-2 void go()",
         ),
     ];
 
@@ -247,11 +239,11 @@ mod tests {
         let f = Fixture::new(&[("a.rs", "fn a() {}\n"), ("b.py", "def b():\n    pass\n")]);
         let out = run(&f, json!({"paths": ["a.rs", "b.py"]})).await.unwrap();
         assert!(
-            out.contains("a.rs (Rust, 1 line, 1 definition)\n1-1 function fn a()\n"),
+            out.contains("a.rs (Rust, 1 line, 1 definition)\n1-1 fn a()\n"),
             "{out}"
         );
         assert!(
-            out.contains("b.py (Python, 2 lines, 1 definition)\n1-2 function def b():\n"),
+            out.contains("b.py (Python, 2 lines, 1 definition)\n1-2 def b():\n"),
             "{out}"
         );
         let out = run(&f, json!({"path": "a.rs", "paths": ["b.py"]}))
@@ -270,7 +262,7 @@ mod tests {
             out.contains("syntax errors, the outline may be incomplete"),
             "{out}"
         );
-        assert!(out.contains("1-1 function fn ok()"), "{out}");
+        assert!(out.contains("1-1 fn ok()"), "{out}");
     }
 
     #[tokio::test]
@@ -308,7 +300,7 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("notes.md: unsupported language\n"), "{out}");
-        assert!(out.contains("1-1 function fn a()"), "{out}");
+        assert!(out.contains("1-1 fn a()"), "{out}");
     }
 
     #[tokio::test]
@@ -318,7 +310,11 @@ mod tests {
         let out = run(&f, json!({"path": "m.rs", "max_results": 3}))
             .await
             .unwrap();
-        assert_eq!(out.matches("function fn").count(), 3, "{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.contains(" fn f")).count(),
+            3,
+            "{out}"
+        );
         assert!(
             out.contains("[7 more definitions in m.rs not shown; raise max_results]"),
             "{out}"

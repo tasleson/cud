@@ -248,36 +248,84 @@ fn receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
 }
 
 /// The declaration up to its body, whitespace collapsed to single spaces. Without a body,
-/// the first line.
+/// the first line. It starts with the keyword that declares it where the language has one
+/// (`fn`, `def`, `const`, `type`), so a tool can show it as it is.
 fn signature(node: Node<'_>, source: &[u8]) -> String {
-    let (start, end, has_body) = declaration_span(node);
-    let decl = String::from_utf8_lossy(&source[start..end]);
-    let decl = if has_body {
+    let span = declaration_span(node);
+    let decl = String::from_utf8_lossy(&source[span.start..span.end]);
+    let decl = if span.has_body {
         decl.as_ref()
     } else {
         decl.lines().next().unwrap_or("")
     };
-    let one_line = decl.split_whitespace().collect::<Vec<_>>().join(" ");
+    let keyword = span.keyword.map_or_else(String::new, |(s, e)| {
+        String::from_utf8_lossy(&source[s..e]).into_owned()
+    });
+    let one_line = format!("{keyword} {decl}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     codeforme_core::clip(one_line.trim_end_matches('{').trim_end(), SIGNATURE_CHARS)
 }
 
-/// Byte range of the declaration before the body, and whether there is a body.
-fn declaration_span(node: Node<'_>) -> (usize, usize, bool) {
-    let (start, body) = if VALUE_KINDS.contains(&node.kind()) {
+/// Where a signature comes from in the source.
+struct Span {
+    /// The keyword of a declaration that names several things, when it is not part of
+    /// `start..end`: the `const` of `const a = 1, f = () => 1` for `f`.
+    keyword: Option<(usize, usize)>,
+    start: usize,
+    end: usize,
+    has_body: bool,
+}
+
+/// The byte range of the declaration before the body, and whether there is a body.
+fn declaration_span(node: Node<'_>) -> Span {
+    let mut keyword = None;
+    let mut start = node.start_byte();
+    let mut body = node.child_by_field_name("body");
+    // one name in the declaration, and not a parenthesised group of them
+    let alone = |decl: Node<'_>| {
+        decl.named_child_count() == 1
+            && !(0..decl.child_count()).any(|i| decl.child(i).is_some_and(|c| c.kind() == "("))
+    };
+    if VALUE_KINDS.contains(&node.kind()) {
         // `const f = (a) => ...`: the keyword belongs to the declaration around it
-        let decl = node
-            .parent()
-            .filter(|p| matches!(p.kind(), "lexical_declaration" | "variable_declaration"));
-        let body = node
+        body = node
             .child_by_field_name("value")
             .and_then(|v| v.child_by_field_name("body"));
-        (decl.unwrap_or(node).start_byte(), body)
-    } else {
-        (node.start_byte(), node.child_by_field_name("body"))
-    };
+        if let Some(decl) = node
+            .parent()
+            .filter(|p| matches!(p.kind(), "lexical_declaration" | "variable_declaration"))
+        {
+            if alone(decl) {
+                start = decl.start_byte();
+            } else {
+                keyword = decl.child(0).map(|k| (k.start_byte(), k.end_byte()));
+            }
+        }
+    } else if matches!(node.kind(), "type_spec" | "type_alias" | "const_spec") {
+        // Go: `type S struct {..}` and `const K = 1`, unless they are in a group
+        if let Some(decl) = node
+            .parent()
+            .filter(|p| matches!(p.kind(), "type_declaration" | "const_declaration"))
+            && alone(decl)
+        {
+            start = decl.start_byte();
+        }
+    }
     match body {
-        Some(b) => (start, b.start_byte().max(start), true),
-        None => (start, node.end_byte(), false),
+        Some(b) => Span {
+            keyword,
+            start,
+            end: b.start_byte().max(start),
+            has_body: true,
+        },
+        None => Span {
+            keyword,
+            start,
+            end: node.end_byte(),
+            has_body: false,
+        },
     }
 }
 
@@ -355,7 +403,7 @@ mod tests {
         Case {
             label: "javascript",
             ext: "js",
-            source: "function a(x) { const cb = () => 1; return x; }\nconst b = (y) => {\n  return y;\n};\nconst plain = 5;\nclass K extends Base {\n  m() {}\n  handler = () => {};\n  static s() {}\n}\nexport default function () {}\n",
+            source: "function a(x) { const cb = () => 1; return x; }\nconst b = (y) => {\n  return y;\n};\nconst plain = 5;\nclass K extends Base {\n  m() {}\n  handler = () => {};\n  static s() {}\n}\nexport default function () {}\nconst p = 1, g = (a) => a, h = 2;\nlet x = () => 1, y = 2;\n",
             expect: &[
                 "function a [] 1-1: function a(x)",
                 "function b [] 2-4: const b = (y) =>",
@@ -363,6 +411,8 @@ mod tests {
                 "  method m [K] 7-7: m()",
                 "  method handler [K] 8-8: handler = () =>",
                 "  method s [K] 9-9: static s()",
+                "function g [] 12-12: const g = (a) =>",
+                "function x [] 13-13: let x = () =>",
             ],
         },
         Case {
@@ -394,16 +444,17 @@ mod tests {
         Case {
             label: "go",
             ext: "go",
-            source: "package main\n\ntype S struct { a int }\ntype I interface { M() }\ntype Alias = int\ntype Named int\nconst K = 1\nfunc F(a int) int { return a }\nfunc (s *S) Run() {}\nfunc (g Gen[T]) Get() {}\n",
+            source: "package main\n\ntype S struct { a int }\ntype I interface { M() }\ntype Alias = int\ntype Named int\nconst K = 1\nconst (\n\tG = 2\n)\nfunc F(a int) int { return a }\nfunc (s *S) Run() {}\nfunc (g Gen[T]) Get() {}\n",
             expect: &[
-                "struct S [] 3-3: S struct { a int }",
-                "interface I [] 4-4: I interface { M() }",
-                "type Alias [] 5-5: Alias = int",
-                "type Named [] 6-6: Named int",
-                "const K [] 7-7: K = 1",
-                "function F [] 8-8: func F(a int) int",
-                "method Run [S] 9-9: func (s *S) Run()",
-                "method Get [Gen] 10-10: func (g Gen[T]) Get()",
+                "struct S [] 3-3: type S struct { a int }",
+                "interface I [] 4-4: type I interface { M() }",
+                "type Alias [] 5-5: type Alias = int",
+                "type Named [] 6-6: type Named int",
+                "const K [] 7-7: const K = 1",
+                "const G [] 9-9: G = 2",
+                "function F [] 11-11: func F(a int) int",
+                "method Run [S] 12-12: func (s *S) Run()",
+                "method Get [Gen] 13-13: func (g Gen[T]) Get()",
             ],
         },
         Case {

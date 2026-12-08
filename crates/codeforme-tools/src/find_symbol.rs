@@ -140,7 +140,7 @@ impl Tool for FindSymbol {
          name, case-sensitive) or `substring` (anywhere in the name, case-insensitive); `ignore_case` \
          overrides the case rule. `kind` narrows to one of function, method, struct, class, enum, trait, \
          interface, impl, module, const, type, macro. Output is one line per definition, best match \
-         first: `path:line kind name (in scope) signature`. Supports Rust, Python, JavaScript, \
+         first: `path:line signature  [in scope]`, the signature being the declaration up to its body. Supports Rust, Python, JavaScript, \
          TypeScript (and TSX), Go, C and C++ by file extension. Respects .gitignore. Runs in-process."
     }
 
@@ -219,16 +219,8 @@ fn render(hits: &[Hit], files: usize, limit: usize) -> String {
         let scope = d
             .scope
             .as_ref()
-            .map_or(String::new(), |s| format!(" (in {s})"));
-        let _ = writeln!(
-            out,
-            "{}:{} {} {}{scope} {}",
-            h.path,
-            d.line,
-            d.kind.label(),
-            d.name,
-            d.signature
-        );
+            .map_or(String::new(), |s| format!("  [in {s}]"));
+        let _ = writeln!(out, "{}:{} {}{scope}", h.path, d.line, d.signature);
     }
     if hits.len() > limit {
         let _ = writeln!(
@@ -254,42 +246,38 @@ mod tests {
         (
             "a.rs",
             "pub fn target(a: u8) {}\n",
-            "a.rs:1 function target pub fn target(a: u8)",
+            "a.rs:1 pub fn target(a: u8)",
         ),
         (
             "a.py",
             "class K:\n    def target(self): pass\n",
-            "a.py:2 method target (in K) def target(self):",
+            "a.py:2 def target(self):  [in K]",
         ),
         (
             "a.js",
             "const target = () => 1;\n",
-            "a.js:1 function target const target = () =>",
+            "a.js:1 const target = () =>",
         ),
-        (
-            "a.ts",
-            "interface target {}\n",
-            "a.ts:1 interface target interface target",
-        ),
+        ("a.ts", "interface target {}\n", "a.ts:1 interface target"),
         (
             "a.tsx",
             "function target() { return <a/>; }\n",
-            "a.tsx:1 function target function target()",
+            "a.tsx:1 function target()",
         ),
         (
             "a.go",
             "func (s S) target() {}\n",
-            "a.go:1 method target (in S) func (s S) target()",
+            "a.go:1 func (s S) target()  [in S]",
         ),
         (
             "a.c",
             "int target(void) { return 1; }\n",
-            "a.c:1 function target int target(void)",
+            "a.c:1 int target(void)",
         ),
         (
             "a.cpp",
             "namespace n { struct target { int a; }; }\n",
-            "a.cpp:1 struct target (in n) struct target",
+            "a.cpp:1 struct target  [in n]",
         ),
     ];
 
@@ -324,14 +312,8 @@ mod tests {
     async fn exact_is_case_sensitive_and_ignores_uses_and_ignored_files() {
         let out = run(&fixture(), json!({"name": "parse"})).await.unwrap();
         assert!(out.contains("2 definitions found"), "{out}");
-        assert!(
-            out.contains("src/a.rs:1 function parse fn parse()"),
-            "{out}"
-        );
-        assert!(
-            out.contains("src/b.py:1 function parse def parse():"),
-            "{out}"
-        );
+        assert!(out.contains("src/a.rs:1 fn parse()\n"), "{out}");
+        assert!(out.contains("src/b.py:1 def parse():\n"), "{out}");
         assert!(
             !out.contains("ignored/") && !out.contains("Parse "),
             "{out}"
@@ -350,12 +332,19 @@ mod tests {
         let order: Vec<&str> = out
             .lines()
             .skip(1)
-            .filter(|l| l.contains(':'))
-            .map(|l| l.split_whitespace().nth(2).unwrap())
+            .filter(|l| l.starts_with("src/"))
+            .map(|l| l.split_once(' ').unwrap().1)
             .collect();
         assert_eq!(
             order,
-            ["parse", "parse", "Parse", "parse_all", "Parser", "Reparse"]
+            [
+                "fn parse()",
+                "def parse():",
+                "class Parse:",
+                "fn parse_all()",
+                "fn Parser()",
+                "struct Reparse;"
+            ]
         );
     }
 
@@ -366,7 +355,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            out.contains("function parse") && out.contains("class Parse"),
+            out.contains("fn parse()") && out.contains("class Parse:"),
             "{out}"
         );
         let out = run(
@@ -388,7 +377,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            out.contains("1 definition found") && out.contains("class Parse"),
+            out.contains("1 definition found") && out.contains("class Parse:"),
             "{out}"
         );
         let out = run(&f, json!({"name": "parse", "path": "src/b.py"}))
