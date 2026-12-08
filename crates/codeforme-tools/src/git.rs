@@ -954,6 +954,112 @@ pub(crate) fn added_lines(
     Ok((out, repo.vis.note()))
 }
 
+// ---- changed files, for the review step ----
+
+/// What to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeScope<'a> {
+    /// The work tree (staged, unstaged and untracked files) against HEAD.
+    WorkTree,
+    /// The tree of revision `from` against the tree of `to`.
+    Between { from: &'a str, to: &'a str },
+}
+
+/// A file a change touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    /// Workspace-relative, `/`-separated.
+    pub path: String,
+    /// `A`dded (also untracked), `M`odified, `D`eleted or `R`enamed.
+    pub status: char,
+}
+
+/// The files `scope` changes within the workspace, sorted by path. Paths that permission
+/// rules deny (`ctx.path_filter`) are left out. This reads no file contents.
+pub fn changed_files(
+    ctx: &ToolContext,
+    scope: ChangeScope<'_>,
+) -> Result<Vec<ChangedFile>, ToolError> {
+    use gix::status::index_worktree::iter::Summary;
+    let repo = Repo::open(ctx)?;
+    let mut found: BTreeMap<String, char> = BTreeMap::new();
+    match scope {
+        ChangeScope::Between { from, to } => {
+            let (old, new) = (repo.rev_tree_files(from)?, repo.rev_tree_files(to)?);
+            for p in old.keys().chain(new.keys()) {
+                if in_scope(p, &repo.prefix) && old.get(p) != new.get(p) {
+                    let status = match (old.contains_key(p), new.contains_key(p)) {
+                        (false, _) => 'A',
+                        (_, false) => 'D',
+                        _ => 'M',
+                    };
+                    found.insert(p.clone(), status);
+                }
+            }
+        }
+        ChangeScope::WorkTree => {
+            let platform = repo
+                .repo
+                .status(gix::progress::Discard)
+                .map_err(|e| git_err("cannot compute status", e))?
+                .untracked_files(gix::status::UntrackedFiles::Files);
+            let patterns: Vec<gix::bstr::BString> = (!repo.prefix.is_empty())
+                .then(|| gix::bstr::BString::from(repo.prefix.as_str()))
+                .into_iter()
+                .collect();
+            let iter = platform
+                .into_iter(patterns)
+                .map_err(|e| git_err("cannot compute status", e))?;
+            for item in iter {
+                match item.map_err(|e| git_err("status failed", e))? {
+                    gix::status::Item::TreeIndex(change) => {
+                        use gix::diff::index::ChangeRef as C;
+                        let status = match &change {
+                            C::Addition { .. } => 'A',
+                            C::Deletion { .. } => 'D',
+                            C::Modification { .. } => 'M',
+                            C::Rewrite { .. } => 'R',
+                        };
+                        found
+                            .entry(change.location().to_str_lossy().into_owned())
+                            .or_insert(status);
+                    }
+                    gix::status::Item::IndexWorktree(item) => {
+                        let status = match item.summary() {
+                            Some(Summary::Added | Summary::IntentToAdd) => 'A',
+                            Some(Summary::Removed) => 'D',
+                            Some(Summary::Modified | Summary::TypeChange | Summary::Conflict) => {
+                                'M'
+                            }
+                            Some(Summary::Renamed | Summary::Copied) => 'R',
+                            None => continue,
+                        };
+                        found
+                            .entry(item.rela_path().to_str_lossy().into_owned())
+                            .or_insert(status);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found
+        .into_iter()
+        .filter(|(p, _)| !repo.hide(p))
+        .map(|(p, status)| ChangedFile {
+            path: workspace_relative(&repo.prefix, &p),
+            status,
+        })
+        .collect())
+}
+
+/// `path` (repository-relative) relative to the workspace's own directory `prefix`.
+fn workspace_relative(prefix: &str, path: &str) -> String {
+    path.strip_prefix(prefix)
+        .and_then(|r| r.strip_prefix('/'))
+        .unwrap_or(path)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,6 +1340,77 @@ mod tests {
         t.fx.write("y.txt", b"y\n");
         assert_eq!(added(&t, None), ["x.txt:2:x2", "y.txt:1:y"]);
         assert_eq!(added(&t, Some("y.txt")), ["y.txt:1:y"]);
+    }
+
+    #[test]
+    fn changed_files_for_the_work_tree_and_for_revisions() {
+        let (t, c1, c2) = two_commit_repo();
+        let names = |scope| -> Vec<(String, char)> {
+            changed_files(&t.fx.ctx(), scope)
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.path, f.status))
+                .collect()
+        };
+        let (c1, c2) = (c1.to_string(), c2.to_string());
+        assert_eq!(
+            names(ChangeScope::Between { from: &c1, to: &c2 }),
+            [
+                ("a.txt".into(), 'M'),
+                ("c.txt".into(), 'A'),
+                ("gone.txt".into(), 'D')
+            ]
+        );
+        assert_eq!(
+            names(ChangeScope::Between {
+                from: "HEAD~1",
+                to: "HEAD"
+            }),
+            names(ChangeScope::Between { from: &c1, to: &c2 })
+        );
+        assert!(
+            names(ChangeScope::Between {
+                from: "HEAD",
+                to: "HEAD"
+            })
+            .is_empty()
+        );
+        let e = changed_files(
+            &t.fx.ctx(),
+            ChangeScope::Between {
+                from: "nope",
+                to: "HEAD",
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("cannot resolve `nope`"), "{e}");
+        // a clean tree has no changes; edits, new and removed files show up
+        assert!(names(ChangeScope::WorkTree).is_empty());
+        t.fx.write("a.txt", b"edited\n");
+        t.fx.write("new/n.txt", b"n\n");
+        std::fs::remove_file(t.fx.root().join("c.txt")).unwrap();
+        assert_eq!(
+            names(ChangeScope::WorkTree),
+            [
+                ("a.txt".into(), 'M'),
+                ("c.txt".into(), 'D'),
+                ("new/n.txt".into(), 'A')
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_files_hide_denied_paths() {
+        let (mut t, _, _) = two_commit_repo();
+        t.fx.write("secret/k.txt", b"k\n");
+        t.fx.write("a.txt", b"edited\n");
+        t.fx.deny(&["secret/**"]);
+        let files = changed_files(&t.fx.ctx(), ChangeScope::WorkTree).unwrap();
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["a.txt"]
+        );
     }
 
     #[tokio::test]
