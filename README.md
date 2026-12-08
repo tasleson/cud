@@ -204,8 +204,9 @@ session, `--yes` skips the confirmation. Files the agent created are deleted, an
 directories it created are removed again when they are empty. The workspace root
 is stored with the session and used to confine every restored path. It is read from
 disk and not trusted: undo run from a different directory than the recorded workspace
-lists the recorded root and refuses without `--force`, and a session that records `/` or
-your home directory itself is refused outright. The git index is never touched.
+lists the recorded root and refuses without `--force`, and a session that records `/`, your
+home directory or a parent of it, or a hidden directory directly in it (`~/.ssh`) is
+refused outright. The git index is never touched.
 
 The checkpoint also records what the agent last wrote to each file. If a file has
 changed since (you edited it, or a shell command did), undo lists it and stops

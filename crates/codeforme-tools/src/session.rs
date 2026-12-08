@@ -553,11 +553,22 @@ impl SessionStore {
             ))
         })?;
         let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
-        if root.parent().is_none() || home.as_ref() == Some(&root) {
+        let too_broad = root.parent().is_none()
+            || home.as_ref().is_some_and(|h| {
+                // the home directory itself or something above it, or a dot directory
+                // directly in it (`~/.ssh`, `~/.config`), where nobody keeps a project
+                h.starts_with(&root)
+                    || (root.parent() == Some(h.as_path())
+                        && root
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            });
+        if too_broad {
             return Err(SessionError::Msg(format!(
                 "session `{id}` records {} as its workspace, which is too broad to undo in \
-                 (the file system root or your home directory itself); the session metadata is \
-                 damaged or was not written by an agent run. Refusing to undo anything",
+                 (the file system root, your home directory or a parent of it, or a hidden \
+                 directory directly in it); the session metadata is damaged or was not \
+                 written by an agent run. Refusing to undo anything",
                 root.display()
             )));
         }
@@ -1507,11 +1518,16 @@ mod tests {
         // (recorded root, home directory) pairs that must be refused outright
         let home = r._dir.path().join("home");
         fs::create_dir(&home).unwrap();
+        fs::create_dir(home.join(".ssh")).unwrap();
+        fs::create_dir(home.join(".config")).unwrap();
         for (n, (recorded, home)) in [
             (Path::new("/"), None),
             (Path::new("/"), Some(home.as_path())),
             (home.as_path(), Some(home.as_path())),
             (&home.join("../home"), Some(home.as_path())),
+            (r._dir.path(), Some(home.as_path())), // a parent of home
+            (&home.join(".ssh"), Some(home.as_path())),
+            (&home.join(".config"), Some(home.as_path())),
         ]
         .into_iter()
         .enumerate()
@@ -1527,17 +1543,19 @@ mod tests {
             assert!(e.contains("too broad"), "{recorded:?}: {e}");
             rewrite_recorded_root(&r, &r.ws);
         }
-        // a directory below home is a normal workspace
-        let project = home.join("project");
-        fs::create_dir(&project).unwrap();
-        rewrite_recorded_root(&r, &project);
-        let e = r
-            .store
-            .plan_undo_with_home("s1", 1, &project, Some(&home))
-            .map(|_| ());
-        assert!(
-            !matches!(&e, Err(m) if m.to_string().contains("too broad")),
-            "{e:?}"
-        );
+        // a directory below home is a normal workspace, also a hidden one deeper down
+        for sub in ["project", ".config/project"] {
+            let project = home.join(sub);
+            fs::create_dir_all(&project).unwrap();
+            rewrite_recorded_root(&r, &project);
+            let e = r
+                .store
+                .plan_undo_with_home("s1", 1, &project, Some(&home))
+                .map(|_| ());
+            assert!(
+                !matches!(&e, Err(m) if m.to_string().contains("too broad")),
+                "{sub}: {e:?}"
+            );
+        }
     }
 }
