@@ -302,7 +302,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
                 "only if the cached copy is stale"
             };
             format!(
-                "audit_dependencies {target}: fetches the RustSec advisory database from GitHub ({when})"
+                "audit_dependencies {target}: fetches the RustSec advisory database from GitHub ({when}) and writes an unpacked copy to the user cache dir"
             )
         }
         _ => match str_field("path") {
@@ -486,6 +486,10 @@ mod tests {
         );
         assert!(r.summary.contains("RustSec advisory database from GitHub"));
         assert!(r.summary.contains("only if the cached copy is stale"));
+        assert!(
+            r.summary
+                .ends_with("writes an unpacked copy to the user cache dir")
+        );
         let r = describe(
             "audit_dependencies",
             &json!({"path": "sub/Cargo.lock", "refresh": true}),
