@@ -70,13 +70,26 @@ pub fn sanitize(s: &str) -> String {
     out
 }
 
-fn prefixed(prefix: &str, style: Style, text: &str, width: usize) -> Vec<Line<'static>> {
+/// `text` under a prefix on its first line. With `verbatim` each line is only cut at the
+/// width, so indentation and spacing survive (pasted code); otherwise it is word-wrapped.
+fn prefixed(
+    prefix: &str,
+    style: Style,
+    text: &str,
+    width: usize,
+    verbatim: bool,
+) -> Vec<Line<'static>> {
     let pw = prefix.width();
-    let body = wrap_plain(
-        &sanitize(text),
-        Style::new(),
-        width.saturating_sub(pw).max(1),
-    );
+    let room = width.saturating_sub(pw).max(1);
+    let text = sanitize(text);
+    let body: Vec<Line<'static>> = if verbatim {
+        text.split('\n')
+            .flat_map(|l| hard_split(l, room))
+            .map(Line::from)
+            .collect()
+    } else {
+        wrap_plain(&text, Style::new(), room)
+    };
     body.into_iter()
         .enumerate()
         .map(|(i, mut line)| {
@@ -193,7 +206,7 @@ fn entry_lines(
     let mut lines: Vec<Line<'static>> = Vec::new();
     match entry {
         Entry::User(text) => {
-            lines.extend(prefixed("\u{276f} ", STYLE_USER, text, w));
+            lines.extend(prefixed("\u{276f} ", STYLE_USER, text, w, true));
             lines.push(Line::default());
         }
         Entry::Assistant(text) => {
@@ -202,7 +215,7 @@ fn entry_lines(
         }
         Entry::Thinking(text) if show_thinking => {
             lines.extend(
-                prefixed("\u{273b} ", STYLE_THINKING, text.trim(), w)
+                prefixed("\u{273b} ", STYLE_THINKING, text.trim(), w, false)
                     .into_iter()
                     .map(|l| {
                         Line::from(
@@ -952,6 +965,46 @@ mod tests {
             preview: Some(preview),
             always: None,
         })
+    }
+
+    #[test]
+    fn user_text_keeps_indentation_and_blank_lines() {
+        let code = "fix this:\n\nfn main() {\n\tif x {\n        y();   // two  spaces\n    }\n}";
+        let rows = |width: u16| -> Vec<String> {
+            let mut app = app();
+            app.entries.push(Entry::User(code.into()));
+            transcript_lines(&app, width)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let wide = rows(60);
+        assert_eq!(
+            wide,
+            [
+                "\u{276f} fix this:",
+                "  ",
+                "  fn main() {",
+                "      if x {",
+                "          y();   // two  spaces",
+                "      }",
+                "  }",
+            ]
+        );
+        // narrow: lines are cut at the width, never re-flowed, and nothing is lost
+        for width in [8u16, 12, 20] {
+            let rows = rows(width);
+            assert!(
+                rows.iter().all(|r| r.width() <= usize::from(width)),
+                "{rows:?}"
+            );
+            let joined: String = rows.iter().flat_map(|r| r.chars().skip(2)).collect();
+            assert_eq!(
+                joined,
+                code.replace('\t', "    ").replace('\n', ""),
+                "width {width}"
+            );
+        }
     }
 
     #[test]
