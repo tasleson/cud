@@ -66,6 +66,7 @@ impl Resume {
 }
 
 /// Provider, model and effort for a session.
+#[derive(Clone)]
 pub struct Choice {
     pub provider_name: String,
     pub provider: Arc<dyn Provider>,

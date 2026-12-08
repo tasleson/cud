@@ -523,6 +523,21 @@ impl SessionStore {
         self.load_meta(id)
     }
 
+    /// Change the stored metadata of session `id` (for example when the model is switched
+    /// in the middle of a conversation).
+    pub fn update_meta(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut SessionMeta),
+    ) -> Result<SessionMeta, SessionError> {
+        let mut meta = self.load_meta(id)?;
+        change(&mut meta);
+        let json = serde_json::to_vec_pretty(&meta).expect("serializable");
+        atomic_write(&self.dir.join(id).join(META_FILE), &json)
+            .map_err(io_err("cannot write session metadata"))?;
+        Ok(meta)
+    }
+
     /// The highest turn number ever used in a session: checkpoints that still exist,
     /// turns announced in the log, and turns reverted by undo.
     fn highest_turn(&self, id: &str) -> u32 {

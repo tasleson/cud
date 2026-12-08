@@ -77,6 +77,212 @@ pub enum Entry {
     Notice(Notice),
 }
 
+/// Reasoning effort levels `/effort` accepts.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// A slash command typed into the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Undo(usize),
+    Sessions,
+    Model(String),
+    Effort(String),
+    Provider(String),
+    Usage,
+    Clear,
+    Quit,
+}
+
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub help: &'static str,
+    /// Allowed while a turn is running.
+    pub while_busy: bool,
+}
+
+pub const COMMANDS: [CommandInfo; 9] = [
+    CommandInfo {
+        name: "help",
+        usage: "/help",
+        help: "show the commands and keys",
+        while_busy: true,
+    },
+    CommandInfo {
+        name: "undo",
+        usage: "/undo [N]",
+        help: "undo the file changes of the last N turns (asks first)",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "sessions",
+        usage: "/sessions",
+        help: "list recent sessions",
+        while_busy: true,
+    },
+    CommandInfo {
+        name: "model",
+        usage: "/model <name>",
+        help: "switch model for the next request",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "effort",
+        usage: "/effort <level>",
+        help: "reasoning effort: low, medium, high, xhigh, max",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "provider",
+        usage: "/provider <name>",
+        help: "switch provider (anthropic, openai, or from the config)",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "usage",
+        usage: "/usage",
+        help: "today's token and cost table",
+        while_busy: true,
+    },
+    CommandInfo {
+        name: "clear",
+        usage: "/clear",
+        help: "start a new session",
+        while_busy: false,
+    },
+    CommandInfo {
+        name: "quit",
+        usage: "/quit",
+        help: "leave (also Ctrl-D)",
+        while_busy: true,
+    },
+];
+
+const KEYS_HELP: &str = "\
+Enter sends; Alt+Enter / Shift+Enter: newline; Esc clears the input
+Up/Down at the first/last line recall earlier prompts; Tab completes
+PageUp/PageDown, mouse wheel: scroll
+Ctrl-T: show/hide thinking; Ctrl-O: expand/collapse tool results
+Ctrl-C: cancel the turn (twice: quit); on an empty prompt: quit
+Ctrl-D: quit
+Permission questions: y yes, n no, a always (if offered), Esc deny";
+
+/// Parse a line typed into the input. `Ok(None)` means it is not a command but a prompt
+/// (it does not start with `/`, or starts with a path such as `/etc/hosts`).
+pub fn parse_command(input: &str) -> Result<Option<Command>, String> {
+    let line = input.trim();
+    let Some(rest) = line.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let (name, arg) = match rest.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, a.trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() || name.contains('/') {
+        return Ok(None);
+    }
+    let usage = |name: &str| {
+        COMMANDS
+            .iter()
+            .find(|c| c.name == name)
+            .map_or(String::new(), |c| format!("usage: {}", c.usage))
+    };
+    let no_args = |cmd: Command, name: &str| {
+        if arg.is_empty() {
+            Ok(Some(cmd))
+        } else {
+            Err(usage(name))
+        }
+    };
+    let one_arg = |build: fn(String) -> Command, name: &str| {
+        if arg.is_empty() || arg.contains(char::is_whitespace) {
+            Err(usage(name))
+        } else {
+            Ok(Some(build(arg.to_string())))
+        }
+    };
+    match name {
+        "help" | "?" => no_args(Command::Help, "help"),
+        "sessions" => no_args(Command::Sessions, "sessions"),
+        "usage" => no_args(Command::Usage, "usage"),
+        "clear" => no_args(Command::Clear, "clear"),
+        "quit" | "exit" => no_args(Command::Quit, "quit"),
+        "undo" => match arg {
+            "" => Ok(Some(Command::Undo(1))),
+            n => n
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| Some(Command::Undo(n)))
+                .ok_or_else(|| usage("undo")),
+        },
+        "model" => one_arg(Command::Model, "model"),
+        "provider" => one_arg(Command::Provider, "provider"),
+        "effort" => {
+            if EFFORT_LEVELS.contains(&arg) {
+                Ok(Some(Command::Effort(arg.to_string())))
+            } else {
+                Err(format!("usage: /effort <{}>", EFFORT_LEVELS.join("|")))
+            }
+        }
+        other => Err(format!("unknown command /{other} (try /help)")),
+    }
+}
+
+/// What Tab does to the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Completion {
+    /// Nothing to complete.
+    None,
+    /// Replace the input with this.
+    Replace(String),
+    /// Several commands match; the input may be extended to their common prefix.
+    Choices { prefix: String, names: Vec<String> },
+}
+
+/// Complete a command name, or the level after `/effort `.
+pub fn complete(input: &str) -> Completion {
+    let Some(rest) = input.strip_prefix('/') else {
+        return Completion::None;
+    };
+    if let Some(arg) = rest.strip_prefix("effort ") {
+        let hits: Vec<&str> = EFFORT_LEVELS
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with(arg.trim_start()))
+            .collect();
+        return match hits.as_slice() {
+            [one] => Completion::Replace(format!("/effort {one}")),
+            _ => Completion::None,
+        };
+    }
+    if rest.contains(char::is_whitespace) {
+        return Completion::None;
+    }
+    let names: Vec<&str> = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .filter(|n| n.starts_with(rest))
+        .collect();
+    match names.as_slice() {
+        [] => Completion::None,
+        [one] => Completion::Replace(format!("/{one} ")),
+        many => {
+            let mut common = many[0].to_string();
+            for n in &many[1..] {
+                while !n.starts_with(&common) {
+                    common.pop();
+                }
+            }
+            Completion::Choices {
+                prefix: format!("/{common}"),
+                names: many.iter().map(|n| format!("/{n}")).collect(),
+            }
+        }
+    }
+}
+
 /// A permission question from the agent, shown as a modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPrompt {
@@ -89,11 +295,25 @@ pub struct PermissionPrompt {
     pub always: Option<String>,
 }
 
+/// What undoing would do, for the confirmation modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoPreview {
+    /// The plan: files to restore or delete.
+    pub text: String,
+    /// Some files changed since the agent wrote them; confirming discards those changes.
+    pub needs_force: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
     Permission {
         prompt: PermissionPrompt,
         /// Lines scrolled down in the body.
+        scroll: usize,
+    },
+    Undo {
+        steps: usize,
+        preview: UndoPreview,
         scroll: usize,
     },
 }
@@ -108,6 +328,22 @@ pub enum Effect {
         id: u64,
         answer: Answer,
     },
+    /// Work out what undoing the last `steps` turns would do; answered with
+    /// [`Event::UndoPlan`].
+    PlanUndo {
+        steps: usize,
+    },
+    ApplyUndo {
+        steps: usize,
+        force: bool,
+    },
+    ListSessions,
+    ShowUsage,
+    SetModel(String),
+    SetEffort(String),
+    SetProvider(String),
+    /// Start a new session (the screen is already cleared).
+    NewSession,
     Quit,
 }
 
@@ -125,6 +361,17 @@ pub enum Event {
     PermissionClosed(u64),
     /// The turn ended: how, or the error that stopped it.
     TurnFinished(Result<FinishReason, String>),
+    /// The answer to [`Effect::PlanUndo`].
+    UndoPlan {
+        steps: usize,
+        result: Result<UndoPreview, String>,
+    },
+    /// Provider, model or effort changed.
+    Settings {
+        provider: String,
+        model: String,
+        effort: String,
+    },
 }
 
 /// What is happening while a turn runs.
@@ -384,6 +631,34 @@ impl App {
                 }
                 Vec::new()
             }
+            Event::UndoPlan { steps, result } => {
+                match result {
+                    Ok(preview) if self.modal.is_none() => {
+                        self.modal = Some(Modal::Undo {
+                            steps,
+                            preview,
+                            scroll: 0,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.push_notice(NoticeLevel::Error, e),
+                }
+                Vec::new()
+            }
+            Event::Settings {
+                provider,
+                model,
+                effort,
+            } => {
+                self.status.provider = provider;
+                self.status.model = model;
+                self.status.effort = effort;
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("now using {}", self.status.model_text()),
+                );
+                Vec::new()
+            }
             Event::TurnFinished(result) => {
                 self.busy = None;
                 self.modal = None;
@@ -484,6 +759,7 @@ impl App {
             KeyCode::Down if self.input.cursor().0 + 1 >= self.input.lines().len() => {
                 self.recall_newer();
             }
+            KeyCode::Tab if key.modifiers.is_empty() => self.complete_command(),
             _ if ctrl(&key, 't') => self.show_thinking = !self.show_thinking,
             _ if ctrl(&key, 'o') => self.expand_tools = !self.expand_tools,
             _ => {
@@ -494,6 +770,10 @@ impl App {
     }
 
     fn on_ctrl_c(&mut self) -> Vec<Effect> {
+        if matches!(self.modal, Some(Modal::Undo { .. })) {
+            self.modal = None;
+            return Vec::new();
+        }
         if matches!(self.modal, Some(Modal::Permission { .. })) {
             // the cancelled turn withdraws the question; do not wait for it
             self.modal = None;
@@ -516,36 +796,43 @@ impl App {
     }
 
     fn on_modal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let Some(Modal::Permission { prompt, scroll }) = &mut self.modal else {
-            return Vec::new();
+        let scroll = match &mut self.modal {
+            Some(Modal::Permission { scroll, .. } | Modal::Undo { scroll, .. }) => scroll,
+            None => return Vec::new(),
         };
-        let answer = match key.code {
-            KeyCode::Char('y' | 'Y') => Some(Answer::Yes),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Answer::No),
-            KeyCode::Char('a' | 'A') if prompt.always.is_some() => Some(Answer::Always),
-            KeyCode::Up => {
-                *scroll = scroll.saturating_sub(1);
-                None
-            }
-            KeyCode::Down => {
-                *scroll += 1;
-                None
-            }
-            KeyCode::PageUp => {
-                *scroll = scroll.saturating_sub(PAGE_STEP);
-                None
-            }
-            KeyCode::PageDown => {
-                *scroll += PAGE_STEP;
-                None
-            }
-            _ => None,
-        };
-        match answer {
-            Some(answer) => {
+        match key.code {
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down => *scroll += 1,
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(PAGE_STEP),
+            KeyCode::PageDown => *scroll += PAGE_STEP,
+            _ => {}
+        }
+        match &self.modal {
+            Some(Modal::Permission { prompt, .. }) => {
+                let answer = match key.code {
+                    KeyCode::Char('y' | 'Y') => Answer::Yes,
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => Answer::No,
+                    KeyCode::Char('a' | 'A') if prompt.always.is_some() => Answer::Always,
+                    _ => return Vec::new(),
+                };
                 let id = prompt.id;
                 self.next_modal();
                 vec![Effect::AnswerPermission { id, answer }]
+            }
+            Some(Modal::Undo { steps, preview, .. }) => {
+                let (steps, force) = (*steps, preview.needs_force);
+                match key.code {
+                    KeyCode::Char('y' | 'Y') => {
+                        self.modal = None;
+                        vec![Effect::ApplyUndo { steps, force }]
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                        self.modal = None;
+                        self.push_notice(NoticeLevel::Info, "undo cancelled; nothing was changed");
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                }
             }
             None => Vec::new(),
         }
@@ -553,10 +840,91 @@ impl App {
 
     // ---- input -----------------------------------------------------------------------
 
+    fn complete_command(&mut self) {
+        let text = self.input_text();
+        if text.contains('\n') {
+            self.input.insert_tab();
+            return;
+        }
+        match complete(&text) {
+            Completion::None => {}
+            Completion::Replace(t) => self.set_input(&t),
+            Completion::Choices { prefix, names } => {
+                self.set_input(&prefix);
+                self.push_notice(NoticeLevel::Info, names.join("  "));
+            }
+        }
+    }
+
+    /// Run a slash command. `None`: the text is a prompt.
+    fn run_command(&mut self, text: &str) -> Option<Vec<Effect>> {
+        let command = match parse_command(text) {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(e) => {
+                self.remember(text);
+                self.set_input("");
+                self.push_notice(NoticeLevel::Warning, e);
+                return Some(Vec::new());
+            }
+        };
+        self.remember(text);
+        let name = match &command {
+            Command::Help => "help",
+            Command::Undo(_) => "undo",
+            Command::Sessions => "sessions",
+            Command::Model(_) => "model",
+            Command::Effort(_) => "effort",
+            Command::Provider(_) => "provider",
+            Command::Usage => "usage",
+            Command::Clear => "clear",
+            Command::Quit => "quit",
+        };
+        self.set_input("");
+        self.recall = None;
+        let busy_ok = COMMANDS.iter().any(|c| c.name == name && c.while_busy);
+        if self.is_busy() && !busy_ok {
+            self.push_notice(
+                NoticeLevel::Warning,
+                format!("/{name} needs the running turn to finish first (Ctrl-C cancels it)"),
+            );
+            return Some(Vec::new());
+        }
+        Some(match command {
+            Command::Help => {
+                self.push_notice(NoticeLevel::Info, help_text());
+                Vec::new()
+            }
+            Command::Undo(steps) => vec![Effect::PlanUndo { steps }],
+            Command::Sessions => vec![Effect::ListSessions],
+            Command::Usage => vec![Effect::ShowUsage],
+            Command::Model(m) => vec![Effect::SetModel(m)],
+            Command::Effort(e) => vec![Effect::SetEffort(e)],
+            Command::Provider(p) => vec![Effect::SetProvider(p)],
+            Command::Clear => {
+                self.clear_session();
+                vec![Effect::NewSession]
+            }
+            Command::Quit => vec![Effect::Quit],
+        })
+    }
+
+    /// Forget the transcript and the session's figures (today's total keeps running).
+    fn clear_session(&mut self) {
+        self.entries.clear();
+        self.queued.clear();
+        self.modal = None;
+        self.scroll_top = None;
+        self.status.reset_session();
+    }
+
     fn submit(&mut self) -> Vec<Effect> {
         let text = self.input_text().trim_end().to_string();
         if text.trim().is_empty() {
             return Vec::new();
+        }
+        if let Some(effects) = self.run_command(&text) {
+            return effects;
         }
         if self.is_busy() {
             self.push_notice(
@@ -618,6 +986,23 @@ impl App {
 }
 
 const PAGE_STEP: usize = 8;
+
+/// The text of `/help`.
+pub fn help_text() -> String {
+    let mut out = String::from("Commands:\n");
+    for c in &COMMANDS {
+        out.push_str(&format!("  {:<18} {}\n", c.usage, c.help));
+    }
+    out.push_str("\nKeys:\n");
+    for l in KEYS_HELP.lines() {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out.push_str(
+        "\n~ before a number: an estimate (about 4 characters per token), used when a\n  \
+         request was interrupted or the server reported no usage.",
+    );
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -1090,5 +1475,248 @@ mod tests {
         assert!(matches!(&app.entries[2], Entry::Tool(t)
             if t.summary == "read_file a.rs" && t.result == Some((false, "1\tfn x".into()))));
         assert_eq!(app.entries[3], Entry::Assistant("it is short".into()));
+    }
+
+    #[test]
+    fn parse_command_table() {
+        let cases: [(&str, Result<Option<Command>, &str>); 24] = [
+            ("hello", Ok(None)),
+            ("", Ok(None)),
+            ("/etc/hosts is a file", Ok(None)),
+            ("/", Ok(None)),
+            ("/help", Ok(Some(Command::Help))),
+            ("  /help  ", Ok(Some(Command::Help))),
+            ("/?", Ok(Some(Command::Help))),
+            ("/undo", Ok(Some(Command::Undo(1)))),
+            ("/undo 3", Ok(Some(Command::Undo(3)))),
+            ("/undo 0", Err("usage: /undo [N]")),
+            ("/undo x", Err("usage: /undo [N]")),
+            ("/sessions", Ok(Some(Command::Sessions))),
+            ("/usage", Ok(Some(Command::Usage))),
+            ("/clear", Ok(Some(Command::Clear))),
+            ("/quit", Ok(Some(Command::Quit))),
+            ("/exit", Ok(Some(Command::Quit))),
+            ("/quit now", Err("usage: /quit")),
+            ("/model gpt-5", Ok(Some(Command::Model("gpt-5".into())))),
+            ("/model", Err("usage: /model <name>")),
+            ("/model a b", Err("usage: /model <name>")),
+            (
+                "/provider local",
+                Ok(Some(Command::Provider("local".into()))),
+            ),
+            ("/effort max", Ok(Some(Command::Effort("max".into())))),
+            (
+                "/effort extreme",
+                Err("usage: /effort <low|medium|high|xhigh|max>"),
+            ),
+            (
+                "/frobnicate",
+                Err("unknown command /frobnicate (try /help)"),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(
+                parse_command(input),
+                want.map_err(str::to_string),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_table() {
+        use Completion::*;
+        let choices = |p: &str, n: &[&str]| Choices {
+            prefix: p.into(),
+            names: n.iter().map(ToString::to_string).collect(),
+        };
+        for (input, want) in [
+            ("hello", None),
+            ("/he", Replace("/help ".into())),
+            ("/q", Replace("/quit ".into())),
+            (
+                "/",
+                choices(
+                    "/",
+                    &[
+                        "/help",
+                        "/undo",
+                        "/sessions",
+                        "/model",
+                        "/effort",
+                        "/provider",
+                        "/usage",
+                        "/clear",
+                        "/quit",
+                    ],
+                ),
+            ),
+            ("/s", Replace("/sessions ".into())),
+            ("/u", choices("/u", &["/undo", "/usage"])),
+            ("/mo", Replace("/model ".into())),
+            ("/model x", None),
+            ("/effort q", None),
+            ("/effort h", Replace("/effort high".into())),
+            ("/effort me", Replace("/effort medium".into())),
+            ("/effort m", None),
+            ("/effort ", None),
+        ] {
+            assert_eq!(complete(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn tab_completes_commands_in_the_input() {
+        let mut app = app();
+        type_text(&mut app, "/ef");
+        app.update(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/effort ");
+        type_text(&mut app, "x");
+        app.update(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/effort xhigh");
+        app.set_input("/effort q");
+        app.update(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/effort q");
+        app.set_input("/u");
+        app.update(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/u");
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n.text == "/undo  /usage"));
+    }
+
+    #[test]
+    fn commands_become_effects_and_prompts_stay_prompts() {
+        let mut app = app();
+        for (line, want) in [
+            (
+                "/model claude-sonnet-5-5",
+                vec![Effect::SetModel("claude-sonnet-5-5".into())],
+            ),
+            ("/effort low", vec![Effect::SetEffort("low".into())]),
+            ("/provider local", vec![Effect::SetProvider("local".into())]),
+            ("/undo 2", vec![Effect::PlanUndo { steps: 2 }]),
+            ("/sessions", vec![Effect::ListSessions]),
+            ("/usage", vec![Effect::ShowUsage]),
+            ("/quit", vec![Effect::Quit]),
+        ] {
+            app.set_input(line);
+            assert_eq!(app.update(key(KeyCode::Enter)), want, "{line}");
+            assert_eq!(app.input_text(), "", "{line}");
+            assert!(!app.is_busy(), "a command does not start a turn: {line}");
+        }
+        // /help prints locally
+        app.set_input("/help");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        let Some(Entry::Notice(n)) = app.entries.last() else {
+            panic!("no help");
+        };
+        assert!(
+            n.text.contains("/undo [N]") && n.text.contains("Ctrl-T"),
+            "{}",
+            n.text
+        );
+        // a typo is reported, not sent to the model
+        app.set_input("/modle x");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n))
+            if n.level == NoticeLevel::Warning && n.text.contains("unknown command")));
+        // a path is an ordinary prompt
+        app.set_input("/etc/hosts has what?");
+        assert_eq!(
+            app.update(key(KeyCode::Enter)),
+            vec![Effect::SendPrompt("/etc/hosts has what?".into())]
+        );
+        // while the turn runs only the read-only commands work
+        app.set_input("/model other");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.text.contains("needs the running turn"))
+        );
+        app.set_input("/usage");
+        assert_eq!(app.update(key(KeyCode::Enter)), vec![Effect::ShowUsage]);
+        // commands are recalled like prompts
+        app.update(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "/usage");
+    }
+
+    #[test]
+    fn clear_forgets_the_screen_and_session_figures_and_settings_update_the_bar() {
+        let mut app = app();
+        app.entries.push(Entry::User("x".into()));
+        app.update(Event::Agent(AgentEvent::Request {
+            record: codeforme_usage::RequestRecord {
+                provider: "mock".into(),
+                model: "claude-opus-5-5".into(),
+                usage: usage(),
+                cost: None,
+            },
+        }));
+        assert_eq!(app.status.run.requests, 1);
+        app.set_input("/clear");
+        assert_eq!(app.update(key(KeyCode::Enter)), vec![Effect::NewSession]);
+        assert!(app.entries.is_empty());
+        assert_eq!(app.status.run.requests, 0);
+        app.update(Event::Settings {
+            provider: "local".into(),
+            model: "qwen".into(),
+            effort: "low".into(),
+        });
+        assert_eq!(app.status.model_text(), "local/qwen | low");
+    }
+
+    #[test]
+    fn undo_is_confirmed_in_a_modal() {
+        let preview = |force| UndoPreview {
+            text: "Undo 1 turn of session s (x):\n  restore  a.rs\n".into(),
+            needs_force: force,
+        };
+        // confirm
+        let mut app = app();
+        app.update(Event::UndoPlan {
+            steps: 2,
+            result: Ok(preview(false)),
+        });
+        assert!(matches!(app.modal, Some(Modal::Undo { steps: 2, .. })));
+        // typing goes nowhere while it is open
+        type_text(&mut app, "zz");
+        assert_eq!(app.input_text(), "");
+        assert_eq!(
+            app.update(key(KeyCode::Char('y'))),
+            vec![Effect::ApplyUndo {
+                steps: 2,
+                force: false
+            }]
+        );
+        assert!(app.modal.is_none());
+        // a plan with conflicts is applied with force once confirmed
+        app.update(Event::UndoPlan {
+            steps: 1,
+            result: Ok(preview(true)),
+        });
+        assert_eq!(
+            app.update(key(KeyCode::Char('y'))),
+            vec![Effect::ApplyUndo {
+                steps: 1,
+                force: true
+            }]
+        );
+        // n, Esc and Ctrl-C leave everything alone (and Ctrl-C does not quit)
+        for cancel in [key(KeyCode::Char('n')), key(KeyCode::Esc), ctrl_key('c')] {
+            app.update(Event::UndoPlan {
+                steps: 1,
+                result: Ok(preview(false)),
+            });
+            assert!(app.update(cancel).is_empty());
+            assert!(app.modal.is_none());
+            assert!(!app.should_quit);
+        }
+        // a failed plan is an error line, not a modal
+        app.update(Event::UndoPlan {
+            steps: 1,
+            result: Err("session has no changes to undo".into()),
+        });
+        assert!(app.modal.is_none());
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.level == NoticeLevel::Error)
+        );
     }
 }

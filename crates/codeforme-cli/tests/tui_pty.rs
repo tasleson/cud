@@ -258,6 +258,56 @@ fn esc_denies_and_ctrl_c_closes_the_modal() {
     let _ = tui.child.wait();
 }
 
+#[test]
+#[ignore = "needs a pty"]
+fn slash_commands_help_effort_undo_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
+    tui.wait_for("ready", Duration::from_secs(20));
+
+    tui.send(b"/help\r");
+    tui.wait_for("leave (also Ctrl-D)", Duration::from_secs(5));
+    tui.send(b"/effort low\r");
+    tui.wait_for(
+        "now using mock/claude-opus-5-5 | low",
+        Duration::from_secs(5),
+    );
+    tui.send(b"/bogus\r");
+    tui.wait_for("unknown command /bogus", Duration::from_secs(5));
+
+    // a turn that writes a file, approved with y
+    tui.send(b"make a file\r");
+    tui.wait_for("Allow write?", Duration::from_secs(10));
+    tui.send(b"y");
+    tui.wait_for("all done", Duration::from_secs(10));
+    assert!(ws.join("made.txt").exists());
+
+    // /undo shows the plan in a modal, and y carries it out
+    tui.send(b"/undo\r");
+    let screen = tui.wait_for("Undo the last 1 turn?", Duration::from_secs(5));
+    assert!(screen.contains("made.txt"), "{screen}");
+    assert!(
+        ws.join("made.txt").exists(),
+        "nothing happens before confirming"
+    );
+    tui.send(b"y");
+    tui.wait_for(
+        "undone: 0 files restored, 1 deleted",
+        Duration::from_secs(5),
+    );
+    assert!(!ws.join("made.txt").exists());
+
+    tui.send(b"/clear\r");
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.contents().contains("all done") {
+        assert!(Instant::now() < end, "screen was not cleared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tui.send(b"/quit\r");
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
 /// One short prompt against a real OpenAI-compatible server.
 #[test]
 #[ignore = "needs a pty and a live server"]

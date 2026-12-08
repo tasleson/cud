@@ -5,12 +5,15 @@ use crate::ChatArgs;
 use crate::config::Config;
 use crate::mock_script;
 use crate::report::run_summary;
-use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, prepare};
+use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
+use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
 use crate::terminal::{Terminal, TerminalGuard};
+use crate::usage_cmd::usage_text;
 use anyhow::{Result, bail};
 use codeforme_core::{CancellationToken, FinishReason, plural};
 use codeforme_perm::Mode;
-use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel};
+use codeforme_providers::anthropic::Effort;
+use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel, UndoPreview};
 use codeforme_tui::prompter::{Emit, Replies, TuiPrompter};
 use codeforme_tui::ratatui::crossterm::event::{self, Event as TermEvent};
 use codeforme_tui::render;
@@ -285,8 +288,180 @@ impl Chat {
                 }
             }
             Effect::AnswerPermission { id, answer } => self.replies.answer(id, answer),
+            Effect::PlanUndo { steps } => self.plan_undo(steps, app),
+            Effect::ApplyUndo { steps, force } => self.apply_undo(steps, force, app),
+            Effect::ListSessions => match open_store() {
+                Ok(store) => {
+                    let mut list = store.list();
+                    list.truncate(DEFAULT_SESSION_LIMIT);
+                    app.push_notice(
+                        NoticeLevel::Info,
+                        format_sessions(&list).trim_end().to_string(),
+                    );
+                }
+                Err(e) => app.push_notice(NoticeLevel::Error, format!("{e:#}")),
+            },
+            Effect::ShowUsage => match usage_text(false) {
+                Ok(text) => app.push_notice(NoticeLevel::Info, text),
+                Err(e) => app.push_notice(NoticeLevel::Error, format!("{e:#}")),
+            },
+            Effect::SetModel(m) => self.switch(app, None, Some(m), None),
+            Effect::SetEffort(e) => self.switch(app, None, None, Some(e)),
+            Effect::SetProvider(p) => self.switch(app, Some(p), None, None),
+            Effect::NewSession => self.new_session(app),
             Effect::Quit => *quit = true,
         }
+    }
+
+    /// The session `/undo` and friends act on, if one exists yet.
+    fn session_id(&self) -> Option<String> {
+        match &self.slot {
+            Slot::Ready(s) => Some(s.id.clone()),
+            Slot::Prepared(p) => p.previous.as_ref().map(|(m, _)| m.id.clone()),
+            Slot::Running | Slot::Empty => None,
+        }
+    }
+
+    fn plan_undo(&mut self, steps: usize, app: &mut App) {
+        let result = (|| -> Result<UndoPreview, String> {
+            let id = self
+                .session_id()
+                .ok_or("nothing to undo yet: this session has not changed any files")?;
+            let store = open_store().map_err(|e| format!("{e:#}"))?;
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let plan = store
+                .plan_undo(&id, steps, &cwd)
+                .map_err(|e| e.to_string())?;
+            Ok(UndoPreview {
+                text: format_plan(&plan),
+                needs_force: plan.conflicts().next().is_some() || plan.other_workspace,
+            })
+        })();
+        app.update(Event::UndoPlan { steps, result });
+    }
+
+    fn apply_undo(&mut self, steps: usize, force: bool, app: &mut App) {
+        let result = (|| -> Result<String, String> {
+            let id = self.session_id().ok_or("no session")?;
+            let store = open_store().map_err(|e| format!("{e:#}"))?;
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let plan = store
+                .plan_undo(&id, steps, &cwd)
+                .map_err(|e| e.to_string())?;
+            let report = store.apply_undo(&plan, force).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "undone: {} file{} restored, {} deleted. The model will be told on your next message.",
+                report.restored,
+                plural(report.restored),
+                report.deleted
+            ))
+        })();
+        match result {
+            Ok(text) => app.push_notice(NoticeLevel::Info, text),
+            Err(e) => app.push_notice(NoticeLevel::Error, e),
+        }
+    }
+
+    /// Change provider, model or effort. The conversation is kept; what the new model
+    /// cannot read of it is dropped by the provider when a request is built.
+    fn switch(
+        &mut self,
+        app: &mut App,
+        provider: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) {
+        if matches!(self.slot, Slot::Running) {
+            app.push_notice(
+                NoticeLevel::Warning,
+                "wait for the running turn to finish first",
+            );
+            return;
+        }
+        let st = &app.status;
+        let mut want = Requested {
+            provider: Some(st.provider.clone()),
+            model: Some(st.model.clone()),
+            effort: st.effort.parse::<Effort>().ok(),
+            provider_override: self.requested.provider_override.clone(),
+        };
+        let switching_provider = provider.is_some();
+        if let Some(p) = provider {
+            want.provider = Some(p);
+            // the old provider's model name rarely exists on the new one
+            want.model = None;
+        }
+        if let Some(m) = model {
+            want.model = Some(m);
+        }
+        if let Some(e) = effort {
+            want.effort = e.parse::<Effort>().ok();
+        }
+        let choice = match choose(&self.config, &want, None) {
+            Ok(c) => c,
+            Err(first) if switching_provider => {
+                // no default model there: keep the current model name, which `/model` can fix
+                want.model = Some(st.model.clone());
+                match choose(&self.config, &want, None) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        app.push_notice(NoticeLevel::Error, format!("{first:#}"));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                app.push_notice(NoticeLevel::Error, format!("{e:#}"));
+                return;
+            }
+        };
+        let (provider_name, model, effort) = (
+            choice.provider_name.clone(),
+            choice.model.clone(),
+            choice.effort,
+        );
+        match &mut self.slot {
+            Slot::Ready(s) => {
+                s.agent.set_provider(choice.provider);
+                s.agent.set_model(&choice.model);
+                let (p, m, e) = (provider_name.clone(), model.clone(), effort);
+                if let Err(err) = s.store.update_meta(&s.id, move |meta| {
+                    meta.provider = Some(p);
+                    meta.model = Some(m);
+                    meta.effort = Some(e.as_str().to_string());
+                }) {
+                    app.push_notice(NoticeLevel::Warning, err.to_string());
+                }
+            }
+            Slot::Prepared(p) => p.choice = choice,
+            Slot::Running | Slot::Empty => {}
+        }
+        self.requested = Requested {
+            provider: Some(provider_name.clone()),
+            model: Some(model.clone()),
+            effort: Some(effort),
+            provider_override: self.requested.provider_override.clone(),
+        };
+        app.update(Event::Settings {
+            provider: provider_name,
+            model,
+            effort: effort.as_str().to_string(),
+        });
+    }
+
+    /// `/clear`: the next prompt starts a new session with the settings now in use.
+    fn new_session(&mut self, app: &App) {
+        if matches!(self.slot, Slot::Running) {
+            return;
+        }
+        let st = &app.status;
+        self.requested = Requested {
+            provider: Some(st.provider.clone()),
+            model: Some(st.model.clone()),
+            effort: st.effort.parse::<Effort>().ok(),
+            provider_override: self.requested.provider_override.clone(),
+        };
+        self.slot = Slot::Empty;
     }
 
     fn start_turn(&mut self, text: String, app: &mut App) {

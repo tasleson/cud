@@ -3,7 +3,7 @@
 
 use crate::app::{
     App, Entry, Modal, Notice, NoticeLevel, PermissionPrompt, SPINNER_FRAMES, ToolEntry,
-    ViewMetrics,
+    UndoPreview, ViewMetrics,
 };
 use crate::markdown::{self, STYLE_DIM, hard_split, wrap_plain};
 use crate::status::Level;
@@ -337,8 +337,45 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_transcript(frame, app, main);
     draw_input(frame, app, input);
     frame.render_widget(Paragraph::new(status_rows), status);
-    if let Some(Modal::Permission { prompt, scroll }) = &app.modal {
-        draw_permission(frame, prompt, *scroll, area);
+    match &app.modal {
+        Some(Modal::Permission { prompt, scroll }) => {
+            let width = modal_text_width(area);
+            let title = format!(" Allow {}? ", sanitize(&prompt.tool));
+            let keys = if prompt.always.is_some() {
+                " y yes | n no | a always | Esc deny | arrows scroll "
+            } else {
+                " y yes | n no | Esc deny | arrows scroll "
+            };
+            draw_modal(
+                frame,
+                area,
+                &title,
+                keys,
+                permission_lines(prompt, width),
+                *scroll,
+            );
+        }
+        Some(Modal::Undo {
+            steps,
+            preview,
+            scroll,
+        }) => {
+            let width = modal_text_width(area);
+            let title = format!(
+                " Undo the last {steps} turn{}? ",
+                if *steps == 1 { "" } else { "s" }
+            );
+            let keys = " y undo | n cancel | arrows scroll ";
+            draw_modal(
+                frame,
+                area,
+                &title,
+                keys,
+                undo_lines(preview, width),
+                *scroll,
+            );
+        }
+        None => {}
     }
 }
 
@@ -419,22 +456,49 @@ pub fn permission_lines(p: &PermissionPrompt, width: usize) -> Vec<Line<'static>
     lines
 }
 
-fn draw_permission(frame: &mut Frame, p: &PermissionPrompt, scroll: usize, area: Rect) {
-    let width = usize::from(area.width.saturating_sub(4).min(MODAL_MAX_WIDTH)).saturating_sub(2);
-    let body = permission_lines(p, width);
+fn modal_text_width(area: Rect) -> usize {
+    usize::from(area.width.saturating_sub(4).min(MODAL_MAX_WIDTH)).saturating_sub(2)
+}
+
+/// The plan of an undo, with a warning when it would discard later changes.
+pub fn undo_lines(preview: &UndoPreview, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for raw in sanitize(&preview.text).lines() {
+        let style = if raw.contains("changed since") {
+            STYLE_WARN
+        } else {
+            Style::new()
+        };
+        for piece in hard_split(raw, width.max(1)) {
+            lines.push(Line::from(Span::styled(piece, style)));
+        }
+    }
+    if preview.needs_force {
+        lines.push(Line::default());
+        lines.extend(wrap_plain(
+            "Files marked above changed after the agent wrote them; undoing discards those changes.",
+            STYLE_WARN,
+            width,
+        ));
+    }
+    lines
+}
+
+fn draw_modal(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    keys: &str,
+    body: Vec<Line<'static>>,
+    scroll: usize,
+) {
     let rect = modal_rect(area, u16::try_from(body.len() + 2).unwrap_or(u16::MAX));
     frame.render_widget(Clear, rect);
-    let title = format!(" Allow {}? ", sanitize(&p.tool));
-    let keys = if p.always.is_some() {
-        " y yes | n no | a always | Esc deny | arrows scroll "
-    } else {
-        " y yes | n no | Esc deny | arrows scroll "
-    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(STYLE_WARN)
-        .title(title)
-        .title_bottom(keys);
+        .title(title.to_string())
+        .title_bottom(keys.to_string());
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let max_top = body.len().saturating_sub(usize::from(inner.height));
