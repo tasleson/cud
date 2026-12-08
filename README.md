@@ -213,13 +213,15 @@ its result, with a colored diff for edits), a multi-line input, and a status bar
 
 - provider/model and effort;
 - tokens: input, cache write, cache read, output and cache hit rate;
-- cost of this session and of today. A `~` means an estimate, with the same rules
-  as the `run` summary; `unknown` means the model has no price;
+- cost of this session and of today (`/clear` starts the session figures over). A `~`
+  means an estimate, with the same rules as the `run` summary; `unknown` means the
+  model has no price;
 - context use as `N/M` and a percentage, shown in the warning color above 80%. The
-  window size comes from the built-in table or `[models."name"] context_window = N`
+  figure describes the last request, against the window of the model that served it.
+  The window size comes from the built-in table or `[models."name"] context_window = N`
   in the config file;
-- the budget remaining when `--budget` is set, and a spinner with what the agent is
-  doing.
+- the budget remaining when `--budget` is set (see "Budget"), and a spinner with what
+  the agent is doing.
 
 Keys:
 
@@ -239,11 +241,24 @@ Keys:
 Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions`,
 `/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/clear` (new session)
 and `/quit`. Model, effort and provider can be changed between turns; the
-conversation is kept. A permission question opens a modal: `y` yes, `n` no, `a`
-always (the exact rule it would add is shown), Esc deny, arrows scroll. Cancelling
-the turn closes it. Warnings that `run` prints to stderr (for example that a shell
-command changed `.git/hooks`) appear in the transcript. The terminal is restored on
-every exit path, including panics and SIGTERM.
+conversation is kept. Switching in the middle of a conversation makes the provider
+lose its prompt cache for it, so after `/model`, `/effort` or `/provider` a warning says
+that the next request rebuilds the cache and costs more. A permission question opens a
+modal: `y` yes, `n` no, `a` always (the exact rule it would add is shown), Esc deny,
+arrows and PageUp/PageDown scroll. Keys are ignored for the first 300 ms after it
+opens, so text typed while a turn ran cannot answer it, and Ctrl/Alt chords never do.
+Long preview lines wrap, and a "N more lines below" row shows while part of the body
+is out of view. Cancelling the turn closes it. Warnings that `run` prints to stderr
+(for example that a shell command changed `.git/hooks`) appear in the transcript.
+
+The terminal is restored when the UI thread panics and on SIGTERM, SIGHUP, SIGINT and
+SIGQUIT. A panic inside a turn does not end the UI: the turn is reported as crashed,
+the session is reopened from what was saved, and you send the message again. SIGKILL
+cannot be handled and leaves the terminal as it was.
+
+A session is used by one process at a time. It is locked while open, so resuming it a
+second time, or running `codeforme undo` on it, is refused with the pid that holds it
+until that process ends.
 
 ## Conversation storage
 
@@ -254,11 +269,18 @@ stored and re-read without change, so a resumed request starts with exactly the
 bytes of the earlier one and the provider's prompt cache keeps hitting. A test
 checks this for both providers. `meta.json` also records provider, model and
 effort. A turn that was cancelled or crashed in the middle of tool calls is
-repaired on load (a `tool_result` that says the call was interrupted).
+repaired on load (a `tool_result` that says the call was interrupted). If the process
+died in the middle of writing a line, the incomplete last line is cut off on resume
+and kept in `conversation.jsonl.torn-<time>` next to it, and a warning says so. The
+text a cancelled turn had already streamed is saved as an assistant message. A resumed
+transcript shows the undo note as a notice, not as something you typed.
 
-Resuming with another provider or model works. Thinking that is signed by one
-provider is dropped when it cannot be replayed, and reasoning that is not signed
-is never sent back. `undo` does not rewrite history. The next request gets a short
+Resuming with another provider or model is allowed, but a different model has its
+own prompt cache, so the first request after the switch rebuilds it and costs more.
+Thinking that is signed by one provider is dropped when it cannot be replayed, and
+reasoning that is not signed is never sent back. Thinking blocks signed by one
+Anthropic model might be rejected by the API when replayed to another Anthropic
+model; that has not been tested. `undo` does not rewrite history. The next request gets a short
 note before the user's text saying which files were restored, and the note is
 marked in `log.jsonl` so it is sent once. Sessions from before this change have no
 `conversation.jsonl`; `sessions` shows them without a message count and they cannot
@@ -346,10 +368,17 @@ process that starts its own session (`setsid`) escapes the group and keeps
 running; if it holds the output pipes open the tool waits at most 2 s, returns
 what was captured, and says so.
 
-The budget (`--budget` / `budget_usd`) is per run (session) and is checked before
-each model request, so the request that crosses the cap still completes and may
-overshoot it. Models without a known price cannot be budgeted: their cost is
-unknown and does not count toward the cap (a warning is printed).
+## Budget
+
+The budget (`--budget` / `budget_usd`) caps what this codeforme process has spent plus
+what the session it resumed had already cost, in every mode. The session's running
+total is saved in `meta.json` after each turn, so `--continue` and `--resume` start
+with it counted; they do not refill the budget. In the TUI, `/clear` and switching
+model do not refill it either: the new session still counts what the process spent
+before. The cap is checked before each model request, so the request that crosses it
+still completes and may overshoot. Models without a known price cannot be budgeted:
+their cost is unknown and does not count toward the cap (a warning is printed). Spend
+of a turn that crashed before it could be saved is not counted by a later resume.
 
 ## Configure
 
@@ -359,7 +388,7 @@ unknown and does not count toward the cap (a warning is printed).
 default_provider = "anthropic"
 default_model = "claude-opus-5-5"
 effort = "high"          # low | medium | high | xhigh | max
-budget_usd = 5.0         # stop before a new request once spend reaches this
+budget_usd = 5.0         # stop before a new request once spend reaches this (see "Budget")
 max_iterations = 50
 max_tokens = 8192        # optional output cap; Anthropic defaults to 64000, others to the server default
 sandbox = "landlock"     # landlock | off (shell write restrictions, Linux)
