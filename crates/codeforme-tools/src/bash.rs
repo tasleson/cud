@@ -3,39 +3,23 @@
 use crate::env::ToolEnv;
 use crate::gitwatch::{GitSnapshot, warnings};
 use crate::path::resolve_in_workspace;
-use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare};
+use crate::process::{
+    Ended, Limits, PIPES_STILL_OPEN_NOTE, RunError, Spec, run as run_process, spawn_failure,
+};
+use crate::sandbox::SandboxConfig;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
-/// Bytes kept from the start and from the end of each stream.
-pub const HEAD_BYTES: usize = 16 * 1024;
-pub const TAIL_BYTES: usize = 16 * 1024;
-/// How long, in total, to wait for the pipes to close once the command has ended and its
-/// process group was killed. A descendant that escaped the group (`setsid`) can keep them
-/// open indefinitely; whatever was captured by then is reported.
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
-const PIPES_STILL_OPEN_NOTE: &str =
-    "(a background process kept output open; it may still be running)";
 const SHELLS: &[&str] = &["bash", "sh"];
-/// Variables set for every command so that nothing waits for a person: git and ssh fail
-/// at once instead of asking for a credential.
-const ENV_DEFAULTS: &[(&str, &str)] = &[
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("GCM_INTERACTIVE", "never"),
-    ("SSH_ASKPASS_REQUIRE", "never"),
-];
-/// Variables removed, because they name a program that would pop up a prompt.
-const ENV_REMOVED: &[&str] = &["SSH_ASKPASS", "GIT_ASKPASS"];
+const SHELL_WHAT: &str = "the shell";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,165 +38,6 @@ impl Bash {
     pub fn new(env: Arc<ToolEnv>, sandbox: SandboxConfig) -> Bash {
         Bash { env, sandbox }
     }
-}
-
-/// Head and tail of a byte stream, with the number of bytes dropped in between.
-#[derive(Default)]
-struct Capped {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    total: u64,
-}
-
-impl Capped {
-    fn push(&mut self, mut chunk: &[u8]) {
-        self.total += chunk.len() as u64;
-        if self.head.len() < HEAD_BYTES {
-            let n = (HEAD_BYTES - self.head.len()).min(chunk.len());
-            self.head.extend_from_slice(&chunk[..n]);
-            chunk = &chunk[n..];
-        }
-        self.tail.extend_from_slice(chunk);
-        if self.tail.len() > TAIL_BYTES * 2 {
-            let cut = self.tail.len() - TAIL_BYTES;
-            self.tail.drain(..cut);
-        }
-    }
-
-    fn render(&self) -> String {
-        let tail = &self.tail[self.tail.len().saturating_sub(TAIL_BYTES)..];
-        let kept = (self.head.len() + tail.len()) as u64;
-        if self.total <= kept {
-            // Nothing was dropped: join the halves before decoding so a character that
-            // straddles the boundary stays whole.
-            let all = [self.head.as_slice(), tail].concat();
-            return String::from_utf8_lossy(&all).into_owned();
-        }
-        // Cut at character boundaries: drop a character the head ends in the middle of,
-        // and the remainder of one the tail starts in the middle of.
-        let head = match std::str::from_utf8(&self.head) {
-            Err(e) if e.error_len().is_none() => &self.head[..e.valid_up_to()],
-            _ => &self.head[..],
-        };
-        let skip = tail
-            .iter()
-            .take(3)
-            .take_while(|&&b| b & 0xC0 == 0x80)
-            .count();
-        let tail = &tail[skip..];
-        let omitted = self.total - (head.len() + tail.len()) as u64;
-        let mut s = String::from_utf8_lossy(head).into_owned();
-        s.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
-        s.push_str(&String::from_utf8_lossy(tail));
-        s
-    }
-}
-
-type SharedCapture = Arc<Mutex<Capped>>;
-
-/// Copy `r` into `cap` until it closes. Shared, so what was read survives the task being
-/// abandoned.
-async fn drain(mut r: impl AsyncRead + Unpin, cap: SharedCapture) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => cap.lock().unwrap().push(&buf[..n]),
-        }
-    }
-}
-
-/// Make the child a session and process group leader, so that it has no controlling
-/// terminal: it cannot write to the screen of a full-screen UI or wait for input from it.
-/// Opening `/dev/tty` fails with ENXIO. The group id equals the child's pid, so killing the
-/// group works as before.
-fn detach_from_terminal() -> std::io::Result<()> {
-    // SAFETY: setsid is async-signal-safe and takes no arguments.
-    if unsafe { libc::setsid() } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// SIGKILL the whole process group of a child we started with `setsid`.
-fn kill_group(pgid: u32) {
-    // SAFETY: plain syscall with integer arguments; a stale group id yields ESRCH.
-    unsafe {
-        libc::kill(-(pgid as i32), libc::SIGKILL);
-    }
-}
-
-/// Kills the process group when dropped: the agent loop drops tool futures on cancel.
-struct GroupGuard(Option<u32>);
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            kill_group(pgid);
-        }
-    }
-}
-
-/// The error for a shell that could not be started. A failed Landlock restriction (which
-/// happens in the child, just before `exec`) is called out, because the way out is a
-/// configuration change.
-fn spawn_failure(e: &std::io::Error, sandboxed: bool) -> ToolError {
-    if sandboxed && e.raw_os_error() == Some(RESTRICT_FAILED_ERRNO) {
-        ToolError::Failed(format!(
-            "cannot start the shell: Landlock restriction failed ({e}); set sandbox = \"off\" to run unsandboxed"
-        ))
-    } else {
-        ToolError::Failed(format!("cannot start the shell: {e}"))
-    }
-}
-
-enum Ended {
-    Exited(std::process::ExitStatus),
-    TimedOut,
-    Cancelled,
-}
-
-fn spawn(
-    shell: &str,
-    command: &str,
-    cwd: &std::path::Path,
-    sandbox: Prepared,
-) -> std::io::Result<(tokio::process::Child, Option<String>)> {
-    let mut cmd = Command::new(shell);
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in ENV_DEFAULTS {
-        cmd.env(k, v);
-    }
-    for k in ENV_REMOVED {
-        cmd.env_remove(k);
-    }
-    // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
-    // the sandbox's closure and so runs first.
-    unsafe {
-        cmd.pre_exec(detach_from_terminal);
-    }
-    let note = match sandbox {
-        Prepared::Off => None,
-        Prepared::Unavailable(why) => Some(format!(
-            "[sandbox: {why}; this command ran WITHOUT write restrictions]"
-        )),
-        Prepared::Enforced(ruleset) => {
-            let mut slot = Some(*ruleset);
-            // SAFETY: the closure only calls `apply_in_child`, which is limited to
-            // async-signal-safe syscalls and neither allocates nor frees (see its docs).
-            unsafe {
-                cmd.pre_exec(move || apply_in_child(&mut slot));
-            }
-            None
-        }
-    };
-    cmd.spawn().map(|c| (c, note))
 }
 
 #[async_trait]
@@ -276,62 +101,52 @@ impl Tool for Bash {
         self.env.recorder().note(&format!("bash: {command}"));
         let git_before = GitSnapshot::take(&root);
 
-        let mut spawned = None;
+        let mut finished = None;
         let mut last_err = None;
         for shell in SHELLS {
-            let prepared = prepare(&self.sandbox, &root);
-            let sandboxed = matches!(prepared, Prepared::Enforced(_));
-            match spawn(shell, &command, &dir, prepared) {
-                Ok(s) => {
-                    spawned = Some(s);
+            let args = [OsString::from("-c"), OsString::from(&command)];
+            let spec = Spec {
+                program: OsStr::new(shell),
+                args: &args,
+                cwd: &dir,
+                env: &[],
+                timeout,
+                stdout: Limits::default(),
+                stderr: Limits::default(),
+            };
+            match run_process(&spec, &self.sandbox, &root, &ctx.cancel).await {
+                Ok(f) => {
+                    finished = Some(f);
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => last_err = Some(e),
-                Err(e) => return Err(spawn_failure(&e, sandboxed)),
+                Err(RunError::Spawn { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    last_err = Some(source);
+                }
+                Err(RunError::Spawn { source, sandboxed }) => {
+                    return Err(spawn_failure(SHELL_WHAT, &source, sandboxed));
+                }
+                Err(RunError::Wait(e)) => {
+                    return Err(ToolError::Failed(format!(
+                        "waiting for the command failed: {e}"
+                    )));
+                }
             }
         }
-        let Some((mut child, sandbox_note)) = spawned else {
+        let Some(finished) = finished else {
             return Err(ToolError::Failed(format!(
                 "no shell found ({})",
                 last_err.map_or_else(String::new, |e| e.to_string())
             )));
         };
-        let pgid = child.id();
-        let mut guard = GroupGuard(pgid);
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
-        let out = SharedCapture::default();
-        let err = SharedCapture::default();
-        let mut out_task = tokio::spawn(drain(stdout, out.clone()));
-        let mut err_task = tokio::spawn(drain(stderr, err.clone()));
-
-        let ended = tokio::select! {
-            st = child.wait() => match st {
-                Ok(st) => Ended::Exited(st),
-                Err(e) => return Err(ToolError::Failed(format!("waiting for the command failed: {e}"))),
-            },
-            _ = tokio::time::sleep(timeout) => Ended::TimedOut,
-            _ = ctx.cancel.cancelled() => Ended::Cancelled,
-        };
-        // Leftover background processes die with the command; this also closes the pipes.
-        if let Some(pgid) = pgid {
-            kill_group(pgid);
-        }
-        if !matches!(ended, Ended::Exited(_)) {
-            let _ = child.wait().await;
-        }
-        guard.0 = None;
-        // One deadline for both pipes, not one each.
-        let pipes_open = tokio::time::timeout(DRAIN_GRACE, async {
-            let _ = tokio::join!(&mut out_task, &mut err_task);
-        })
-        .await
-        .is_err();
-        if pipes_open {
-            out_task.abort();
-            err_task.abort();
-        }
-        let (out, err) = (out.lock().unwrap(), err.lock().unwrap());
+        let crate::process::Finished {
+            ended,
+            stdout: out,
+            stderr: err,
+            pipes_open,
+            sandbox_note,
+        } = finished;
 
         let mut text = String::new();
         if let Some(n) = sandbox_note {
@@ -400,7 +215,8 @@ impl Tool for Bash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::{SandboxMode, supported};
+    use crate::process::{DRAIN_GRACE, HEAD_BYTES, TAIL_BYTES};
+    use crate::sandbox::{RESTRICT_FAILED_ERRNO, SandboxMode, apply_in_child, supported};
     use crate::testutil::Fixture;
     use codeforme_core::CancellationToken;
     use std::path::Path;
@@ -593,28 +409,6 @@ mod tests {
         assert!(out.contains("bytes omitted"), "{}", &out[..200]);
     }
 
-    #[test]
-    fn capped_unit() {
-        let mut c = Capped::default();
-        c.push(b"abc");
-        assert_eq!(c.render(), "abc");
-        let mut c = Capped::default();
-        for _ in 0..100 {
-            c.push(&[b'a'; 1000]);
-        }
-        c.push(b"END");
-        let r = c.render();
-        assert!(
-            r.starts_with("aaa") && r.ends_with("aaaEND"),
-            "len {}",
-            r.len()
-        );
-        assert!(r.contains(&format!(
-            "[... {} bytes omitted ...]",
-            100_003 - HEAD_BYTES - TAIL_BYTES
-        )));
-    }
-
     /// A descendant that left the process group (setsid) keeps the pipes open: the output
     /// of the command itself must still be returned, after one shared deadline.
     #[tokio::test]
@@ -692,42 +486,22 @@ mod tests {
     }
 
     #[test]
-    fn capped_render_cuts_at_character_boundaries() {
-        // 'x', then two-byte characters, then 'z': both cuts land inside a character
-        let text = format!("x{}z", "\u{e9}".repeat(40_000));
-        let mut c = Capped::default();
-        for chunk in text.as_bytes().chunks(1001) {
-            c.push(chunk);
-        }
-        let r = c.render();
-        assert!(!r.contains('\u{fffd}'), "replacement character in output");
-        let (head, rest) = r.split_once("\n[... ").unwrap();
-        let (n, tail) = rest.split_once(" bytes omitted ...]\n").unwrap();
-        assert!(head.starts_with("x\u{e9}") && tail.ends_with("\u{e9}z"));
-        assert_eq!(
-            n.parse::<usize>().unwrap() + head.len() + tail.len(),
-            text.len()
-        );
-        // text that was not cut is returned whole, even across the head/tail seam
-        let mut c = Capped::default();
-        let whole = format!("x{}", "\u{e9}".repeat(HEAD_BYTES / 2));
-        c.push(whole.as_bytes());
-        assert_eq!(c.render(), whole);
-    }
-
-    #[test]
     fn a_failed_landlock_restriction_is_named() {
         let e = std::io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO);
-        let msg = spawn_failure(&e, true).to_string();
+        let msg = spawn_failure("the shell", &e, true).to_string();
         assert!(
             msg.contains("Landlock restriction failed") && msg.contains("sandbox = \"off\""),
             "{msg}"
         );
         // without the sandbox the same errno is just a spawn error
-        let msg = spawn_failure(&e, false).to_string();
+        let msg = spawn_failure("the shell", &e, false).to_string();
         assert!(!msg.contains("Landlock"), "{msg}");
         let other = std::io::Error::from_raw_os_error(libc::EACCES);
-        assert!(!spawn_failure(&other, true).to_string().contains("Landlock"));
+        assert!(
+            !spawn_failure("the shell", &other, true)
+                .to_string()
+                .contains("Landlock")
+        );
         // a ruleset that is already gone is a no-op, not an error
         assert!(apply_in_child(&mut None).is_ok());
     }
@@ -836,21 +610,5 @@ mod tests {
             out.contains("exit code: 0") && Path::new(&target).exists(),
             "{out}"
         );
-    }
-
-    #[tokio::test]
-    async fn unsupported_landlock_is_reported_not_fatal() {
-        // Exercise the note path directly: an Unavailable sandbox still runs the command.
-        let f = Fixture::new(&[]);
-        let (mut child, note) = spawn(
-            "sh",
-            "echo ran",
-            &f.root(),
-            Prepared::Unavailable("Landlock is not available on this system (test)".into()),
-        )
-        .unwrap();
-        assert!(note.unwrap().contains("WITHOUT write restrictions"));
-        let st = child.wait().await.unwrap();
-        assert!(st.success());
     }
 }

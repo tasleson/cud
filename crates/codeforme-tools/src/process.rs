@@ -1,0 +1,388 @@
+//! Running a child process the way the `bash` tool does, for every tool that spawns one:
+//! the Landlock sandbox, a session of its own (no controlling terminal), a process-group
+//! kill when it ends, times out or is cancelled, and capped capture of its output.
+
+use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare};
+use codeforme_core::{CancellationToken, ToolError};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+/// Bytes kept from the start and from the end of each stream by default.
+pub(crate) const HEAD_BYTES: usize = 16 * 1024;
+pub(crate) const TAIL_BYTES: usize = 16 * 1024;
+/// How long, in total, to wait for the pipes to close once the command has ended and its
+/// process group was killed. A descendant that escaped the group (`setsid`) can keep them
+/// open indefinitely; whatever was captured by then is reported.
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const PIPES_STILL_OPEN_NOTE: &str =
+    "(a background process kept output open; it may still be running)";
+/// Variables set for every command so that nothing waits for a person: git and ssh fail
+/// at once instead of asking for a credential.
+const ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "never"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
+/// Variables removed, because they name a program that would pop up a prompt.
+const ENV_REMOVED: &[&str] = &["SSH_ASKPASS", "GIT_ASKPASS"];
+
+/// How much of one stream is kept: the first `head` and the last `tail` bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub head: usize,
+    pub tail: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            head: HEAD_BYTES,
+            tail: TAIL_BYTES,
+        }
+    }
+}
+
+/// Head and tail of a byte stream, with the number of bytes dropped in between.
+#[derive(Default)]
+pub(crate) struct Capped {
+    limits: Limits,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+}
+
+impl Capped {
+    pub(crate) fn new(limits: Limits) -> Capped {
+        Capped {
+            limits,
+            ..Capped::default()
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut chunk: &[u8]) {
+        self.total += chunk.len() as u64;
+        if self.head.len() < self.limits.head {
+            let n = (self.limits.head - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..n]);
+            chunk = &chunk[n..];
+        }
+        if self.limits.tail == 0 {
+            return;
+        }
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > self.limits.tail * 2 {
+            let cut = self.tail.len() - self.limits.tail;
+            self.tail.drain(..cut);
+        }
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let tail = &self.tail[self.tail.len().saturating_sub(self.limits.tail)..];
+        let kept = (self.head.len() + tail.len()) as u64;
+        if self.total <= kept {
+            // Nothing was dropped: join the halves before decoding so a character that
+            // straddles the boundary stays whole.
+            let all = [self.head.as_slice(), tail].concat();
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        // Cut at character boundaries: drop a character the head ends in the middle of,
+        // and the remainder of one the tail starts in the middle of.
+        let head = match std::str::from_utf8(&self.head) {
+            Err(e) if e.error_len().is_none() => &self.head[..e.valid_up_to()],
+            _ => &self.head[..],
+        };
+        let skip = tail
+            .iter()
+            .take(3)
+            .take_while(|&&b| b & 0xC0 == 0x80)
+            .count();
+        let tail = &tail[skip..];
+        let omitted = self.total - (head.len() + tail.len()) as u64;
+        let mut s = String::from_utf8_lossy(head).into_owned();
+        s.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
+        s.push_str(&String::from_utf8_lossy(tail));
+        s
+    }
+}
+
+type SharedCapture = Arc<Mutex<Capped>>;
+
+/// Copy `r` into `cap` until it closes. Shared, so what was read survives the task being
+/// abandoned.
+async fn drain(mut r: impl AsyncRead + Unpin, cap: SharedCapture) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => cap.lock().unwrap().push(&buf[..n]),
+        }
+    }
+}
+
+/// Make the child a session and process group leader, so that it has no controlling
+/// terminal: it cannot write to the screen of a full-screen UI or wait for input from it.
+/// Opening `/dev/tty` fails with ENXIO. The group id equals the child's pid, so killing the
+/// group works as before.
+fn detach_from_terminal() -> std::io::Result<()> {
+    // SAFETY: setsid is async-signal-safe and takes no arguments.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// SIGKILL the whole process group of a child we started with `setsid`.
+fn kill_group(pgid: u32) {
+    // SAFETY: plain syscall with integer arguments; a stale group id yields ESRCH.
+    unsafe {
+        libc::kill(-(pgid as i32), libc::SIGKILL);
+    }
+}
+
+/// Kills the process group when dropped: the agent loop drops tool futures on cancel.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            kill_group(pgid);
+        }
+    }
+}
+
+/// The error for a program that could not be started. A failed Landlock restriction (which
+/// happens in the child, just before `exec`) is called out, because the way out is a
+/// configuration change. `what` names the thing that failed to start (`the shell`).
+pub(crate) fn spawn_failure(what: &str, e: &std::io::Error, sandboxed: bool) -> ToolError {
+    if sandboxed && e.raw_os_error() == Some(RESTRICT_FAILED_ERRNO) {
+        ToolError::Failed(format!(
+            "cannot start {what}: Landlock restriction failed ({e}); set sandbox = \"off\" to run unsandboxed"
+        ))
+    } else {
+        ToolError::Failed(format!("cannot start {what}: {e}"))
+    }
+}
+
+pub(crate) enum Ended {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+/// What to run.
+pub(crate) struct Spec<'a> {
+    pub program: &'a OsStr,
+    pub args: &'a [OsString],
+    pub cwd: &'a Path,
+    /// Set in addition to the defaults every process gets.
+    pub env: &'a [(&'a str, &'a str)],
+    pub timeout: Duration,
+    pub stdout: Limits,
+    pub stderr: Limits,
+}
+
+/// What came of running it.
+pub(crate) struct Finished {
+    pub ended: Ended,
+    pub stdout: Capped,
+    pub stderr: Capped,
+    /// A descendant that escaped the process group still holds the pipes.
+    pub pipes_open: bool,
+    /// Set when the sandbox could not be applied.
+    pub sandbox_note: Option<String>,
+}
+
+pub(crate) enum RunError {
+    /// The program could not be started (`NotFound`: it does not exist).
+    Spawn {
+        source: std::io::Error,
+        sandboxed: bool,
+    },
+    Wait(std::io::Error),
+}
+
+pub(crate) fn spawn(
+    spec: &Spec<'_>,
+    sandbox: Prepared,
+) -> std::io::Result<(tokio::process::Child, Option<String>)> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args)
+        .current_dir(spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in ENV_DEFAULTS.iter().chain(spec.env) {
+        cmd.env(k, v);
+    }
+    for k in ENV_REMOVED {
+        cmd.env_remove(k);
+    }
+    // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
+    // the sandbox's closure and so runs first.
+    unsafe {
+        cmd.pre_exec(detach_from_terminal);
+    }
+    let note = match sandbox {
+        Prepared::Off => None,
+        Prepared::Unavailable(why) => Some(format!(
+            "[sandbox: {why}; this command ran WITHOUT write restrictions]"
+        )),
+        Prepared::Enforced(ruleset) => {
+            let mut slot = Some(*ruleset);
+            // SAFETY: the closure only calls `apply_in_child`, which is limited to
+            // async-signal-safe syscalls and neither allocates nor frees (see its docs).
+            unsafe {
+                cmd.pre_exec(move || apply_in_child(&mut slot));
+            }
+            None
+        }
+    };
+    cmd.spawn().map(|c| (c, note))
+}
+
+/// Start the program under the sandbox and wait until it ends, `spec.timeout` passes or
+/// `cancel` fires; in every case the process group is killed afterwards.
+pub(crate) async fn run(
+    spec: &Spec<'_>,
+    sandbox: &SandboxConfig,
+    workspace: &Path,
+    cancel: &CancellationToken,
+) -> Result<Finished, RunError> {
+    let prepared = prepare(sandbox, workspace);
+    let sandboxed = matches!(prepared, Prepared::Enforced(_));
+    let (mut child, sandbox_note) =
+        spawn(spec, prepared).map_err(|source| RunError::Spawn { source, sandboxed })?;
+    let pgid = child.id();
+    let mut guard = GroupGuard(pgid);
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let out = SharedCapture::new(Mutex::new(Capped::new(spec.stdout)));
+    let err = SharedCapture::new(Mutex::new(Capped::new(spec.stderr)));
+    let mut out_task = tokio::spawn(drain(stdout, out.clone()));
+    let mut err_task = tokio::spawn(drain(stderr, err.clone()));
+
+    let ended = tokio::select! {
+        st = child.wait() => match st {
+            Ok(st) => Ended::Exited(st),
+            Err(e) => return Err(RunError::Wait(e)),
+        },
+        _ = tokio::time::sleep(spec.timeout) => Ended::TimedOut,
+        _ = cancel.cancelled() => Ended::Cancelled,
+    };
+    // Leftover background processes die with the command; this also closes the pipes.
+    if let Some(pgid) = pgid {
+        kill_group(pgid);
+    }
+    if !matches!(ended, Ended::Exited(_)) {
+        let _ = child.wait().await;
+    }
+    guard.0 = None;
+    // One deadline for both pipes, not one each.
+    let pipes_open = tokio::time::timeout(DRAIN_GRACE, async {
+        let _ = tokio::join!(&mut out_task, &mut err_task);
+    })
+    .await
+    .is_err();
+    if pipes_open {
+        out_task.abort();
+        err_task.abort();
+    }
+    let take = |cap: &SharedCapture, limits| {
+        std::mem::replace(&mut *cap.lock().unwrap(), Capped::new(limits))
+    };
+    Ok(Finished {
+        ended,
+        stdout: take(&out, spec.stdout),
+        stderr: take(&err, spec.stderr),
+        pipes_open,
+        sandbox_note,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_unit() {
+        let mut c = Capped::default();
+        c.push(b"abc");
+        assert_eq!(c.render(), "abc");
+        let mut c = Capped::default();
+        for _ in 0..100 {
+            c.push(&[b'a'; 1000]);
+        }
+        c.push(b"END");
+        let r = c.render();
+        assert!(
+            r.starts_with("aaa") && r.ends_with("aaaEND"),
+            "len {}",
+            r.len()
+        );
+        assert!(r.contains(&format!(
+            "[... {} bytes omitted ...]",
+            100_003 - HEAD_BYTES - TAIL_BYTES
+        )));
+    }
+
+    #[test]
+    fn capped_with_no_tail_keeps_only_the_head() {
+        let mut c = Capped::new(Limits { head: 4, tail: 0 });
+        c.push(b"ab");
+        c.push(b"cdefgh");
+        assert_eq!(c.render(), "abcd\n[... 4 bytes omitted ...]\n");
+    }
+
+    #[test]
+    fn capped_render_cuts_at_character_boundaries() {
+        // 'x', then two-byte characters, then 'z': both cuts land inside a character
+        let text = format!("x{}z", "\u{e9}".repeat(40_000));
+        let mut c = Capped::default();
+        for chunk in text.as_bytes().chunks(1001) {
+            c.push(chunk);
+        }
+        let r = c.render();
+        assert!(!r.contains('\u{fffd}'), "replacement character in output");
+        let (head, rest) = r.split_once("\n[... ").unwrap();
+        let (n, tail) = rest.split_once(" bytes omitted ...]\n").unwrap();
+        assert!(head.starts_with("x\u{e9}") && tail.ends_with("\u{e9}z"));
+        assert_eq!(
+            n.parse::<usize>().unwrap() + head.len() + tail.len(),
+            text.len()
+        );
+        // text that was not cut is returned whole, even across the head/tail seam
+        let mut c = Capped::default();
+        let whole = format!("x{}", "\u{e9}".repeat(HEAD_BYTES / 2));
+        c.push(whole.as_bytes());
+        assert_eq!(c.render(), whole);
+    }
+
+    #[tokio::test]
+    async fn unsupported_landlock_is_reported_not_fatal() {
+        // Exercise the note path directly: an Unavailable sandbox still runs the command.
+        let args = [OsString::from("-c"), OsString::from("echo ran")];
+        let spec = Spec {
+            program: OsStr::new("sh"),
+            args: &args,
+            cwd: Path::new("/"),
+            env: &[],
+            timeout: Duration::from_secs(5),
+            stdout: Limits::default(),
+            stderr: Limits::default(),
+        };
+        let (mut child, note) = spawn(
+            &spec,
+            Prepared::Unavailable("Landlock is not available on this system (test)".into()),
+        )
+        .unwrap();
+        assert!(note.unwrap().contains("WITHOUT write restrictions"));
+        let st = child.wait().await.unwrap();
+        assert!(st.success());
+    }
+}

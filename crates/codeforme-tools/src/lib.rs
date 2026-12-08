@@ -19,6 +19,7 @@ mod limits;
 mod list_dir;
 mod lock;
 mod path;
+mod process;
 mod read_file;
 mod sandbox;
 mod scan_secrets;
