@@ -529,11 +529,15 @@ fn live_one_prompt() {
 #[ignore = "needs a pty"]
 fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
     let dir = tempfile::tempdir().unwrap();
-    let script = r#"[
-  {"text": "answer-one"}, {"text": "answer-two"}, {"text": "answer-three"},
-  {"text": "THE SUMMARY"}, {"text": "answer-four"}
-]"#;
-    let (mut tui, _ws) = start_with_script(dir.path(), script);
+    // long answers, so that a summary of the first turn is shorter than the turn
+    let pad = "padding ".repeat(60);
+    let script = format!(
+        r#"[
+  {{"text": "answer-one {pad}"}}, {{"text": "answer-two {pad}"}}, {{"text": "answer-three {pad}"}},
+  {{"text": "THE SUMMARY"}}, {{"text": "answer-four"}}
+]"#
+    );
+    let (mut tui, _ws) = start_with_script(dir.path(), &script);
     tui.wait_for("ready", Duration::from_secs(20));
 
     // nothing to summarize yet, and no model request for finding that out

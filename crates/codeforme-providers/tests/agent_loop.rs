@@ -763,15 +763,20 @@ fn echo_turn(id: &str, input_tokens: u64) -> Vec<StreamEvent> {
     MockProvider::tool_turn(&[(id, "echo", r#"{"text":"x"}"#)], usage_in(input_tokens))
 }
 
+/// `word` followed by enough text that replacing it with a summary saves something.
+fn padded(word: &str) -> String {
+    format!("{word} {}", "x".repeat(300))
+}
+
 /// Three prompts answered, then a fourth that starts a tool call.
 fn history() -> Vec<Message> {
     let reply = |t: &str| Message::assistant(vec![ContentBlock::Text { text: t.into() }]);
     vec![
-        Message::user_text("one"),
-        reply("a1"),
-        Message::user_text("two"),
-        reply("a2"),
-        Message::user_text("three"),
+        Message::user_text(padded("one")),
+        reply(&padded("a1")),
+        Message::user_text(padded("two")),
+        reply(&padded("a2")),
+        Message::user_text(padded("three")),
     ]
 }
 
@@ -816,13 +821,17 @@ async fn crossing_the_threshold_compacts_before_the_next_request_between_tool_pa
     // the summary request: its own prompt, no tools, the old turns as text
     assert!(requests[1].tools.is_empty());
     assert_eq!(requests[1].system, codeforme_core::SUMMARY_SYSTEM);
-    assert!(requests[1].messages[0].text().contains("[user]\none"));
+    assert!(
+        requests[1].messages[0]
+            .text()
+            .contains(&format!("[user]\n{}", padded("one")))
+    );
     // the request after it starts with the summary, then the two latest prompts and the
     // open tool call with its result, none of it touched
     let sent = &requests[2].messages;
     assert!(sent[0].text().contains("THE SUMMARY"));
     assert_eq!(sent[1].text(), codeforme_core::SUMMARY_ACK);
-    assert_eq!(sent[2], Message::user_text("two"));
+    assert_eq!(sent[2], Message::user_text(padded("two")));
     assert!(matches!(sent[5].content[0], ContentBlock::ToolUse { .. }));
     assert_eq!(results(&sent[6]), vec![("t1", "echo:x", false)]);
     assert_eq!(sent.len(), 7);
@@ -905,7 +914,7 @@ async fn a_failed_summary_keeps_the_history_and_is_not_retried_in_that_run() {
         assert_eq!(provider.requests().len(), 4, "{want}: one summary attempt");
         // nothing was replaced: the original five, the two tool rounds and the answer
         assert_eq!(messages.len(), 5 + 2 + 2 + 1, "{want}");
-        assert_eq!(messages[0], Message::user_text("one"));
+        assert_eq!(messages[0], Message::user_text(padded("one")));
         assert_eq!(kinds(&a), vec![Chat, Compaction, Chat, Chat], "{want}");
         let failures: Vec<&String> = events
             .iter()
@@ -942,7 +951,7 @@ async fn a_summary_stream_that_breaks_leaves_the_history_alone() {
             .any(|e| matches!(e, AgentEvent::CompactionFailed { .. }))
     );
     assert_eq!(messages.len(), 5 + 2 + 1);
-    assert_eq!(messages[0], Message::user_text("one"));
+    assert_eq!(messages[0], Message::user_text(padded("one")));
 }
 
 #[tokio::test]
@@ -962,7 +971,7 @@ async fn cancelling_during_the_summary_stops_the_run_with_the_history_intact() {
     let outcome = run_until_cancelled(&mut a, &mut messages, token).await;
     assert_eq!(outcome.finish, FinishReason::Cancelled);
     assert_eq!(messages.len(), 7);
-    assert_eq!(messages[0], Message::user_text("one"));
+    assert_eq!(messages[0], Message::user_text(padded("one")));
     // the interrupted summary was still billed, as an estimate, and tagged
     assert_eq!(kinds(&a), vec![Chat, Compaction]);
     assert!(a.usage().requests()[1].usage.estimated);
@@ -1085,5 +1094,36 @@ async fn manual_compaction_needs_something_to_replace_and_takes_a_focus() {
             .contains("focus on this: the parser")
     );
     assert_eq!(messages.len(), 2 + 4);
+    assert_eq!(kinds(&a), vec![codeforme_usage::RequestKind::Compaction]);
+}
+
+#[tokio::test]
+async fn a_summary_that_saves_nothing_is_not_applied() {
+    // the part to replace is a few words; the summary (with its heading) is longer
+    let provider = Arc::new(MockProvider::new(vec![MockProvider::text_turn(
+        "Everything so far.",
+        usage_in(10),
+    )]));
+    let mut a = compacting_agent(provider, None, None);
+    let said = |t: &str| Message::assistant(vec![ContentBlock::Text { text: t.into() }]);
+    let mut messages = vec![
+        Message::user_text("hi"),
+        said("yo"),
+        Message::user_text("two"),
+        said("b"),
+        Message::user_text("three"),
+        said("c"),
+    ];
+    let before = messages.clone();
+    let err = a
+        .compact(&mut messages, None, false, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, codeforme_core::CompactError::NotSmaller),
+        "{err}"
+    );
+    assert_eq!(messages, before);
+    // it was asked for, so it is billed
     assert_eq!(kinds(&a), vec![codeforme_usage::RequestKind::Compaction]);
 }

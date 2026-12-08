@@ -811,9 +811,11 @@ mod tests {
         )]));
         let (mut agent, writer) = agent_for(&r, "c1", false, provider.clone(), "mock");
         let reply = |t: &str| Message::assistant(vec![ContentBlock::Text { text: t.into() }]);
+        // enough text before the kept part that a summary is shorter than it
+        let filler = "words ".repeat(100);
         let mut messages = vec![
-            Message::user_text("hello"),
-            reply("hi"),
+            Message::user_text(format!("hello {filler}")),
+            reply(&filler),
             Message::user_text("what is in a.txt?"),
             Message::assistant(vec![ContentBlock::ToolUse {
                 id: "t1".into(),

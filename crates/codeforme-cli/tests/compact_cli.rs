@@ -80,11 +80,16 @@ fn ledger(rig: &Rig) -> String {
     std::fs::read_to_string(rig.data().join("usage.jsonl")).unwrap()
 }
 
+/// A prompt or answer long enough that a summary of it is shorter.
+fn long(word: &str) -> String {
+    format!("{word} {}", "padding ".repeat(60))
+}
+
 /// Two quiet exchanges: too short to compact, so nothing is said and nothing is asked.
 fn two_exchanges(rig: &Rig) {
-    for (prompt, answer) in [("first", "a1"), ("second", "a2")] {
-        let (stdout, stderr) = ok(&rig.run(prompt, &[answer], &[]));
-        assert_eq!(stdout.trim(), answer);
+    for (prompt, answer) in [("first", long("a1")), ("second", long("a2"))] {
+        let (stdout, stderr) = ok(&rig.run(prompt, &[&answer], &[]));
+        assert_eq!(stdout.trim(), answer.trim());
         assert!(!stderr.contains("compact"), "{stderr}");
     }
 }

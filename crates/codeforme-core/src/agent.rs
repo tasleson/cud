@@ -41,6 +41,11 @@ pub enum CompactError {
     Truncated,
     #[error("the model did not write a summary: {0}")]
     Declined(String),
+    #[error(
+        "the summary is about as long as the part it would replace, so nothing was saved; \
+         the conversation is unchanged (`compact_keep_turns` sets how much stays verbatim)"
+    )]
+    NotSmaller,
     #[error("interrupted")]
     Cancelled,
 }
@@ -615,7 +620,7 @@ impl Agent {
             Err(CompactError::BudgetExceeded) => {}
             Err(e) => {
                 auto.blocked = true;
-                if !matches!(e, CompactError::NothingToCompact) {
+                if !matches!(e, CompactError::NothingToCompact | CompactError::NotSmaller) {
                     on_event(AgentEvent::CompactionFailed {
                         error: e.to_string(),
                     });
@@ -717,7 +722,14 @@ impl Agent {
         }
         let summary = summary_message(&text);
         let after = apply_compaction(messages, plan.kept, summary.clone());
-        let tokens_after = self.estimate_with(&self.request_for(&after), None);
+        // Both sides estimated the same way, or the comparison means nothing.
+        let est_before = self.estimate_with(&self.request_for(messages), None);
+        let est_after = self.estimate_with(&self.request_for(&after), None);
+        if est_after >= est_before {
+            return Err(CompactError::NotSmaller);
+        }
+        // The size the server last reported, less what the summary saves.
+        let tokens_after = tokens_before.saturating_sub(est_before - est_after);
         let compaction = Compaction {
             summary,
             meta: CompactionMeta {
