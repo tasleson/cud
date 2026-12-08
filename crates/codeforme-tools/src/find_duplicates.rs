@@ -3,13 +3,12 @@
 
 use crate::limits::cap_output;
 use crate::path::resolve_in_workspace;
-use crate::walk::{Visibility, collect_files};
+use crate::walk::{Visibility, WalkOpts, collect_files, is_scannable};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, plural};
 use duplihere::{Config, DEFAULT_MIN_LINES, Duplicate, Report};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Read;
 use std::path::Path;
 
 pub const DEFAULT_MAX_RESULTS: usize = 20;
@@ -18,10 +17,6 @@ pub const MAX_MAX_RESULTS: usize = 200;
 const SNIPPET_LINES: usize = 6;
 /// Longest snippet line shown, in characters.
 const SNIPPET_LINE_CHARS: usize = 120;
-/// Files larger than this are generated or data, not code worth comparing.
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// A file whose first bytes contain NUL is binary.
-const BINARY_SNIFF_BYTES: usize = 8000;
 /// Locations listed per group before the rest is summarized.
 const MAX_LOCATIONS: usize = 8;
 
@@ -88,20 +83,6 @@ impl Tool for FindDuplicates {
     }
 }
 
-/// Text files of reasonable size: binaries and huge files are not worth comparing.
-fn is_scannable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return false;
-    }
-    let mut head = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(BINARY_SNIFF_BYTES as u64).read_to_end(&mut head))
-        .is_ok_and(|_| !head.contains(&0))
-}
-
 fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<String, ToolError> {
     let mut cfg = Config::default();
     if let Some(n) = input.min_lines {
@@ -116,11 +97,17 @@ fn scan(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<Str
         .max_results
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, MAX_MAX_RESULTS);
-    let files: Vec<_> = collect_files(base, &input.include, &input.exclude, vis)
-        .map_err(ToolError::InvalidInput)?
-        .into_iter()
-        .filter(|p| is_scannable(p))
-        .collect();
+    let files: Vec<_> = collect_files(
+        base,
+        WalkOpts::default(),
+        &input.include,
+        &input.exclude,
+        vis,
+    )
+    .map_err(ToolError::InvalidInput)?
+    .into_iter()
+    .filter(|p| is_scannable(p))
+    .collect();
     if files.is_empty() {
         return Ok("no files to scan\n".into());
     }

@@ -413,6 +413,7 @@ dependencies = [
  "ignore",
  "landlock",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "similar",

@@ -19,6 +19,8 @@ mod lock;
 mod path;
 mod read_file;
 mod sandbox;
+mod scan_secrets;
+mod secrets;
 mod session;
 #[cfg(test)]
 mod testutil;
@@ -45,6 +47,7 @@ pub use lock::{LOCK_FILE, SessionLock};
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
 pub use sandbox::{SandboxConfig, SandboxMode, supported as landlock_supported};
+pub use scan_secrets::ScanSecrets;
 pub use session::{
     Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
     UndoPlan, UndoReport,
@@ -73,6 +76,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(Grep)
         .register(Glob)
         .register(FindDuplicates)
+        .register(ScanSecrets)
         .register(Edit::new(env.clone()))
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
@@ -113,6 +117,7 @@ mod tests {
                 "list_dir",
                 "multi_edit",
                 "read_file",
+                "scan_secrets",
                 "write"
             ]
         );

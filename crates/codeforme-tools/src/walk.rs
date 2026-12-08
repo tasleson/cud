@@ -5,6 +5,7 @@ use codeforme_core::{PathFilter, ToolContext, ToolError};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -123,17 +124,37 @@ impl Visibility {
     }
 }
 
+/// Files larger than this are generated or data, not source worth analysing.
+pub(crate) const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// A file whose first bytes contain NUL is binary.
+const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// Text files of reasonable size: binaries and huge files are not worth comparing.
+pub(crate) fn is_scannable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > MAX_SCAN_FILE_BYTES {
+        return false;
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(BINARY_SNIFF_BYTES as u64).read_to_end(&mut head))
+        .is_ok_and(|_| !head.contains(&0))
+}
+
 /// The regular files below `base` (or `base` itself when it is a file), sorted by path,
-/// as chosen by [`builder`]. `include` and `exclude` are rg-style globs.
+/// as chosen by [`builder`] and `opts`. `include` and `exclude` are rg-style globs.
 pub(crate) fn collect_files(
     base: &Path,
+    opts: WalkOpts,
     include: &[String],
     exclude: &[String],
     vis: &Visibility,
 ) -> Result<Vec<PathBuf>, String> {
     let mut globs = include.to_vec();
     globs.extend(exclude.iter().map(|g| format!("!{g}")));
-    let mut files: Vec<PathBuf> = builder(base, WalkOpts::default(), &globs, vis)?
+    let mut files: Vec<PathBuf> = builder(base, opts, &globs, vis)?
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))

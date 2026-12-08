@@ -835,6 +835,74 @@ fn run_blame(repo: &Repo, input: BlameInput) -> Result<String, ToolError> {
     ))
 }
 
+// ---- added lines, for scan_secrets ----
+
+/// A line the work tree adds relative to HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddedLine {
+    /// Workspace-relative path.
+    pub path: String,
+    /// 1-based line number in the work tree file.
+    pub line: usize,
+    pub text: String,
+}
+
+/// Lines added by the uncommitted changes (staged, unstaged and untracked-but-not-ignored
+/// files) relative to HEAD, limited to `path` when given. Files hidden by permission rules,
+/// binary or oversized files are left out. The second value is the "hidden" note.
+pub(crate) fn added_lines(
+    ctx: &ToolContext,
+    path: Option<&str>,
+) -> Result<(Vec<AddedLine>, String), ToolError> {
+    let repo = Repo::open(ctx)?;
+    let scope = repo.scope(path)?;
+    let head = repo.head_tree_files()?;
+    let index = repo.index_files()?;
+    let mut candidates: BTreeSet<String> = head.keys().chain(index.keys()).cloned().collect();
+    let base = repo.workdir.join(&scope);
+    if base.exists() {
+        let untracked =
+            crate::walk::collect_files(&base, crate::scan_secrets::SCAN_WALK, &[], &[], &repo.vis)
+                .map_err(ToolError::InvalidInput)?;
+        candidates.extend(
+            untracked
+                .iter()
+                .filter_map(|p| p.strip_prefix(&repo.workdir).ok())
+                .map(slash_path),
+        );
+    }
+    let mut out = Vec::new();
+    for p in candidates.iter().filter(|p| in_scope(p, &scope)) {
+        let full = repo.workdir.join(p);
+        if !full.is_file() || !crate::walk::is_scannable(&full) {
+            continue; // deleted, binary or oversized
+        }
+        let new = std::fs::read(&full).map_err(|e| git_err(&format!("cannot read {p}"), e))?;
+        let old = match head.get(p) {
+            Some(b) => repo.blob(b.id)?,
+            None => Vec::new(),
+        };
+        if repo.hide(p) {
+            continue;
+        }
+        let (old, new) = (String::from_utf8_lossy(&old), String::from_utf8_lossy(&new));
+        let shown = p
+            .strip_prefix(&repo.prefix)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or(p);
+        for change in similar::TextDiff::from_lines(old.as_ref(), new.as_ref()).iter_all_changes() {
+            if let (similar::ChangeTag::Insert, Some(i)) = (change.tag(), change.new_index()) {
+                out.push(AddedLine {
+                    path: shown.to_string(),
+                    line: i + 1,
+                    text: change.value().trim_end_matches(['\n', '\r']).to_string(),
+                });
+            }
+        }
+    }
+    Ok((out, repo.vis.note()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1034,37 @@ mod tests {
             "second commit\n\nwith a body",
         );
         (t, c1, c2)
+    }
+
+    #[tokio::test]
+    async fn added_lines_cover_staged_unstaged_and_untracked_changes() {
+        let (t, _, _) = two_commit_repo();
+        let lines = |path: Option<&str>| {
+            let (added, _) = added_lines(&t.fx.ctx(), path).unwrap();
+            added
+                .into_iter()
+                .map(|l| format!("{}:{}:{}", l.path, l.line, l.text))
+                .collect::<Vec<_>>()
+        };
+        assert!(lines(None).is_empty(), "clean tree adds nothing");
+
+        t.fx.write("a.txt", b"one\nTWO\nnew\nthree\n"); // unstaged insert
+        t.fx.write("sub/n.txt", b"x\ny\n"); // untracked
+        t.fx.write("c.txt", b""); // emptied: removes only
+        t.fx.write(".gitignore", b"ign.txt\n");
+        t.fx.write("ign.txt", b"ignored\n");
+        std::fs::remove_file(t.fx.root().join("sub/b.txt")).unwrap(); // deleted
+        assert_eq!(
+            lines(None),
+            [
+                ".gitignore:1:ign.txt",
+                "a.txt:3:new",
+                "sub/n.txt:1:x",
+                "sub/n.txt:2:y"
+            ]
+        );
+        assert_eq!(lines(Some("sub")), ["sub/n.txt:1:x", "sub/n.txt:2:y"]);
+        assert!(added_lines(&t.fx.ctx(), Some("../x")).is_err());
     }
 
     #[tokio::test]
