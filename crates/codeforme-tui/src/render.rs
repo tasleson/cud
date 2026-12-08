@@ -12,6 +12,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use unicode_width::UnicodeWidthStr;
@@ -90,18 +91,18 @@ fn prefixed(prefix: &str, style: Style, text: &str, width: usize) -> Vec<Line<'s
         .collect()
 }
 
-/// One diff-ish line, colored by its first character.
-fn diff_line(text: &str, width: usize) -> Line<'static> {
+/// One diff-ish line, colored by its first character, wrapped to `width` (the pieces of
+/// a long line all keep its color).
+fn diff_lines(text: &str, width: usize) -> Vec<Line<'static>> {
     let style = match text.chars().next() {
         Some('+') => STYLE_ADD,
         Some('-') => STYLE_DEL,
         _ => STYLE_DIM,
     };
-    let clipped = hard_split(&sanitize(text), width.max(1))
+    hard_split(&sanitize(text), width.max(1))
         .into_iter()
-        .next()
-        .unwrap_or_default();
-    Line::from(Span::styled(clipped, style))
+        .map(|piece| Line::from(Span::styled(piece, style)))
+        .collect()
 }
 
 fn tool_lines(t: &ToolEntry, expanded: bool, width: usize) -> Vec<Line<'static>> {
@@ -131,7 +132,8 @@ fn tool_lines(t: &ToolEntry, expanded: bool, width: usize) -> Vec<Line<'static>>
     if let Some(p) = &t.preview {
         lines.extend(
             p.lines()
-                .map(|l| indent(diff_line(l, width.saturating_sub(2)))),
+                .flat_map(|l| diff_lines(l, width.saturating_sub(2)))
+                .map(indent),
         );
     }
     if let Some((is_error, content)) = &t.result {
@@ -469,6 +471,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 keys,
                 permission_lines(prompt, width),
                 *scroll,
+                &app.modal_view,
             );
         }
         Some(Modal::Undo {
@@ -489,6 +492,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 keys,
                 undo_lines(preview, width),
                 *scroll,
+                &app.modal_view,
             );
         }
         None => {}
@@ -565,7 +569,7 @@ pub fn permission_lines(p: &PermissionPrompt, width: usize) -> Vec<Line<'static>
     }
     lines.push(Line::default());
     if let Some(preview) = &p.preview {
-        lines.extend(preview.lines().map(|l| diff_line(l, width)));
+        lines.extend(preview.lines().flat_map(|l| diff_lines(l, width)));
     }
     lines
 }
@@ -598,6 +602,18 @@ pub fn undo_lines(preview: &UndoPreview, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// How many lines of a modal body fit and where to start: while more is hidden below, the
+/// last row is spent on a "more lines" marker.
+fn modal_window(len: usize, rows: usize, scroll: usize) -> (usize, usize) {
+    let top = scroll.min(len.saturating_sub(rows));
+    let shown = if top + rows < len {
+        rows.saturating_sub(1)
+    } else {
+        rows
+    };
+    (top, shown)
+}
+
 fn draw_modal(
     frame: &mut Frame,
     area: Rect,
@@ -605,6 +621,7 @@ fn draw_modal(
     keys: &str,
     body: Vec<Line<'static>>,
     scroll: usize,
+    view: &Cell<ViewMetrics>,
 ) {
     let rect = modal_rect(area, u16::try_from(body.len() + 2).unwrap_or(u16::MAX));
     frame.render_widget(Clear, rect);
@@ -615,14 +632,25 @@ fn draw_modal(
         .title_bottom(keys.to_string());
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let max_top = body.len().saturating_sub(usize::from(inner.height));
-    let top = scroll.min(max_top);
-    let visible: Vec<Line<'static>> = body
-        .into_iter()
-        .skip(top)
-        .take(usize::from(inner.height))
-        .collect();
+    let rows = usize::from(inner.height);
+    view.set(ViewMetrics {
+        total_lines: body.len(),
+        height: rows,
+    });
+    let (top, shown) = modal_window(body.len(), rows, scroll);
+    let hidden = body.len() - (top + shown);
+    let mut visible: Vec<Line<'static>> = body.into_iter().skip(top).take(shown).collect();
+    if hidden > 0 {
+        visible.push(Line::from(Span::styled(
+            format!("... {hidden} more line{} below (Down)", plural(hidden)),
+            STYLE_WARN,
+        )));
+    }
     frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 #[cfg(test)]
@@ -914,6 +942,105 @@ mod tests {
         }
         let s = screen(&app);
         assert!(s.contains("+ line 39") && !s.contains("+ line 0\n"), "{s}");
+    }
+
+    fn big_prompt(preview: String) -> Event {
+        Event::Permission(PermissionPrompt {
+            id: 1,
+            tool: "write".into(),
+            summary: "write big.txt".into(),
+            preview: Some(preview),
+            always: None,
+        })
+    }
+
+    #[test]
+    fn long_preview_lines_wrap_instead_of_being_cut() {
+        let long = format!("+ {}END", "x".repeat(150));
+        let p = PermissionPrompt {
+            id: 1,
+            tool: "write".into(),
+            summary: "s".into(),
+            preview: Some(long.clone()),
+            always: None,
+        };
+        for width in [20usize, 40, 78] {
+            let pieces: Vec<String> = permission_lines(&p, width)
+                .iter()
+                .skip(2)
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .filter(|t| !t.is_empty())
+                .collect();
+            assert!(pieces.iter().all(|t| t.width() <= width), "{pieces:?}");
+            assert_eq!(pieces.concat(), long, "width {width}: nothing is lost");
+        }
+        // every piece of a deleted line is red
+        let del = diff_lines(&format!("- {}", "y".repeat(100)), 30);
+        assert!(del.len() > 1);
+        assert!(del.iter().all(|l| l.spans[0].style == STYLE_DEL));
+    }
+
+    #[test]
+    fn modal_shows_how_much_is_below_and_scroll_stops_at_the_end() {
+        let mut app = app();
+        let preview = (0..40)
+            .map(|i| format!("+ line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let t0 = std::time::Instant::now();
+        app.update_at(big_prompt(preview), t0);
+        let first = screen(&app);
+        assert!(first.contains("more lines below"), "{first}");
+        // far more presses than there are lines
+        let later = t0 + std::time::Duration::from_secs(1);
+        for _ in 0..200 {
+            app.update_at(
+                Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                later,
+            );
+            draw_app(&app);
+        }
+        let Some(Modal::Permission { scroll, .. }) = &app.modal else {
+            panic!("modal closed");
+        };
+        let view = app.modal_view.get();
+        assert_eq!(*scroll, view.total_lines - view.height, "{view:?}");
+        let last = screen(&app);
+        assert!(
+            last.contains("+ line 39") && !last.contains("more line"),
+            "{last}"
+        );
+        // one Up shows the marker with a singular count
+        app.update_at(
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            later,
+        );
+        assert!(screen(&app).contains("... 2 more lines below"));
+    }
+
+    #[test]
+    fn modal_window_table() {
+        // (body lines, rows, scroll) -> (first line, lines shown before the marker)
+        for ((len, rows, scroll), want) in [
+            ((5, 10, 0), (0, 10)),
+            ((10, 10, 3), (0, 10)),
+            ((40, 10, 0), (0, 9)),
+            ((40, 10, 30), (30, 10)),
+            ((40, 10, 999), (30, 10)),
+            ((40, 10, 29), (29, 9)),
+            ((3, 0, 0), (0, 0)),
+        ] {
+            assert_eq!(
+                modal_window(len, rows, scroll),
+                want,
+                "{len} {rows} {scroll}"
+            );
+        }
     }
 
     #[test]

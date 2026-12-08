@@ -410,6 +410,8 @@ pub struct App {
     pub view: Cell<ViewMetrics>,
     /// Rendered transcript lines, kept between frames.
     pub render_cache: RefCell<RenderCache>,
+    /// How the open modal's body was last laid out, so its scrolling stays in range.
+    pub modal_view: Cell<ViewMetrics>,
     workspace: PathBuf,
     /// The time of the event being handled, and when the open modal appeared.
     now: Instant,
@@ -462,6 +464,7 @@ impl App {
             scroll_top: None,
             view: Cell::new(ViewMetrics::default()),
             render_cache: RefCell::default(),
+            modal_view: Cell::new(ViewMetrics::default()),
             workspace,
             now: Instant::now(),
             modal_opened: Instant::now(),
@@ -641,6 +644,7 @@ impl App {
                     None => {
                         self.modal = Some(Modal::Permission { prompt, scroll: 0 });
                         self.modal_opened = self.now;
+                        self.modal_view.set(ViewMetrics::default());
                     }
                     Some(_) => self.queued.push_back(prompt),
                 }
@@ -663,6 +667,7 @@ impl App {
                             scroll: 0,
                         });
                         self.modal_opened = self.now;
+                        self.modal_view.set(ViewMetrics::default());
                     }
                     Ok(_) => {}
                     Err(e) => self.push_notice(NoticeLevel::Error, e),
@@ -711,6 +716,7 @@ impl App {
             .pop_front()
             .map(|prompt| Modal::Permission { prompt, scroll: 0 });
         self.modal_opened = self.now;
+        self.modal_view.set(ViewMetrics::default());
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
@@ -843,6 +849,11 @@ impl App {
             KeyCode::PageUp => *scroll = scroll.saturating_sub(PAGE_STEP),
             KeyCode::PageDown => *scroll += PAGE_STEP,
             _ => {}
+        }
+        // stay within the body once it has been laid out
+        let view = self.modal_view.get();
+        if view.height > 0 {
+            *scroll = (*scroll).min(view.total_lines.saturating_sub(view.height));
         }
         match &self.modal {
             Some(Modal::Permission { prompt, .. }) => {
