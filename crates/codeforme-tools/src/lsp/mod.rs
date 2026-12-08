@@ -100,7 +100,7 @@ impl Launcher for SandboxLauncher {
         };
         let prepared = prepare(&self.sandbox, &self.workspace);
         let sandboxed = matches!(prepared, Prepared::Enforced(_));
-        let (mut child, note) = spawn_with_stdin(&spec, prepared, Stdio::piped()).map_err(|e| {
+        let (mut child, note) = spawn_with_stdin(&spec, prepared, Stdio::piped(), true).map_err(|e| {
             if sandboxed && e.raw_os_error() == Some(RESTRICT_FAILED_ERRNO) {
                 std::io::Error::other(format!(
                     "Landlock restriction failed ({e}); set sandbox = \"off\" to run unsandboxed"

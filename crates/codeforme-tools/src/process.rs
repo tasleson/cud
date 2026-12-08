@@ -142,6 +142,43 @@ fn detach_from_terminal() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Have the kernel SIGKILL the child when the process that started it dies, even by SIGKILL,
+/// which no handler or destructor can answer. `parent` is that process's id, taken before the
+/// fork: a parent that died in between left the child with another one and the signal would
+/// never come, so the child refuses to start.
+///
+/// Linux delivers the signal when the *thread* that forked ends, not the process. A server
+/// must therefore be started from a thread that lives as long as the session (a runtime
+/// worker or the main thread), never from a `spawn_blocking` thread, which the runtime lets
+/// go after a few idle seconds.
+#[cfg(target_os = "linux")]
+fn die_with_parent(parent: libc::pid_t) -> std::io::Result<()> {
+    // SAFETY: prctl and getppid are async-signal-safe plain syscalls.
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::getppid() != parent {
+            return Err(std::io::Error::other(
+                "the parent process ended while starting",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_parent(_parent: libc::pid_t) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// SIGKILL the whole process group of a child we started with `setsid`.
 fn kill_group(pgid: u32) {
     // SAFETY: plain syscall with integer arguments; a stale group id yields ESRCH.
@@ -218,14 +255,16 @@ pub(crate) fn spawn(
     spec: &Spec<'_>,
     sandbox: Prepared,
 ) -> std::io::Result<(tokio::process::Child, Option<String>)> {
-    spawn_with_stdin(spec, sandbox, Stdio::null())
+    spawn_with_stdin(spec, sandbox, Stdio::null(), false)
 }
 
-/// [`spawn`] with a choice of standard input: a language server talks over a pipe.
+/// [`spawn`] with a choice of standard input (a language server talks over a pipe) and of
+/// whether the child must die with this process (see [`die_with_parent`]).
 pub(crate) fn spawn_with_stdin(
     spec: &Spec<'_>,
     sandbox: Prepared,
     stdin: Stdio,
+    kill_with_parent: bool,
 ) -> std::io::Result<(tokio::process::Child, Option<String>)> {
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args)
@@ -247,6 +286,13 @@ pub(crate) fn spawn_with_stdin(
     // the sandbox's closure and so runs first.
     unsafe {
         cmd.pre_exec(detach_from_terminal);
+    }
+    if kill_with_parent {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the closure only makes async-signal-safe syscalls; it runs after `setsid`.
+        unsafe {
+            cmd.pre_exec(move || die_with_parent(parent));
+        }
     }
     let note = match sandbox {
         Prepared::Off => None,
@@ -328,6 +374,7 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn capped_unit() {
@@ -383,6 +430,62 @@ mod tests {
         let whole = format!("x{}", "\u{e9}".repeat(HEAD_BYTES / 2));
         c.push(whole.as_bytes());
         assert_eq!(c.render(), whole);
+    }
+
+    /// Start `sleep` from a thread that then ends, and say whether the child outlived it.
+    #[cfg(target_os = "linux")]
+    fn outlives_its_spawning_thread(kill_with_parent: bool, wait: Duration) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let args = [OsString::from("60")];
+                let spec = Spec {
+                    program: OsStr::new("sleep"),
+                    args: &args,
+                    cwd: Path::new("/"),
+                    env: &[],
+                    env_remove: &[],
+                    timeout: Duration::from_secs(5),
+                    stdout: Limits::default(),
+                    stderr: Limits::default(),
+                };
+                let (child, _) =
+                    spawn_with_stdin(&spec, Prepared::Off, Stdio::null(), kill_with_parent)
+                        .unwrap();
+                tx.send(child.id().unwrap()).unwrap();
+                // dropping the handle would kill it too, which is not what is tested
+                std::mem::forget(child);
+            });
+        });
+        let pid = rx.recv().unwrap() as libc::pid_t;
+        let gone = |pid| {
+            // a killed child lingers as a zombie until whoever inherited it reaps it
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+                .unwrap_or(true)
+        };
+        let deadline = Instant::now() + wait;
+        while !gone(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = !gone(pid);
+        // SAFETY: plain syscall on a process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        alive
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_dies_with_the_thread_that_started_it_only_when_asked() {
+        assert!(outlives_its_spawning_thread(
+            false,
+            Duration::from_millis(500)
+        ));
+        assert!(!outlives_its_spawning_thread(true, Duration::from_secs(5)));
     }
 
     #[tokio::test]

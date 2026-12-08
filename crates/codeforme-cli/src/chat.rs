@@ -5,6 +5,7 @@ use crate::ChatArgs;
 use crate::config::Config;
 use crate::report::run_summary;
 use crate::review::{Prepared as ReviewPrepared, prepare_here};
+use crate::run::signal_exit_code;
 use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
 use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
 use crate::terminal::{Terminal, TerminalGuard, restore};
@@ -298,12 +299,6 @@ fn spawn_ticker(tx: UnboundedSender<Msg>) {
 /// The first one asks the loop to quit; a second one exits at once, for a loop that is stuck.
 struct SignalWatcher {
     streams: Vec<(i32, tokio::signal::unix::Signal)>,
-}
-
-/// The process exit status for death by signal, by the Unix convention.
-fn signal_exit_code(signal: i32) -> u8 {
-    const SIGNAL_EXIT_BASE: i32 = 128;
-    u8::try_from(SIGNAL_EXIT_BASE + signal).unwrap_or(u8::MAX)
 }
 
 /// Remembers that a signal was already seen.

@@ -14,23 +14,50 @@ use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
 const EXIT_INTERRUPTED: u8 = 130;
+/// Added to a signal's number for the exit status of a process that it ended.
+const SIGNAL_EXIT_BASE: i32 = 128;
 
-/// First Ctrl-C cancels the run gracefully (so partial usage is still recorded and
-/// reported); a second one exits immediately.
-fn spawn_interrupt_handler(cancel: CancellationToken) {
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
-            return;
-        }
-        cancel.cancel();
-        if tokio::signal::ctrl_c().await.is_ok() {
-            std::process::exit(i32::from(EXIT_INTERRUPTED));
-        }
-    });
+/// The process exit status for death by signal, by the Unix convention.
+pub(crate) fn signal_exit_code(signal: i32) -> u8 {
+    u8::try_from(SIGNAL_EXIT_BASE + signal).unwrap_or(u8::MAX)
+}
+
+/// The first SIGINT, SIGTERM or SIGHUP cancels the run gracefully (so partial usage is still
+/// recorded and reported); a second one exits immediately. Returns the number of the signal
+/// that cancelled, 0 until one did.
+fn spawn_interrupt_handler(cancel: CancellationToken) -> Arc<AtomicI32> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let first = Arc::new(AtomicI32::new(0));
+    for kind in [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+    ] {
+        let Ok(mut stream) = signal(kind) else {
+            continue;
+        };
+        let (cancel, first) = (cancel.clone(), first.clone());
+        let number = kind.as_raw_value();
+        tokio::spawn(async move {
+            while stream.recv().await.is_some() {
+                if first
+                    .compare_exchange(0, number, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    // exiting runs no destructors, which would kill the language servers
+                    codeforme_tools::kill_language_servers();
+                    std::process::exit(i32::from(signal_exit_code(number)));
+                }
+                cancel.cancel();
+            }
+        });
+    }
+    first
 }
 
 /// One agent turn from the command line, whichever subcommand asked for it.
@@ -118,7 +145,7 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         );
     }
     let cancel = CancellationToken::new();
-    spawn_interrupt_handler(cancel.clone());
+    let signalled = spawn_interrupt_handler(cancel.clone());
     session.set_cancel(cancel);
     let ledger = session.ledger.clone();
 
@@ -259,7 +286,10 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         None => 0,
         Some(msg) if outcome.finish == FinishReason::Cancelled => {
             eprintln!("{msg}");
-            EXIT_INTERRUPTED
+            match signalled.load(Ordering::SeqCst) {
+                0 => EXIT_INTERRUPTED,
+                number => signal_exit_code(number),
+            }
         }
         Some(msg) => {
             eprintln!("{msg}");
