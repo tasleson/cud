@@ -10,7 +10,9 @@ use codeforme_core::{
 };
 use codeforme_perm::{Mode, Prompter};
 use codeforme_providers::anthropic::Effort;
-use codeforme_tools::{ConversationWriter, NoticeSink, SessionMeta, SessionStore, user_turn};
+use codeforme_tools::{
+    ConversationWriter, NoticeSink, SessionLock, SessionMeta, SessionStore, user_turn,
+};
 use codeforme_usage::{Cost, Ledger, UsageTracker};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -153,6 +155,8 @@ pub struct Session {
     pub ledger: Option<Ledger>,
     pub store: SessionStore,
     conversation: Arc<ConversationWriter>,
+    /// Held while the session is in use; dropping the session releases it.
+    _lock: SessionLock,
     /// Messages the conversation already had when it was opened.
     pub resumed_messages: usize,
     /// Problems found while starting that the user should see (the caller decides where).
@@ -172,12 +176,23 @@ fn new_session_id() -> String {
     }
 }
 
-/// Find the session to resume and load its conversation.
+/// A session picked for resuming, locked and with its conversation loaded.
+struct Previous {
+    meta: SessionMeta,
+    messages: Vec<Message>,
+    /// What had to be repaired to load the conversation.
+    warnings: Vec<String>,
+    lock: SessionLock,
+}
+
+/// Find the session to resume, lock it, and load its conversation. The lock comes first:
+/// loading may repair the conversation file.
 fn load_previous(
     store: &SessionStore,
+    sessions: &std::path::Path,
     resume: &Resume,
     workspace: &std::path::Path,
-) -> Result<Option<(SessionMeta, Vec<Message>)>> {
+) -> Result<Option<Previous>> {
     let meta = match resume {
         Resume::New => return Ok(None),
         Resume::Latest => store.latest_in_workspace(workspace).with_context(|| {
@@ -203,23 +218,43 @@ fn load_previous(
             here.display()
         );
     }
-    let messages = store.load_conversation(&meta.id)?;
-    Ok(Some((meta, messages)))
+    let lock = SessionLock::acquire(&sessions.join(&meta.id), &meta.id)?;
+    let loaded = store.load_conversation_checked(&meta.id)?;
+    Ok(Some(Previous {
+        meta,
+        messages: loaded.messages,
+        warnings: loaded.warnings,
+        lock,
+    }))
 }
 
 /// What [`prepare`] needs to know before the first prompt.
 pub struct Prepared {
     pub previous: Option<(SessionMeta, Vec<Message>)>,
     pub choice: Choice,
+    /// Repairs made while loading the resumed conversation, for the user to see. Whoever
+    /// shows them takes them; what is left goes into the session's warnings.
+    pub warnings: Vec<String>,
+    /// Lock on the resumed session, passed on to the [`Session`].
+    lock: Option<SessionLock>,
 }
 
 /// Look up the session to resume (if any) and settle provider, model and effort.
 pub fn prepare(config: &Config, requested: &Requested, resume: &Resume) -> Result<Prepared> {
     let dir = sessions_dir().context("cannot determine the data directory for sessions")?;
     let workspace = std::env::current_dir()?;
-    let previous = load_previous(&SessionStore::new(dir), resume, &workspace)?;
-    let choice = choose(config, requested, previous.as_ref().map(|(m, _)| m))?;
-    Ok(Prepared { previous, choice })
+    let previous = load_previous(&SessionStore::new(&dir), &dir, resume, &workspace)?;
+    let choice = choose(config, requested, previous.as_ref().map(|p| &p.meta))?;
+    let (previous, warnings, lock) = match previous {
+        Some(p) => (Some((p.meta, p.messages)), p.warnings, Some(p.lock)),
+        None => (None, Vec::new(), None),
+    };
+    Ok(Prepared {
+        previous,
+        choice,
+        warnings,
+        lock,
+    })
 }
 
 impl Prepared {
@@ -231,7 +266,12 @@ impl Prepared {
         options: &SessionOptions,
         first_prompt: &str,
     ) -> Result<Session> {
-        let Prepared { previous, choice } = self;
+        let Prepared {
+            previous,
+            choice,
+            warnings: load_warnings,
+            lock,
+        } = self;
         let pricing = config.pricing_table();
         let budget = options.budget.or(config.budget_usd);
         if let Some(b) = budget.filter(|b| !b.is_finite() || *b < 0.0) {
@@ -246,7 +286,7 @@ impl Prepared {
         if let Some(l) = ledger.clone() {
             tracker = tracker.with_ledger(l);
         }
-        let mut warnings = Vec::new();
+        let mut warnings = load_warnings;
         if budget.is_some() && !tracker.has_price(&choice.model) {
             warnings.push(format!(
                 "no pricing for `{}`, so the budget cannot be enforced (add pricing to config)",
@@ -287,6 +327,7 @@ impl Prepared {
             sessions_dir: sessions.clone(),
             meta,
             resume,
+            lock,
             mode: options.mode,
             permissions: config.permissions.clone(),
             sandbox: config.sandbox,
@@ -313,6 +354,7 @@ impl Prepared {
             ledger,
             store: SessionStore::new(sessions),
             conversation: wiring.conversation,
+            _lock: wiring.lock,
             warnings,
         })
     }
@@ -427,6 +469,7 @@ mod tests {
             sessions_dir: r.sessions.clone(),
             meta,
             resume,
+            lock: None,
             mode: Mode::AutoYes,
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
@@ -526,6 +569,7 @@ mod tests {
                 ..SessionMeta::default()
             },
             resume: false,
+            lock: None,
             mode: Mode::AutoYes,
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
@@ -567,8 +611,8 @@ mod tests {
             }
         }
         let pick = |resume: &Resume, ws: &std::path::Path| {
-            load_previous(&r.store, resume, ws)
-                .map(|p| p.map(|(m, msgs)| (m.id, msgs.len())))
+            load_previous(&r.store, &r.sessions, resume, ws)
+                .map(|p| p.map(|p| (p.meta.id, p.messages.len())))
                 .map_err(|e| e.to_string())
         };
         assert_eq!(pick(&Resume::New, &r.ws), Ok(None));
@@ -597,6 +641,67 @@ mod tests {
         let list = crate::sessions_cmd::format_sessions(&r.store.list());
         assert!(list.contains("no conversation"), "{list}");
         assert!(list.contains("1 turn, 1 msg"), "{list}");
+    }
+
+    /// A session is used by one process at a time: while one holds it, resuming it again
+    /// (by id or as the latest) is refused with the pid, and it is free again afterwards.
+    #[test]
+    fn a_session_in_use_cannot_be_resumed_a_second_time() {
+        let r = rig();
+        let cp = Checkpoints::create(&r.sessions, &meta("busy", &r.ws, 1)).unwrap();
+        ConversationWriter::open(cp.session_dir())
+            .unwrap()
+            .append(&Message::user_text("hi"));
+        let first = load_previous(&r.store, &r.sessions, &Resume::Id("busy".into()), &r.ws)
+            .unwrap()
+            .expect("resumed");
+        for resume in [Resume::Id("busy".into()), Resume::Latest] {
+            let err = load_previous(&r.store, &r.sessions, &resume, &r.ws)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(
+                err.contains("session busy is in use by pid ")
+                    && err.contains(&std::process::id().to_string()),
+                "{err}"
+            );
+        }
+        // wiring the same session for writing is refused too
+        let opts = |lock| WiringOptions {
+            workspace_root: &r.ws,
+            sessions_dir: r.sessions.clone(),
+            meta: meta("busy", &r.ws, 1),
+            resume: true,
+            lock,
+            mode: Mode::AutoYes,
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxMode::Off,
+            sandbox_write_paths: vec![],
+            prompter: Arc::new(UnavailablePrompter),
+            notices: None,
+        };
+        let err = wire(opts(None)).err().expect("refused").to_string();
+        assert!(err.contains("is in use by"), "{err}");
+        // the holder hands its lock to the wiring, which keeps it
+        let w = wire(opts(Some(first.lock))).unwrap();
+        assert!(load_previous(&r.store, &r.sessions, &Resume::Latest, &r.ws).is_err());
+        drop(w);
+        assert!(load_previous(&r.store, &r.sessions, &Resume::Latest, &r.ws).is_ok());
+    }
+
+    #[test]
+    fn repairs_made_while_loading_a_conversation_are_returned_as_warnings() {
+        let r = rig();
+        let cp = Checkpoints::create(&r.sessions, &meta("torn", &r.ws, 1)).unwrap();
+        let path = cp.session_dir().join(codeforme_tools::CONVERSATION_FILE);
+        let good = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n";
+        std::fs::write(&path, format!("{good}{{\"role\":\"as")).unwrap();
+        let p = load_previous(&r.store, &r.sessions, &Resume::Id("torn".into()), &r.ws)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.messages.len(), 1);
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].contains("incomplete"), "{:?}", p.warnings);
     }
 
     #[test]

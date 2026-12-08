@@ -93,7 +93,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         requested.provider_override = Some(mock_script::load(script)?);
     }
     let resume = Resume::from_flags(args.continue_latest, args.resume.as_deref());
-    let prepared = prepare(&config, &requested, &resume)?;
+    let mut prepared = prepare(&config, &requested, &resume)?;
 
     let mode = if args.yes {
         Mode::AutoYes
@@ -136,6 +136,9 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         today,
     );
     let mut app = App::new(status, workspace);
+    for w in std::mem::take(&mut prepared.warnings) {
+        app.push_notice(NoticeLevel::Warning, w);
+    }
     if let Some((meta, messages)) = &prepared.previous {
         app.load_history(messages);
         app.push_notice(

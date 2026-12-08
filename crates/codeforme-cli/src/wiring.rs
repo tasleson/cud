@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
 use codeforme_tools::{
-    Checkpoints, ConversationWriter, NoticeSink, SandboxConfig, SandboxMode, SessionMeta, ToolEnv,
-    registry_with_env,
+    Checkpoints, ConversationWriter, NoticeSink, SandboxConfig, SandboxMode, SessionLock,
+    SessionMeta, ToolEnv, registry_with_env,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -18,6 +18,8 @@ pub struct Wiring {
     pub registry: ToolRegistry,
     pub gate: Arc<dyn ToolGate>,
     pub conversation: Arc<ConversationWriter>,
+    /// Keeps other processes off the session for as long as it is held.
+    pub lock: SessionLock,
 }
 
 pub struct WiringOptions<'a> {
@@ -28,6 +30,9 @@ pub struct WiringOptions<'a> {
     pub meta: SessionMeta,
     /// Reopen the existing session `meta.id` instead of creating it.
     pub resume: bool,
+    /// The session's lock if the caller already took it (it must, to load a conversation
+    /// safely); otherwise it is taken here.
+    pub lock: Option<SessionLock>,
     pub mode: Mode,
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxMode,
@@ -67,12 +72,24 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         workspace_root: root,
         ..opts.meta
     };
+    // A resumed session is locked before its metadata is rewritten.
+    let mut lock = opts.lock;
+    if opts.resume && lock.is_none() {
+        lock = Some(SessionLock::acquire(
+            &opts.sessions_dir.join(&meta.id),
+            &meta.id,
+        )?);
+    }
     let checkpoints = if opts.resume {
         Checkpoints::resume(&opts.sessions_dir, &meta)
     } else {
         Checkpoints::create(&opts.sessions_dir, &meta)
     };
     let checkpoints = Arc::new(checkpoints.context("cannot set up the undo checkpoint store")?);
+    let lock = match lock {
+        Some(l) => l,
+        None => SessionLock::acquire(checkpoints.session_dir(), &meta.id)?,
+    };
     let conversation = Arc::new(
         ConversationWriter::open(checkpoints.session_dir())
             .context("cannot set up the conversation file")?,
@@ -94,6 +111,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         registry,
         gate,
         conversation,
+        lock,
     })
 }
 
@@ -379,6 +397,7 @@ mod tests {
                 ..SessionMeta::default()
             },
             resume: false,
+            lock: None,
             mode: Mode::Normal,
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
