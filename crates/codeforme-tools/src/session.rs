@@ -389,9 +389,71 @@ pub struct UndoReport {
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub meta: SessionMeta,
-    /// Distinct files with a checkpoint that has not been undone.
+    /// Distinct files the session changed, including ones whose changes were undone.
     pub files_changed: usize,
+    /// Turns that still have a checkpoint, so can still be undone.
     pub turns: usize,
+    /// Turns already reverted by `undo`.
+    pub turns_undone: usize,
+}
+
+/// What `undo` events in a session's log say was reverted.
+#[derive(Debug, Default)]
+struct UndoHistory {
+    turns: HashSet<u32>,
+    files: HashSet<PathBuf>,
+    /// Files reverted by undos that predate the `files` field: only a count is known.
+    legacy_files: usize,
+}
+
+impl UndoHistory {
+    fn read(log: &Path) -> UndoHistory {
+        let mut h = UndoHistory::default();
+        let Ok(text) = fs::read_to_string(log) else {
+            return h;
+        };
+        for v in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["event"] == "undo")
+        {
+            let turns = v["turns"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|t| u32::try_from(t.as_u64()?).ok())
+                    .collect::<Vec<_>>()
+            });
+            if let (Some(turns), Some(files)) = (turns, v["files"].as_array()) {
+                h.turns.extend(turns);
+                h.files
+                    .extend(files.iter().filter_map(|f| f.as_str()).map(PathBuf::from));
+            } else if let Some(detail) = v["detail"].as_str() {
+                h.add_legacy(detail);
+            }
+        }
+        h
+    }
+
+    /// Parses `turns [3, 2]: 1 restored, 1 deleted, 0 directories removed`.
+    fn add_legacy(&mut self, detail: &str) {
+        let Some((turns, counts)) = detail
+            .strip_prefix("turns [")
+            .and_then(|r| r.split_once("]: "))
+        else {
+            return;
+        };
+        self.turns.extend(
+            turns
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok()),
+        );
+        let n = |word: &str| {
+            counts
+                .split(", ")
+                .find_map(|c| c.strip_suffix(word)?.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        self.legacy_files += n(" restored") + n(" deleted");
+    }
 }
 
 pub struct SessionStore {
@@ -484,10 +546,13 @@ impl SessionStore {
                         files.extend(idx.entries.into_iter().map(|e| e.path));
                     }
                 }
+                let undone = UndoHistory::read(&self.dir.join(&id).join(LOG_FILE));
+                files.extend(undone.files);
                 Some(SessionSummary {
                     meta,
-                    files_changed: files.len(),
+                    files_changed: files.len() + undone.legacy_files,
                     turns: turns.len(),
+                    turns_undone: undone.turns.len(),
                 })
             })
             .collect();
@@ -738,6 +803,8 @@ impl SessionStore {
         }
         let line = serde_json::json!({
             "ts": now_secs(), "event": "undo",
+            "turns": plan.turns,
+            "files": plan.files.iter().map(|f| f.path.to_string_lossy()).collect::<Vec<_>>(),
             "detail": format!(
                 "turns {:?}: {} restored, {} deleted, {} directories removed",
                 plan.turns, report.restored, report.deleted, report.dirs_removed
@@ -961,6 +1028,11 @@ mod tests {
         assert_eq!(plan.turns, vec![3]);
         assert_eq!(plan.files.len(), 1);
         r.store.apply_undo(&plan, false).unwrap();
+        let summary = &r.store.list()[0];
+        assert_eq!(
+            (summary.turns, summary.turns_undone, summary.files_changed),
+            (2, 1, 3)
+        );
         assert_eq!(r.read("sub/n.txt"), "new\n");
         assert_eq!(r.read("a.txt"), "a3\n");
 
@@ -982,7 +1054,19 @@ mod tests {
         // nothing left
         let e = r.store.plan_undo("s1", 1, &r.ws).unwrap_err().to_string();
         assert!(e.contains("no changes to undo"), "{e}");
-        assert_eq!(r.store.list()[0].files_changed, 0);
+        let summary = &r.store.list()[0];
+        assert_eq!(
+            (summary.turns, summary.turns_undone, summary.files_changed),
+            (0, 3, 3)
+        );
+    }
+
+    #[test]
+    fn legacy_undo_log_lines_still_count() {
+        let mut h = UndoHistory::default();
+        h.add_legacy("turns [3, 2]: 1 restored, 2 deleted, 0 directories removed");
+        h.add_legacy("garbage");
+        assert_eq!((h.turns.len(), h.legacy_files), (2, 3));
     }
 
     #[tokio::test]

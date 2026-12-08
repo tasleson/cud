@@ -40,6 +40,24 @@ fn local_time(secs: u64) -> String {
         )
 }
 
+/// `3 files changed`, with how much of it was undone: `(undone)` or `(1 turn of 2 undone)`.
+fn files_label(s: &SessionSummary) -> String {
+    let files = format!(
+        "{} file{} changed",
+        s.files_changed,
+        plural(s.files_changed)
+    );
+    match (s.turns, s.turns_undone) {
+        (_, 0) => files,
+        (0, _) => format!("{files} (undone)"),
+        (live, undone) => format!(
+            "{files} ({undone} turn{} of {} undone)",
+            plural(undone),
+            live + undone
+        ),
+    }
+}
+
 pub fn format_sessions(list: &[SessionSummary]) -> String {
     if list.is_empty() {
         return "no sessions recorded yet\n".into();
@@ -47,12 +65,11 @@ pub fn format_sessions(list: &[SessionSummary]) -> String {
     let mut out = String::new();
     for s in list {
         out.push_str(&format!(
-            "{}  {}  {}  {} file{} changed  {}\n",
+            "{}  {}  {}  {}  {}\n",
             s.meta.id,
             local_time(s.meta.started_at),
             s.meta.workspace_root.display(),
-            s.files_changed,
-            plural(s.files_changed),
+            files_label(s),
             preview(&s.meta.prompt),
         ));
     }
@@ -314,6 +331,50 @@ mod tests {
         forced.force = true;
         undo_with(&store, &forced, d.path(), || Ok(true), &mut Vec::new()).unwrap();
         assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
+    }
+
+    #[test]
+    fn files_label_table() {
+        // (files changed, live turns, undone turns) -> label
+        for ((files, turns, turns_undone), want) in [
+            ((0, 0, 0), "0 files changed"),
+            ((1, 1, 0), "1 file changed"),
+            ((3, 2, 0), "3 files changed"),
+            ((1, 0, 1), "1 file changed (undone)"),
+            ((4, 0, 2), "4 files changed (undone)"),
+            ((3, 1, 1), "3 files changed (1 turn of 2 undone)"),
+            ((3, 1, 2), "3 files changed (2 turns of 3 undone)"),
+        ] {
+            let s = SessionSummary {
+                meta: SessionMeta {
+                    id: "s".into(),
+                    workspace_root: PathBuf::from("/w"),
+                    started_at: 0,
+                    prompt: String::new(),
+                    model: None,
+                },
+                files_changed: files,
+                turns,
+                turns_undone,
+            };
+            assert_eq!(files_label(&s), want);
+        }
+    }
+
+    #[test]
+    fn sessions_listing_distinguishes_undone_from_unchanged() {
+        let (_d, store, ws) = setup();
+        let listing = |store: &SessionStore| format_sessions(&store.list());
+        assert!(
+            listing(&store).contains("2 files changed  fix"),
+            "never undone"
+        );
+        undo_with(&store, &args(true), &ws, || Ok(true), &mut Vec::new()).unwrap();
+        assert!(
+            listing(&store).contains("2 files changed (undone)  fix"),
+            "{}",
+            listing(&store)
+        );
     }
 
     #[test]
