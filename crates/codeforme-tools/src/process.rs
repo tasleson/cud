@@ -81,6 +81,12 @@ impl Capped {
         }
     }
 
+    /// Whether bytes were dropped.
+    pub(crate) fn truncated(&self) -> bool {
+        let tail = self.tail.len().min(self.limits.tail);
+        self.total > (self.head.len() + tail) as u64
+    }
+
     pub(crate) fn render(&self) -> String {
         let tail = &self.tail[self.tail.len().saturating_sub(self.limits.tail)..];
         let kept = (self.head.len() + tail.len()) as u64;
@@ -314,11 +320,13 @@ mod tests {
         let mut c = Capped::default();
         c.push(b"abc");
         assert_eq!(c.render(), "abc");
+        assert!(!c.truncated());
         let mut c = Capped::default();
         for _ in 0..100 {
             c.push(&[b'a'; 1000]);
         }
         c.push(b"END");
+        assert!(c.truncated());
         let r = c.render();
         assert!(
             r.starts_with("aaa") && r.ends_with("aaaEND"),

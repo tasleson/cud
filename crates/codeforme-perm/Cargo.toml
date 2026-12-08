@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 codeforme-core.workspace = true
+codeforme-lint.workspace = true
 async-trait.workspace = true
 globset.workspace = true
 regex.workspace = true

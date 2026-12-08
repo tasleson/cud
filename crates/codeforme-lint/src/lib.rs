@@ -220,7 +220,8 @@ pub struct Run {
     pub fallback_args: Option<Vec<String>>,
     /// The directory it runs in.
     pub cwd: PathBuf,
-    /// Workspace-relative files the report is limited to (empty: everything).
+    /// Workspace-relative files the report is limited to (empty: everything). File-scoped
+    /// linters get them as arguments too; the report is filtered either way.
     pub only: Vec<String>,
     /// File arguments were left out because there were too many.
     pub files_truncated: bool,
@@ -406,11 +407,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan, String> {
             args,
             fallback_args: fallback,
             cwd: req.dir.to_path_buf(),
-            only: if l.scope == Scope::Project {
-                relevant.iter().map(|(f, _)| (*f).clone()).collect()
-            } else {
-                Vec::new()
-            },
+            only: relevant.iter().map(|(f, _)| (*f).clone()).collect(),
             files_truncated: truncated,
             file_args,
         });

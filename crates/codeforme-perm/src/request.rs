@@ -38,6 +38,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
 const WRITE_TOOLS: &[&str] = &["edit", "multi_edit", "write", "apply_patch"];
 const NETWORK_TOOLS: &[&str] = &["audit_dependencies"];
 const SHELL_TOOL: &str = "bash";
+/// Runs project-controlled code (build scripts, linter plugins) under the shell sandbox, so
+/// it is classed with the shell although it has no command line of its own.
+const LINT_TOOL: &str = "lint";
 
 pub fn classify(tool: &str) -> ToolClass {
     if READ_ONLY_TOOLS.contains(&tool) {
@@ -46,7 +49,7 @@ pub fn classify(tool: &str) -> ToolClass {
         ToolClass::Write
     } else if NETWORK_TOOLS.contains(&tool) {
         ToolClass::Network
-    } else if tool == SHELL_TOOL {
+    } else if tool == SHELL_TOOL || tool == LINT_TOOL {
         ToolClass::Shell
     } else {
         ToolClass::Other
@@ -214,6 +217,61 @@ fn numbered(command: &str) -> String {
         .join("\n")
 }
 
+/// The prompt line for `lint`: the exact commands that would run. They come from the same
+/// planner the tool uses, so what is shown is what runs.
+fn lint_summary(input: &Value, root: &Path) -> String {
+    let strings = |key: &str| -> Vec<String> {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let requested = input.get("path").and_then(Value::as_str).unwrap_or(".");
+    let canon_root = canonicalize_lossy(root);
+    let dir = canonicalize_lossy(&root.join(requested));
+    let at = escape_control(requested, false);
+    if !dir.starts_with(&canon_root) {
+        return format!("lint {at}: outside the workspace");
+    }
+    let files: Vec<String> = strings("files")
+        .iter()
+        .map(|f| relativize(root, f))
+        .collect();
+    let plan = codeforme_lint::plan(&codeforme_lint::Request {
+        root: &canon_root,
+        dir: &dir,
+        linters: &strings("linters"),
+        files: &files,
+    });
+    let commands = match plan {
+        Err(e) => return format!("lint {at}: {}", escape_control(&e, false)),
+        Ok(p) if p.runs.is_empty() => {
+            return format!("lint {at}: no linter detected, nothing would run");
+        }
+        Ok(p) => p
+            .runs
+            .iter()
+            .map(codeforme_lint::Run::display)
+            .collect::<Vec<_>>(),
+    };
+    escape_control(
+        &format!(
+            "lint {requested}: runs project code (build scripts, linter plugins) in the shell sandbox, in {}: {}",
+            if requested == "." {
+                "the workspace root"
+            } else {
+                requested
+            },
+            commands.join(" ; ")
+        ),
+        false,
+    )
+}
+
 /// Build the [`Request`] for a call. Never fails: malformed input yields a request with
 /// what could be extracted (the tool itself will reject the input afterwards).
 pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
@@ -294,6 +352,7 @@ pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
                 }
             }
         }
+        LINT_TOOL => lint_summary(input, root),
         "audit_dependencies" => {
             let target = str_field("path").map_or("Cargo.lock".into(), |_| shown("path"));
             let when = if input.get("refresh").and_then(Value::as_bool) == Some(true) {
@@ -420,6 +479,7 @@ mod tests {
                 json!({"path": "a\x1b[2K.rs", "old_string": "o\rk\x1b[0m", "new_string": "n\u{9b}"}),
             ),
             ("write", json!({"path": "a\rb", "content": "c\x1bd"})),
+            ("lint", json!({"path": "a\x1b[2K", "files": ["b\rc.py"]})),
             ("bash", json!({"command": "echo hi\r\x1b[31m fake"})),
             ("bash", json!({"command": "echo a\n\x1b[2J\necho b"})),
             (
@@ -500,6 +560,53 @@ mod tests {
     }
 
     #[test]
+    fn lint_summary_lists_the_exact_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (rel, text) in [
+            ("Cargo.toml", ""),
+            ("py/pyproject.toml", ""),
+            ("py/app/a.py", ""),
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let r = describe("lint", &json!({}), root);
+        assert_eq!(r.class, ToolClass::Shell);
+        assert_eq!(r.command, None);
+        assert!(r.paths.is_empty());
+        assert!(
+            r.summary.starts_with("lint .: runs project code")
+                && r.summary.ends_with(
+                    "in the workspace root: cargo clippy --message-format=json --workspace --all-targets"
+                ),
+            "{}",
+            r.summary
+        );
+        let r = describe(
+            "lint",
+            &json!({"path": "py", "files": ["py/app/a.py", "README.md"]}),
+            root,
+        );
+        assert!(
+            r.summary
+                .ends_with("in py: ruff check --output-format=json --no-cache app/a.py"),
+            "{}",
+            r.summary
+        );
+        let r = describe("lint", &json!({"linters": ["ruff"]}), root);
+        assert!(r.summary.contains("no linter detected"), "{}", r.summary);
+        for (input, want) in [
+            (json!({"path": "../x"}), "outside the workspace"),
+            (json!({"linters": ["pylint"]}), "unknown linter `pylint`"),
+        ] {
+            let r = describe("lint", &input, root);
+            assert!(r.summary.contains(want), "{}", r.summary);
+        }
+    }
+
+    #[test]
     fn classes() {
         for (t, c) in [
             ("grep", ToolClass::ReadOnly),
@@ -510,6 +617,7 @@ mod tests {
             ("edit", ToolClass::Write),
             ("apply_patch", ToolClass::Write),
             ("bash", ToolClass::Shell),
+            ("lint", ToolClass::Shell),
             ("audit_dependencies", ToolClass::Network),
             ("web_fetch", ToolClass::Other),
         ] {

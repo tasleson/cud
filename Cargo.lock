@@ -385,6 +385,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "codeforme-core",
+ "codeforme-lint",
  "globset",
  "regex",
  "serde",
@@ -424,6 +425,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "codeforme-core",
+ "codeforme-lint",
  "diffy",
  "directories",
  "duplihere",

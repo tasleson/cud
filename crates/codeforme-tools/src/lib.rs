@@ -16,6 +16,7 @@ mod gitwatch;
 mod glob;
 mod grep;
 mod limits;
+mod lint;
 mod list_dir;
 mod lock;
 mod path;
@@ -48,6 +49,7 @@ pub use fsutil::{atomic_write, atomic_write_with_mode, resolve_for_read, resolve
 pub use git::{GitBlame, GitDiff, GitLog, GitStatus};
 pub use glob::Glob;
 pub use grep::Grep;
+pub use lint::Lint;
 pub use list_dir::ListDir;
 pub use lock::{LOCK_FILE, SessionLock};
 pub use path::resolve_in_workspace;
@@ -85,6 +87,7 @@ pub fn register_builtin(registry: &mut ToolRegistry, env: &Arc<ToolEnv>, sandbox
         .register(ScanSecrets)
         .register(CodeMetrics)
         .register(AuditDependencies::default())
+        .register(Lint::new(sandbox.clone()))
         .register(Edit::new(env.clone()))
         .register(MultiEdit::new(env.clone()))
         .register(Write::new(env.clone()))
@@ -124,6 +127,7 @@ mod tests {
                 "git_status",
                 "glob",
                 "grep",
+                "lint",
                 "list_dir",
                 "multi_edit",
                 "read_file",
