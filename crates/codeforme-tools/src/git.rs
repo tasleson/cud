@@ -4,6 +4,7 @@
 use crate::diff::unified;
 use crate::fsutil::resolve_for_read;
 use crate::limits::cap_output;
+use crate::walk::Visibility;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use gix::bstr::{BStr, ByteSlice};
@@ -38,6 +39,8 @@ struct Repo {
     /// The workspace's own position in the repository (`""` when it is the work tree
     /// root). Queries without a path are limited to this directory.
     prefix: String,
+    /// Paths the permission rules hide; see [`Repo::hide`].
+    vis: Visibility,
 }
 
 impl Repo {
@@ -58,12 +61,29 @@ impl Repo {
             .strip_prefix(&workdir)
             .map(slash_path)
             .map_err(|_| ToolError::Denied("the workspace is outside the work tree".into()))?;
+        let vis = Visibility::new(&root, ctx);
         Ok(Repo {
             repo,
             workdir,
             root,
             prefix,
+            vis,
         })
+    }
+
+    /// Should this repository-relative path be left out of the output because a
+    /// permission rule denies it? Counted, so the output can say how many were hidden.
+    fn hide(&self, path: &str) -> bool {
+        let path = path.trim_end_matches('/');
+        let rel = if self.prefix.is_empty() {
+            Some(path)
+        } else if path == self.prefix {
+            Some("")
+        } else {
+            path.strip_prefix(&self.prefix)
+                .and_then(|r| r.strip_prefix('/'))
+        };
+        rel.is_some_and(|r| self.vis.hide_rel(r))
     }
 
     /// The scope of a query: the given path, or the whole workspace.
@@ -79,6 +99,7 @@ impl Repo {
     /// confined to the workspace; `.git` may be named, since this only reads.
     fn rel(&self, requested: &str) -> Result<String, ToolError> {
         let abs = resolve_for_read(&self.root, requested)?;
+        self.vis.check_request(requested, &abs)?;
         let rel = abs
             .strip_prefix(&self.workdir)
             .map_err(|_| ToolError::Denied(format!("`{requested}` is outside the repository")))?;
@@ -272,7 +293,7 @@ fn diff_maps(repo: &Repo, old: &Files, new: &Files, scope: &str) -> Result<Strin
     let paths: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     let changed: Vec<&String> = paths
         .into_iter()
-        .filter(|p| in_scope(p, scope) && old.get(*p) != new.get(*p))
+        .filter(|p| in_scope(p, scope) && old.get(*p) != new.get(*p) && !repo.hide(p))
         .collect();
     let removed: BTreeMap<&str, Blob> = changed
         .iter()
@@ -349,6 +370,9 @@ fn diff_worktree(repo: &Repo, scope: &str) -> Result<String, ToolError> {
             .is_some_and(|(d, exec)| *d == staged && *exec == blob.executable)
         {
             continue;
+        }
+        if repo.hide(p) {
+            continue; // only changed files count as hidden
         }
         out.push_str(&render_file_diff(
             p,
@@ -491,6 +515,13 @@ fn run_status(repo: &Repo, _input: StatusInput) -> Result<String, ToolError> {
             }
         }
     }
+    let shown = |path: &str| {
+        // a rename shows both names; either one denied hides the entry
+        !path.split(" -> ").any(|p| repo.hide(p))
+    };
+    staged.retain(|(p, _)| shown(p));
+    unstaged.retain(|(p, _)| shown(p));
+    untracked.retain(|p| shown(p));
     let mut out = format!("On branch {head_desc}\n");
     for (title, set) in [("Staged", &staged), ("Unstaged", &unstaged)] {
         if !set.is_empty() {
@@ -509,7 +540,7 @@ fn run_status(repo: &Repo, _input: StatusInput) -> Result<String, ToolError> {
     if staged.is_empty() && unstaged.is_empty() && untracked.is_empty() {
         out.push_str("Working tree clean\n");
     }
-    Ok(cap_output(out, "too many changed files"))
+    Ok(cap_output(out, "too many changed files") + &repo.vis.note())
 }
 
 // ---- git_diff ----
@@ -568,10 +599,10 @@ fn run_diff(repo: &Repo, input: DiffInput) -> Result<String, ToolError> {
         diff_worktree(repo, &scope)?
     };
     Ok(if out.is_empty() {
-        "no differences\n".into()
+        "no differences\n".to_string()
     } else {
         cap_output(out, "limit the diff with path")
-    })
+    } + &repo.vis.note())
 }
 
 // ---- git_log ----
@@ -1294,5 +1325,71 @@ mod tests {
             run(&t, GitLog, json!({})).await.unwrap(),
             "no commits yet\n"
         );
+    }
+
+    /// Deny rules for `secrets/**` hold for every git tool, not just `read_file`.
+    #[tokio::test]
+    async fn deny_rules_hide_paths_from_git_output() {
+        let mut t = TestRepo::new();
+        t.commit(
+            &[
+                ("a.txt", Some("a\n")),
+                ("secrets/k", Some("key1\n")),
+                ("secrets/old", Some("old\n")),
+            ],
+            "first",
+        );
+        t.commit(
+            &[("secrets/old", None), ("secrets/new", Some("moved\n"))],
+            "second",
+        );
+        t.fx.write("a.txt", b"a2\n");
+        t.fx.write("secrets/k", b"key2\n");
+        t.fx.write("secrets/untracked", b"u\n");
+        t.fx.symlink("secrets", "alias");
+        t.fx.deny(&["secrets/**"]);
+        let hidden = |n: usize| format!("({n} paths hidden by permission rules)\n");
+
+        let out = run(&t, GitStatus, json!({})).await.unwrap();
+        assert!(
+            out.contains("  M a.txt\n") && !out.contains("secrets/k"),
+            "{out}"
+        );
+        assert!(!out.contains("untracked"), "{out}");
+        assert!(out.ends_with(&hidden(2)), "{out}");
+
+        let out = run(&t, GitDiff, json!({})).await.unwrap();
+        assert!(out.contains("a.txt") && !out.contains("key"), "{out}");
+        assert!(
+            out.ends_with("(1 path hidden by permission rules)\n"),
+            "{out}"
+        );
+        // revision ranges list files too
+        let out = run(&t, GitDiff, json!({"from": "HEAD~1"})).await.unwrap();
+        assert_eq!(out, format!("no differences\n{}", hidden(2)));
+
+        // a denied path as the scope, as written or through a link
+        for (tool, input) in [
+            ("diff", json!({"path": "secrets"})),
+            ("diff", json!({"path": "secrets/k"})),
+            ("diff", json!({"path": "alias"})),
+            ("log", json!({"path": "secrets"})),
+            ("log", json!({"path": "alias/k"})),
+            ("blame", json!({"path": "secrets/k"})),
+            ("blame", json!({"path": "alias/k"})),
+        ] {
+            let r = match tool {
+                "diff" => run(&t, GitDiff, input.clone()).await,
+                "log" => run(&t, GitLog, input.clone()).await,
+                _ => run(&t, GitBlame, input.clone()).await,
+            };
+            assert!(
+                matches!(&r, Err(ToolError::Denied(m)) if m.contains("permissions rule")),
+                "{tool} {input}: {r:?}"
+            );
+        }
+        // other paths still work
+        assert!(run(&t, GitBlame, json!({"path": "a.txt"})).await.is_ok());
+        assert!(run(&t, GitLog, json!({"path": "a.txt"})).await.is_ok());
     }
 }

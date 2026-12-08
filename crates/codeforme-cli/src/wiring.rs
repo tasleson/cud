@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use codeforme_core::{CancellationToken, ToolContext, ToolGate, ToolRegistry};
+use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request};
 use codeforme_tools::{
     Checkpoints, SandboxConfig, SandboxMode, SessionMeta, ToolEnv, registry_with_env,
@@ -42,6 +42,10 @@ struct CliGate {
 impl ToolGate for CliGate {
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String> {
         self.permissions.authorize(tool, input, ctx).await
+    }
+
+    fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+        self.permissions.path_filter(tool)
     }
 
     fn begin_turn(&self) {

@@ -1,7 +1,7 @@
 //! `glob`: find files by name pattern.
 
 use crate::path::resolve_in_workspace;
-use crate::walk::{WalkOpts, builder};
+use crate::walk::{Visibility, WalkOpts, builder};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use globset::GlobBuilder;
@@ -71,21 +71,26 @@ impl Tool for Glob {
             .workspace_root
             .canonicalize()
             .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
-        let base = resolve_in_workspace(&root, input.path.as_deref().unwrap_or("."))?;
+        let requested = input.path.as_deref().unwrap_or(".");
+        let base = resolve_in_workspace(&root, requested)?;
+        let vis = Visibility::new(&root, ctx);
+        vis.check_request(requested, &base)?;
         if !base.is_dir() {
             return Err(ToolError::Failed(format!(
                 "{} is not a directory; use read_file or grep for files",
                 input.path.as_deref().unwrap_or(".")
             )));
         }
-        tokio::task::spawn_blocking(move || find(&root, &base, &input))
-            .await
-            .map_err(|e| ToolError::Failed(format!("glob task failed: {e}")))?
-            .map(ToolOutput::text)
+        tokio::task::spawn_blocking(move || {
+            find(&root, &base, &input, &vis).map(|out| out + &vis.note())
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("glob task failed: {e}")))?
+        .map(ToolOutput::text)
     }
 }
 
-fn find(root: &Path, base: &Path, input: &Input) -> Result<String, ToolError> {
+fn find(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<String, ToolError> {
     let pattern = if input.pattern.contains('/') {
         input.pattern.trim_start_matches("./").to_string()
     } else {
@@ -103,6 +108,7 @@ fn find(root: &Path, base: &Path, input: &Input) -> Result<String, ToolError> {
             no_ignore: input.no_ignore,
         },
         &[],
+        vis,
     )
     .map_err(ToolError::InvalidInput)?
     .build();
@@ -274,5 +280,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "real.rs\nsrc/keep.rs\n");
+    }
+
+    #[tokio::test]
+    async fn deny_rules_hide_paths_from_the_walk() {
+        let mut f = Fixture::new(&[
+            ("src/a.rs", ""),
+            ("secrets/k.rs", ""),
+            ("secrets/deep/k2.rs", ""),
+            ("keys/one.pem", ""),
+            ("keys/two.pem", ""),
+        ]);
+        f.symlink("secrets", "src/x");
+        f.deny(&["secrets/**", "**/*.pem"]);
+        // (path, expected output; None = refused)
+        let cases = [
+            (
+                None,
+                Some("src/a.rs\n(3 paths hidden by permission rules)\n"),
+            ),
+            (Some("src"), Some("src/a.rs\n")),
+            (Some("secrets"), None),
+            (Some("secrets/deep"), None),
+            (Some("src/x"), None),
+        ];
+        for (path, want) in cases {
+            let mut input = json!({"pattern": "**/*.rs"});
+            if let Some(p) = path {
+                input["path"] = json!(p);
+            }
+            match (f.run(&Glob, input).await, want) {
+                (Ok(got), Some(want)) => assert_eq!(got, want, "{path:?}"),
+                (Err(ToolError::Denied(m)), None) => {
+                    assert!(m.contains("permissions rule"), "{path:?}: {m}")
+                }
+                (got, want) => panic!("{path:?}: {got:?} vs {want:?}"),
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::limits::MAX_OUTPUT_BYTES;
 use crate::path::resolve_in_workspace;
-use crate::walk::{WalkOpts, builder};
+use crate::walk::{Visibility, WalkOpts, builder};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -120,11 +120,16 @@ impl Tool for Grep {
             .workspace_root
             .canonicalize()
             .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
-        let base = resolve_in_workspace(&root, input.path.as_deref().unwrap_or("."))?;
-        tokio::task::spawn_blocking(move || search(&root, &base, &input))
-            .await
-            .map_err(|e| ToolError::Failed(format!("search task failed: {e}")))?
-            .map(ToolOutput::text)
+        let requested = input.path.as_deref().unwrap_or(".");
+        let base = resolve_in_workspace(&root, requested)?;
+        let vis = Visibility::new(&root, ctx);
+        vis.check_request(requested, &base)?;
+        tokio::task::spawn_blocking(move || {
+            search(&root, &base, &input, &vis).map(|out| out + &vis.note())
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("search task failed: {e}")))?
+        .map(ToolOutput::text)
     }
 }
 
@@ -225,7 +230,7 @@ fn search_file(
     (!binary && result.matches > 0).then_some(result)
 }
 
-fn search(root: &Path, base: &Path, input: &Input) -> Result<String, ToolError> {
+fn search(root: &Path, base: &Path, input: &Input, vis: &Visibility) -> Result<String, ToolError> {
     let mode = input.output_mode;
     let limit = input
         .max_results
@@ -241,6 +246,7 @@ fn search(root: &Path, base: &Path, input: &Input) -> Result<String, ToolError> 
             no_ignore: input.no_ignore,
         },
         &globs,
+        vis,
     )
     .map_err(ToolError::InvalidInput)?
     .build_parallel();
@@ -589,5 +595,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.trim(), "real.txt", "{out}");
+    }
+
+    /// A deny rule `secrets/**` must hold for the walk, not just for `read_file`.
+    #[tokio::test]
+    async fn deny_rules_hide_paths_from_the_walk() {
+        let mut f = Fixture::new(&[
+            ("src/a.rs", "needle a\n"),
+            ("secrets/k", "needle key\n"),
+            ("secrets/deep/k2", "needle k2\n"),
+        ]);
+        f.symlink("secrets", "src/x");
+        f.deny(&["secrets/**"]);
+        let hidden = "(1 path hidden by permission rules)\n";
+        // (path, expected output; None = refused)
+        let cases = [
+            (None, Some(format!("src/a.rs:1:needle a\n{hidden}"))),
+            (Some("."), Some(format!("src/a.rs:1:needle a\n{hidden}"))),
+            (Some("src"), Some("src/a.rs:1:needle a\n".to_string())),
+            (Some("secrets"), None),
+            (Some("secrets/deep"), None),
+            (Some("secrets/k"), None),
+            (Some("src/../secrets"), None),
+            (Some("src/x"), None),
+            (Some("src/x/deep/k2"), None),
+        ];
+        for (path, want) in cases {
+            let mut input = json!({"pattern": "needle"});
+            if let Some(p) = path {
+                input["path"] = json!(p);
+            }
+            match (grep(&f, input).await, want) {
+                (Ok(got), Some(want)) => assert_eq!(got, want, "{path:?}"),
+                (Err(ToolError::Denied(m)), None) => {
+                    assert!(m.contains("permissions rule"), "{path:?}: {m}")
+                }
+                (got, want) => panic!("{path:?}: {got:?} vs {want:?}"),
+            }
+        }
+        // nothing left to find still says what was hidden
+        let out = grep(&f, json!({"pattern": "key"})).await.unwrap();
+        assert_eq!(out, format!("no matches\n{hidden}"));
     }
 }

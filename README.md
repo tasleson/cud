@@ -116,6 +116,14 @@ How rules match:
   `ask` rule applies when any path matches. Paths are matched both as written and
   with symlinks resolved, so a link into a denied directory does not get around a
   deny rule, and an allow rule does not cover a link that leaves its directory.
+- A `deny` rule with a pattern also applies inside the tools that walk directories or
+  read history. `grep`, `glob` and `list_dir` leave matching entries out (a link is
+  judged by where it leads too) and refuse a `path` that is itself denied or lies inside
+  a denied directory. `git_status` and `git_diff` leave matching files out, `git_log`
+  and `git_blame` refuse a denied `path`. Output that hid something ends with
+  `(3 paths hidden by permission rules)`, so the model is not misled by the gap. A
+  `deny` rule for `*` applies to every tool, one for `grep` only to `grep`. Commit
+  messages shown by `git_log` are not filtered.
 
 `ask` prompts on the terminal (stderr) when stdin and stderr are TTYs, showing the
 call and an edit preview, and exactly what `always` would grant:

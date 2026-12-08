@@ -3,9 +3,10 @@
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
 use crate::request::{Request, ToolClass};
 use crate::shell;
-use globset::GlobBuilder;
+use codeforme_core::PathFilter;
+use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +92,18 @@ enum Grant {
     Dir { tool: String, dir: String },
     /// A tool with no paths or command to scope by.
     Tool(String),
+}
+
+/// The `deny` rules of one tool, as a filter for the paths a directory walker may show.
+#[derive(Debug)]
+struct DenyFilter {
+    matchers: Vec<GlobMatcher>,
+}
+
+impl PathFilter for DenyFilter {
+    fn is_denied(&self, rel: &str) -> bool {
+        self.matchers.iter().any(|m| m.is_match(rel))
+    }
 }
 
 pub struct Policy {
@@ -359,6 +372,27 @@ impl Policy {
             Action::Ask if self.mode == Mode::AutoYes => Decision::Allow,
             Action::Ask => Decision::Ask,
         }
+    }
+
+    /// The paths `tool` must not reveal when it walks directories or reads history: the
+    /// patterns of the configured `deny` rules that apply to it. `None` when no rule does.
+    /// Rules without a pattern deny the whole tool and are handled by [`Self::decide`].
+    pub fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+        let matchers: Vec<GlobMatcher> = self
+            .config
+            .rules
+            .iter()
+            .filter(|r| r.action == Action::Deny && (r.tool == "*" || r.tool == tool))
+            .filter_map(|r| r.pattern.as_deref())
+            .filter_map(|p| {
+                GlobBuilder::new(p)
+                    .literal_separator(false)
+                    .build()
+                    .ok()
+                    .map(|g| g.compile_matcher())
+            })
+            .collect();
+        (!matchers.is_empty()).then(|| Arc::new(DenyFilter { matchers }) as Arc<dyn PathFilter>)
     }
 
     /// What answering "always" to `req` would permit for the rest of the session, in words
@@ -876,5 +910,42 @@ mod tests {
 
     fn toml_like<T: serde::de::DeserializeOwned>(json: &str) -> T {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// Which deny rules reach a tool as a path filter.
+    #[test]
+    fn path_filter_carries_the_deny_rules_of_the_tool() {
+        use Action::*;
+        let p = Policy::new(
+            cfg(
+                &[
+                    ("*", Some("secrets/**"), Deny),
+                    ("grep", Some("**/*.pem"), Deny),
+                    ("edit", Some("docs/**"), Deny),
+                    ("bash", Some("rm *"), Deny),
+                    ("grep", Some("src/**"), Allow),
+                    ("grep", Some("tmp/**"), Ask),
+                ],
+                Ask,
+            ),
+            Mode::Normal,
+        )
+        .unwrap();
+        // (tool, path, denied)
+        for (tool, path, want) in [
+            ("grep", "secrets/k", true),
+            ("grep", "keys/a.pem", true),
+            ("grep", "docs/a.md", false),
+            ("grep", "src/a.rs", false),
+            ("grep", "tmp/a", false),
+            ("glob", "secrets/k", true),
+            ("glob", "keys/a.pem", false),
+            ("git_diff", "secrets/deep/k", true),
+        ] {
+            let f = p.path_filter(tool).unwrap();
+            assert_eq!(f.is_denied(path), want, "{tool} {path}");
+        }
+        let none = Policy::new(cfg(&[("bash", Some("rm *"), Deny)], Ask), Mode::Normal).unwrap();
+        assert!(none.path_filter("grep").is_none());
     }
 }

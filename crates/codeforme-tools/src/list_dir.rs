@@ -1,6 +1,7 @@
 //! `list_dir`: entries of a directory inside the workspace.
 
 use crate::path::resolve_in_workspace;
+use crate::walk::Visibility;
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
@@ -44,14 +45,20 @@ impl Tool for ListDir {
         let input: Input = ToolError::parse_input(input)?;
         let requested = input.path.unwrap_or_else(|| ".".into());
         let dir = resolve_in_workspace(&ctx.workspace_root, &requested)?;
-        tokio::task::spawn_blocking(move || list(&dir, &requested))
+        let root = ctx
+            .workspace_root
+            .canonicalize()
+            .map_err(|e| ToolError::Failed(format!("workspace root unavailable: {e}")))?;
+        let vis = Visibility::new(&root, ctx);
+        vis.check_request(&requested, &dir)?;
+        tokio::task::spawn_blocking(move || list(&dir, &requested, &vis))
             .await
             .map_err(|e| ToolError::Failed(format!("list task failed: {e}")))?
     }
 }
 
-fn list(dir: &std::path::Path, shown: &str) -> Result<ToolOutput, ToolError> {
-    list_with_limits(dir, shown, MAX_ENTRIES, MAX_SCAN)
+fn list(dir: &std::path::Path, shown: &str, vis: &Visibility) -> Result<ToolOutput, ToolError> {
+    list_with_limits(dir, shown, vis, MAX_ENTRIES, MAX_SCAN)
 }
 
 /// Memory and work are bounded regardless of directory size: at most `max_scan`
@@ -60,6 +67,7 @@ fn list(dir: &std::path::Path, shown: &str) -> Result<ToolOutput, ToolError> {
 fn list_with_limits(
     dir: &std::path::Path,
     shown: &str,
+    vis: &Visibility,
     max_entries: usize,
     max_scan: usize,
 ) -> Result<ToolOutput, ToolError> {
@@ -71,6 +79,7 @@ fn list_with_limits(
     }
     let mut heap: BinaryHeap<OsString> = BinaryHeap::with_capacity(max_entries + 1);
     let mut scanned = 0usize;
+    let mut visible = 0usize;
     let mut scan_capped = false;
     for entry in std::fs::read_dir(dir).map_err(io)? {
         if scanned >= max_scan {
@@ -78,7 +87,16 @@ fn list_with_limits(
             break;
         }
         scanned += 1;
-        heap.push(entry.map_err(io)?.file_name());
+        let entry = entry.map_err(io)?;
+        let path = entry.path();
+        // A link is judged by where it leads as well as by its own name.
+        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
+        if vis.hide(&path) || (is_link && path.canonicalize().is_ok_and(|target| vis.hide(&target)))
+        {
+            continue;
+        }
+        visible += 1;
+        heap.push(entry.file_name());
         if heap.len() > max_entries {
             heap.pop(); // drops the largest name
         }
@@ -104,12 +122,13 @@ fn list_with_limits(
             "\n[truncated: scanned the first {scanned} entries only (scan limit); showing the {} alphabetically first of those]",
             names.len()
         ));
-    } else if scanned > max_entries {
+    } else if visible > max_entries {
         out.push_str(&format!(
-            "\n[truncated: showing {max_entries} of {scanned} entries]"
+            "\n[truncated: showing {max_entries} of {visible} entries]"
         ));
     }
     out.push('\n');
+    out.push_str(&vis.note());
     Ok(ToolOutput::text(out))
 }
 
@@ -149,16 +168,56 @@ mod tests {
         for i in 0..50 {
             fs::write(dir.path().join(format!("f{i:03}")), "").unwrap();
         }
-        // (max_entries, max_scan, expected first line, must contain, line count)
-        let out = list_with_limits(dir.path(), ".", 5, 1000).unwrap().content;
+        let vis = Visibility::new(dir.path(), &ToolContext::new(dir.path()));
+        let out = list_with_limits(dir.path(), ".", &vis, 5, 1000)
+            .unwrap()
+            .content;
         let lines: Vec<_> = out.lines().collect();
         assert_eq!(&lines[..5], ["f000", "f001", "f002", "f003", "f004"]);
         assert!(lines[5].contains("showing 5 of 50"), "{out}");
-        let out = list_with_limits(dir.path(), ".", 5, 20).unwrap().content;
+        let out = list_with_limits(dir.path(), ".", &vis, 5, 20)
+            .unwrap()
+            .content;
         assert!(
             out.contains("scan limit") && out.contains("first 20 entries"),
             "{out}"
         );
         assert_eq!(out.lines().count(), 6);
+    }
+
+    #[tokio::test]
+    async fn deny_rules_hide_entries_and_links_to_them() {
+        let mut f =
+            crate::testutil::Fixture::new(&[("a.txt", ""), ("secrets/k", ""), ("src/b.rs", "")]);
+        f.symlink("secrets", "src/x");
+        f.symlink("secrets/k", "kk");
+        f.deny(&["secrets/**"]);
+        // (path, expected output; None = refused)
+        let cases = [
+            (
+                None,
+                Some("a.txt\nsrc/\n(2 paths hidden by permission rules)\n"),
+            ),
+            (
+                Some("."),
+                Some("a.txt\nsrc/\n(2 paths hidden by permission rules)\n"),
+            ),
+            (
+                Some("src"),
+                Some("b.rs\n(1 path hidden by permission rules)\n"),
+            ),
+            (Some("secrets"), None),
+            (Some("src/x"), None),
+        ];
+        for (path, want) in cases {
+            let input = path.map_or(json!({}), |p| json!({"path": p}));
+            match (f.run(&ListDir, input).await, want) {
+                (Ok(got), Some(want)) => assert_eq!(got, want, "{path:?}"),
+                (Err(ToolError::Denied(m)), None) => {
+                    assert!(m.contains("permissions rule"), "{path:?}: {m}")
+                }
+                (got, want) => panic!("{path:?}: {got:?} vs {want:?}"),
+            }
+        }
     }
 }

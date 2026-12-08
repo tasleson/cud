@@ -1,18 +1,34 @@
 //! Helpers shared by the tool tests.
 
-use codeforme_core::{Tool, ToolContext, ToolError};
+use codeforme_core::{PathFilter, Tool, ToolContext, ToolError};
+use globset::{Glob, GlobMatcher};
 use serde_json::Value;
+use std::sync::Arc;
+
+/// Hides every path matching one of the globs, as the permission layer's deny rules do.
+#[derive(Debug)]
+pub struct GlobFilter(Vec<GlobMatcher>);
+
+impl PathFilter for GlobFilter {
+    fn is_denied(&self, rel: &str) -> bool {
+        self.0.iter().any(|m| m.is_match(rel))
+    }
+}
 
 /// A temp dir whose `ws` subdirectory is the workspace, filled with `files`.
 pub struct Fixture {
     pub dir: tempfile::TempDir,
+    deny: Vec<String>,
 }
 
 impl Fixture {
     pub fn new(files: &[(&str, &str)]) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("ws")).unwrap();
-        let f = Fixture { dir };
+        let f = Fixture {
+            dir,
+            deny: Vec::new(),
+        };
         for (p, c) in files {
             f.write(p, c.as_bytes());
         }
@@ -24,7 +40,23 @@ impl Fixture {
     }
 
     pub fn ctx(&self) -> ToolContext {
-        ToolContext::new(self.root())
+        let matchers = self
+            .deny
+            .iter()
+            .map(|p| Glob::new(p).unwrap().compile_matcher())
+            .collect();
+        ToolContext::new(self.root()).with_path_filter(Arc::new(GlobFilter(matchers)))
+    }
+
+    /// From now on the tools run with these deny globs, like `deny` rules for them.
+    pub fn deny(&mut self, patterns: &[&str]) {
+        self.deny = patterns.iter().map(|p| p.to_string()).collect();
+    }
+
+    pub fn symlink(&self, target: &str, link: &str) {
+        let link = self.root().join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(self.root().join(target), link).unwrap();
     }
 
     pub fn write(&self, rel: &str, bytes: &[u8]) {

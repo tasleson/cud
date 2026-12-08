@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use codeforme_core::{
     Agent, AgentConfig, AgentEvent, AllowAllGate, CancellationToken, ContentBlock, FinishReason,
-    Message, Role, StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate, ToolOutput,
-    ToolRegistry,
+    Message, PathFilter, Role, StopReason, StreamEvent, Tool, ToolContext, ToolError, ToolGate,
+    ToolOutput, ToolRegistry,
 };
 use codeforme_providers::MockProvider;
 use codeforme_usage::{Cost, PricingTable, TokenUsage, UsageTracker};
@@ -29,12 +29,18 @@ impl Tool for Echo {
     fn input_schema(&self) -> Value {
         json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
     }
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         #[derive(serde::Deserialize)]
         struct In {
             text: String,
         }
         let In { text } = ToolError::parse_input(input)?;
+        if text == "denied?" {
+            return Ok(ToolOutput::text(format!(
+                "denied:{}",
+                ctx.path_filter.is_denied("secrets/k")
+            )));
+        }
         if text == "fail" {
             return Err(ToolError::Failed("it failed".into()));
         }
@@ -593,5 +599,38 @@ async fn the_gate_given_at_construction_decides_every_call() {
         let mut a = agent_gated(provider, None, 10, gate);
         let (messages, _, _) = run(&mut a, "go").await;
         assert_eq!(results(&messages[2]), vec![("a", want.0, want.1)]);
+    }
+}
+
+#[derive(Debug)]
+struct Secrets;
+
+impl PathFilter for Secrets {
+    fn is_denied(&self, rel: &str) -> bool {
+        rel.starts_with("secrets/")
+    }
+}
+
+/// The filter a gate names for a tool reaches that tool's context.
+#[tokio::test]
+async fn the_gates_path_filter_reaches_the_tool() {
+    struct Filtering(bool);
+    #[async_trait]
+    impl ToolGate for Filtering {
+        async fn authorize(&self, _: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
+            Ok(())
+        }
+        fn path_filter(&self, _: &str) -> Option<Arc<dyn PathFilter>> {
+            self.0.then(|| Arc::new(Secrets) as Arc<dyn PathFilter>)
+        }
+    }
+    for (filtering, want) in [(true, "denied:true"), (false, "denied:false")] {
+        let provider = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_turn(&[("a", "echo", r#"{"text":"denied?"}"#)], usage(1)),
+            MockProvider::text_turn("ok", usage(1)),
+        ]));
+        let mut a = agent_gated(provider, None, 10, Arc::new(Filtering(filtering)));
+        let (messages, _, _) = run(&mut a, "go").await;
+        assert_eq!(results(&messages[2]), vec![("a", want, false)]);
     }
 }

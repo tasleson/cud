@@ -1,9 +1,12 @@
 //! Shared directory walking for the search tools.
 
 use crate::fsutil::TEMP_PREFIX;
+use codeforme_core::{PathFilter, ToolContext, ToolError};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub(crate) const GIT_DIR: &str = ".git";
 
@@ -15,6 +18,111 @@ pub(crate) struct WalkOpts {
     pub no_ignore: bool,
 }
 
+/// What the permission rules hide from a directory-walking tool, and how much it hid.
+#[derive(Debug, Clone)]
+pub(crate) struct Visibility {
+    root: PathBuf,
+    filter: Arc<dyn PathFilter>,
+    /// Distinct paths hidden so far.
+    hidden: Arc<Mutex<HashSet<String>>>,
+}
+
+/// `requested` as a workspace-relative `/`-separated path, with `.` and `..` resolved
+/// lexically (no file system access). A path that leaves the root keeps a leading `..`.
+pub(crate) fn lexical_rel(root: &Path, requested: &str) -> String {
+    let mut out = PathBuf::new();
+    for c in root.join(requested).components() {
+        match c {
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    match out.strip_prefix(root) {
+        Ok(rel) => slash(rel),
+        Err(_) => format!("../{}", slash(&out).trim_start_matches('/')),
+    }
+}
+
+fn slash(p: &Path) -> String {
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Stands in for a file name below a directory when asking whether everything under
+/// that directory is denied (`secrets/**` denies `secrets/<anything>`).
+const PROBE: &str = "\0probe";
+
+impl Visibility {
+    /// `root` must be the canonical workspace root.
+    pub(crate) fn new(root: &Path, ctx: &ToolContext) -> Visibility {
+        Visibility {
+            root: root.to_path_buf(),
+            filter: ctx.path_filter.clone(),
+            hidden: Arc::default(),
+        }
+    }
+
+    fn rel_of(&self, path: &Path) -> Option<String> {
+        path.strip_prefix(&self.root).ok().map(slash)
+    }
+
+    /// Is the workspace-relative `rel` (a file, or a directory with everything below
+    /// it) denied?
+    pub(crate) fn denies(&self, rel: &str) -> bool {
+        self.filter.is_denied(rel)
+            || self.filter.is_denied(&if rel.is_empty() {
+                PROBE.to_string()
+            } else {
+                format!("{rel}/{PROBE}")
+            })
+    }
+
+    /// Refuse a request whose path, as written or after symlink resolution, is denied.
+    /// `canonical` is the resolved absolute path.
+    pub(crate) fn check_request(&self, requested: &str, canonical: &Path) -> Result<(), ToolError> {
+        let lexical = lexical_rel(&self.root, requested);
+        let denied =
+            self.denies(&lexical) || self.rel_of(canonical).is_some_and(|rel| self.denies(&rel));
+        if denied {
+            Err(ToolError::Denied(format!(
+                "`{requested}` is denied by a permissions rule"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// True (and counted) when the walked absolute path must be left out.
+    pub(crate) fn hide(&self, path: &Path) -> bool {
+        self.rel_of(path).is_some_and(|rel| self.hide_rel(&rel))
+    }
+
+    /// [`Self::hide`] for a workspace-relative path.
+    pub(crate) fn hide_rel(&self, rel: &str) -> bool {
+        let denied = self.denies(rel);
+        if denied {
+            self.hidden.lock().unwrap().insert(rel.to_string());
+        }
+        denied
+    }
+
+    /// The line to append to the output, empty when nothing was hidden.
+    pub(crate) fn note(&self) -> String {
+        match self.hidden.lock().unwrap().len() {
+            0 => String::new(),
+            1 => "(1 path hidden by permission rules)\n".into(),
+            n => format!("({n} paths hidden by permission rules)\n"),
+        }
+    }
+}
+
 /// A walker over `base` that honours ignore files (also outside a git repository), never
 /// follows symlinks and never enters `.git`. `overrides` are rg-style globs: plain
 /// patterns include, `!pattern` excludes.
@@ -22,6 +130,7 @@ pub(crate) fn builder(
     base: &Path,
     opts: WalkOpts,
     overrides: &[String],
+    vis: &Visibility,
 ) -> Result<WalkBuilder, String> {
     let mut b = WalkBuilder::new(base);
     // Order matters: `standard_filters` also sets `hidden`.
@@ -30,12 +139,16 @@ pub(crate) fn builder(
         .require_git(false)
         .git_global(false)
         .follow_links(false)
-        .filter_entry(|e| {
-            e.file_name() != GIT_DIR
-                && !e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+        .filter_entry({
+            let vis = vis.clone();
+            move |e| {
+                e.file_name() != GIT_DIR
+                    && !e
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+                    && !vis.hide(e.path())
+            }
         });
     if !overrides.is_empty() {
         let mut ob = OverrideBuilder::new(base);

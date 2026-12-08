@@ -444,7 +444,11 @@ impl Agent {
         if let Err(msg) = self.gate.authorize(&call.name, &input, &self.ctx).await {
             return (msg, true);
         }
-        match tool.call(input, &self.ctx).await {
+        let ctx = match self.gate.path_filter(&call.name) {
+            Some(filter) => self.ctx.clone().with_path_filter(filter),
+            None => self.ctx.clone(),
+        };
+        match tool.call(input, &ctx).await {
             Ok(out) => (out.content, false),
             Err(e) => (e.to_string(), true),
         }

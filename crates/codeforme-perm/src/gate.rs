@@ -3,7 +3,7 @@
 use crate::request::{Request, describe};
 use crate::rules::{Decision, Policy};
 use async_trait::async_trait;
-use codeforme_core::{CancellationToken, ToolContext, ToolGate};
+use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -103,6 +103,10 @@ impl ToolGate for PermissionGate {
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String> {
         self.check(&describe(tool, input, &ctx.workspace_root), &ctx.cancel)
             .await
+    }
+
+    fn path_filter(&self, tool: &str) -> Option<Arc<dyn PathFilter>> {
+        self.policy.path_filter(tool)
     }
 }
 

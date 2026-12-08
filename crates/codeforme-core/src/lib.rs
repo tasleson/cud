@@ -18,4 +18,7 @@ pub use patch::{PatchFile, PatchOp, normalize_patch, parse_options, parse_patch}
 pub use provider::{ChatRequest, EventStream, Provider, ProviderError, StreamEvent, ToolSpec};
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{AllowAllGate, Tool, ToolContext, ToolError, ToolGate, ToolOutput, ToolRegistry};
+pub use tool::{
+    AllowAllGate, AllowAllPaths, PathFilter, Tool, ToolContext, ToolError, ToolGate, ToolOutput,
+    ToolRegistry,
+};
