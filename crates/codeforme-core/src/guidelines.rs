@@ -11,7 +11,8 @@ const MAX_SYSTEM_GUIDELINES_BYTES: usize = 1500;
 pub const SYSTEM_GUIDELINES: &str = "Code quality guidelines, apply them to every change you make:
 - DRY: reuse existing helpers; do not copy code. After adding or moving a lot of code, run find_duplicates on the changed directory and merge \
 repeats.
-- KISS: pick the simplest design that works; avoid needless abstraction and cleverness.
+- KISS: pick the simplest design that works; avoid needless abstraction and cleverness. Check functions you \
+changed with code_metrics and simplify any it flags.
 - YAGNI: build only what was asked, with no speculative options or hooks.
 - Rust API guidelines (when writing Rust): follow naming conventions, implement common traits, \
 return Result with informative errors, avoid unwrap in library code, keep unsafe out unless required.
@@ -19,7 +20,8 @@ return Result with informative errors, avoid unwrap in library code, keep unsafe
 from untrusted text; keep secrets out of source and logs; confine file access to the intended \
 directory; do not deserialize untrusted data into arbitrary types; use vetted crypto, never invent your own.
 - In a git repository, run scan_secrets with diff=true before finishing a change that touches \
-config, credentials or auth code, and fix what it reports.";
+config, credentials or auth code, and fix what it reports.
+- When Cargo.lock changes, run audit_dependencies and act on what it reports.";
 
 /// Longer form for a review of a diff. Every item is a question a reviewer can answer
 /// yes or no for the changed code.
@@ -38,7 +40,7 @@ DRY
 
 KISS
 - Is there a simpler design with the same behaviour? Flag needless indirection, generics or layers.
-- Are functions short enough to read at once, and is nesting shallow? Check complexity metrics when available.
+- Are functions short enough to read at once, and is nesting shallow? Check with code_metrics.
 
 YAGNI
 - Does the change add options, parameters, traits or code paths nobody asked for?
@@ -59,7 +61,7 @@ Secure coding (OWASP)
 - Deserialization: is untrusted data parsed into types with side effects, or without size and depth limits?
 - Cryptography and randomness: are vetted libraries used, with no home-made crypto and no weak hashes for passwords or predictable randomness for tokens?
 - Authentication and authorization: is every privileged operation checked, and does it fail closed?
-- Dependencies: are new dependencies necessary, maintained and free of known advisories?
+- Dependencies: are new dependencies necessary, maintained and free of known advisories? Check with audit_dependencies.
 - Error and log output: does it leak internals, personal data or credentials?";
 
 #[cfg(test)]

@@ -78,6 +78,8 @@ interrupted request, prints the summary and exits 130.
 | `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). Without a path they cover the workspace directory, which matters when it is a subdirectory of the repository. `git_diff` shows mode changes and exact renames; an edited rename appears as a delete and an add. |
 | `find_duplicates` | Copy-paste detection in-process via the `duplihere` library over the same gitignore-aware walk (binary and very large files skipped). Inputs `path`, `include`/`exclude` globs (gitignore-style, relative to `path`), `min_lines` (default 6), `max_results` (default 20), `snippets` (prints code verbatim, so it may show secrets). A scan over 5000 files or 64 MiB is refused with a note to narrow the path. Lists each group with its line count and `path:start-end` locations, most removable lines first, with scanned-file and duplicate-line totals. |
 | `scan_secrets` | Hard-coded credential scan, in-process. Rules for AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI and Anthropic keys, private key headers, JWTs and `password = "..."` style assignments; entropy and placeholder checks cut false positives. Inputs `path`, `include`/`exclude`, `max_results` (default 100) and `diff` (only lines added by the uncommitted changes, including untracked files). Output is rule, `path:line` and a redacted preview: the first characters and length for known formats, only the length for `password = "..."` style findings, never the whole value. Values that read as names (`database_connection_string`) are skipped; short weak passwords on password-like keys are still reported. Besides quoted assignments (also `:=` and `=>`), whole-line unquoted `KEY=value` and `key: value` forms are matched. Hidden files such as `.env` are scanned; add `codeforme:allow-secret` to a line to accept it. Heuristic, so expect some misses and the odd false positive. |
+| `code_metrics` | Per-function complexity from tree-sitter syntax trees, in-process: cyclomatic and cognitive complexity (Sonar-style nesting increments), length in lines, maximum nesting depth and parameter count (not counting `self`/`cls`). Languages by extension: Rust, Python, JavaScript, TypeScript and TSX, Go, C, C++ (`.h` is read as C++); other files are counted as skipped. Inputs `path`, `include`/`exclude` (as for `find_duplicates`), `mode` (`exceeding`, the default, or `all`), thresholds `max_cyclomatic` (10), `max_cognitive` (15), `max_length` (60), `max_nesting` (4), `max_params` (5), a function is reported when a metric is above its threshold, and `max_results` (default 30). Output starts with a summary (files, functions, how many are over, skipped files) and lists `path:line name  cyc=.. cog=.. len=.. nest=.. params=..` worst first. Closures, lambdas and arrow functions inside a function count toward it; named functions nested in a function are listed on their own and left out of the outer one. A closure outside any function, such as a JavaScript `const f = () => ...`, is a function. Files with syntax errors are still measured and the affected functions are flagged `[syntax error]`. A scan over 5000 files or 64 MiB is refused with a note to narrow the path. |
+| `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that is renamed into place, and reused for 24 hours; `refresh = true` forces a download. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
@@ -104,10 +106,14 @@ Each tool call is checked before it runs. Order: hard denies, `--read-only`,
 configured `deny` rules, session grants ("always"), the other configured rules
 (first match wins), the tool default, and finally `--yes`. A `deny` rule therefore
 beats every allow, including an "always" you answered earlier. Read-only tools
-(`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `diff`,
-`git_*`) are allowed by default;
+(`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
+`diff`, `git_*`) are allowed by default;
 `edit`, `multi_edit`, `write`, `apply_patch` and `bash` follow `permissions.default`
-(`ask` unless configured).
+(`ask` unless configured). Network tools (`audit_dependencies`) are a class of their
+own: they always ask, even with `default = "allow"` (a `deny` default still denies),
+until a rule (`tool = "audit_dependencies"`, `action = "allow"`) or an "always" answer
+says otherwise. The prompt names what is fetched and from where, and `--read-only`
+leaves them available since they change nothing in the workspace.
 
 ```toml
 [permissions]
@@ -157,7 +163,7 @@ How rules match:
   with symlinks resolved (and, on macOS, ignoring case, like its default file system), so a link into a denied directory does not get around a
   deny rule, and an allow rule does not cover a link that leaves its directory.
 - A `deny` rule with a pattern also applies inside the tools that walk directories or
-  read history. `grep`, `glob`, `list_dir`, `find_duplicates` and `scan_secrets` leave matching entries out (a link is
+  read history. `grep`, `glob`, `list_dir`, `find_duplicates`, `scan_secrets` and `code_metrics` leave matching entries out (a link is
   judged by where it leads too) and refuse a `path` that is itself denied or lies inside
   a denied directory. `git_status` and `git_diff` leave matching files out, `git_log`
   and `git_blame` refuse a denied `path`. Output that hid something ends with
@@ -191,7 +197,8 @@ states which of these applies. A compound command offers no "always".
 Control characters in the prompt are shown as `\xNN`, and multi-line shell commands
 are printed in full with line numbers. Ctrl-C closes a pending prompt at once.
 Prompts are serialized. With no TTY the call is denied and the model receives an
-error telling it so. `--yes` approves every `ask`; `--read-only` denies all
+error telling it so (a headless `run` therefore cannot use `audit_dependencies`
+without `--yes` or an allow rule). `--yes` approves every `ask`; `--read-only` denies all
 write tools and the shell. Neither overrides the hard denies.
 
 Hard denies apply regardless of configuration: writes into `.git/`, writes
@@ -479,13 +486,13 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    rebuilds its own prompt cache (see Conversation storage).
 4. **Code quality** (in progress). Done so far: duplicate detection through the
    `duplihere` library (`find_duplicates`), in-process secret scanning
-   (`scan_secrets`), and a short guidelines section (DRY, KISS, YAGNI, Rust API
-   guidelines, OWASP secure coding) in the system prompt, with a longer review
-   checklist in `codeforme-core` for the review step. Still to come: a
-   dependency audit against the RustSec advisory database through the `rustsec`
-   crate; lint diagnostics from the project's native linters (such as
-   `cargo clippy`, run on demand); and complexity metrics through tree-sitter,
-   pulled forward from milestone 5, whose outlines can reuse the same parsers.
+   (`scan_secrets`), complexity metrics through tree-sitter (`code_metrics`, whose
+   `syntax` module milestone 5 outlines can reuse), a dependency audit against the
+   RustSec advisory database through the `rustsec` crate (`audit_dependencies`), and a
+   short guidelines section (DRY, KISS, YAGNI, Rust API guidelines, OWASP secure coding)
+   in the system prompt, with a longer review checklist in `codeforme-core` for the
+   review step. Still to come: lint diagnostics from the project's native linters
+   (such as `cargo clippy`, run on demand).
    Last, an on-demand review step, `/review` in the TUI and a `codeforme review`
    subcommand, that reviews the working-tree diff against the guidelines and
    runs the quality tools on the changed files.
