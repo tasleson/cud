@@ -8,6 +8,7 @@ mod run;
 mod sessions_cmd;
 mod setup;
 mod terminal;
+mod tui_log;
 mod usage_cmd;
 mod wiring;
 
@@ -163,8 +164,6 @@ fn effort_parser() -> impl clap::builder::TypedValueParser<Value = Effort> {
     PossibleValuesParser::new(Effort::ALL).map(|s| s.parse::<Effort>().expect("validated by clap"))
 }
 
-const TUI_LOG_FILE: &str = "tui.log";
-
 fn init_logging(verbosity: u8, tui: bool) {
     let default = match verbosity {
         0 => "warn",
@@ -185,19 +184,9 @@ fn init_logging(verbosity: u8, tui: bool) {
     if verbosity == 0 && std::env::var_os("RUST_LOG").is_none() {
         return;
     }
-    let path = directories::ProjectDirs::from("", "", "codeforme").map(|d| {
-        d.state_dir()
-            .unwrap_or_else(|| d.data_dir())
-            .join(TUI_LOG_FILE)
-    });
-    let file = path.and_then(|p| {
-        std::fs::create_dir_all(p.parent()?).ok()?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-    });
+    let dir = directories::ProjectDirs::from("", "", "codeforme")
+        .map(|d| d.state_dir().unwrap_or_else(|| d.data_dir()).to_path_buf());
+    let file = dir.and_then(|d| tui_log::open(&d, tui_log::MAX_LOG_BYTES).ok());
     if let Some(file) = file {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
