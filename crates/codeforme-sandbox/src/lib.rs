@@ -13,10 +13,14 @@
 
 pub mod confine;
 mod helper;
+mod init;
+pub mod launch;
+mod mounts;
 pub mod spec;
 pub mod status;
+mod sys;
 
-pub use helper::helper_main;
+pub use helper::{EXIT_SETUP, helper_main};
 pub use spec::Spec;
 
 /// The hidden first argument that makes the binary act as the helper.

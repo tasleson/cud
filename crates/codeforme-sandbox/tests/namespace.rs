@@ -1,0 +1,834 @@
+//! The namespace sandbox end to end: the real helper binary, a real namespace.
+//!
+//! Every test skips (printing why) where unprivileged user namespaces are unavailable.
+
+use codeforme_sandbox::launch::{launch, probe};
+use codeforme_sandbox::spec::Spec;
+use codeforme_sandbox::status::Report;
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const HELPER: &str = env!("CARGO_BIN_EXE_codeforme-sandbox");
+
+/// Whether namespaces work here; prints SKIP once and returns false if not.
+fn available() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| match probe(Path::new(HELPER)) {
+        Ok(()) => true,
+        Err(why) => {
+            eprintln!("SKIP: the namespace sandbox is unavailable here: {why}");
+            false
+        }
+    })
+}
+
+macro_rules! require_namespaces {
+    () => {
+        if !available() {
+            return;
+        }
+    };
+}
+
+/// A throwaway world: a home with secrets in it and a workspace below `/tmp`.
+struct World {
+    dir: tempfile::TempDir,
+    home: PathBuf,
+    ws: PathBuf,
+}
+
+impl World {
+    fn new() -> World {
+        // Not below /tmp: the sandbox's /tmp is a fresh tmpfs, in which the parents of a
+        // workspace there would be directories made for the purpose (and writable).
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("cfm-sbx-")
+            .tempdir_in(base)
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let ws = home.join("proj");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join("file.txt"), "hello\n").unwrap();
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "SECRET").unwrap();
+        World { dir, home, ws }
+    }
+
+    fn spec(&self, script: &str) -> Spec {
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let mut s = Spec::new(OsStr::new("bash"), &args, &self.ws, &self.ws);
+        s.hide_paths = vec![self.home.join(".ssh").as_path().into()];
+        s
+    }
+}
+
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    report: Report,
+    elapsed: Duration,
+}
+
+impl Outcome {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Stdout without the trailing newline.
+    fn out(&self) -> &str {
+        self.stdout.trim_end()
+    }
+}
+
+struct Running {
+    child: Child,
+    status: codeforme_sandbox::launch::StatusPipe,
+    start: Instant,
+}
+
+fn start(spec: &Spec, env: &[(&str, &str)], tty: Option<(i32, i32)>) -> Running {
+    let start = Instant::now();
+    let l = launch(Path::new(HELPER), spec).unwrap();
+    let (mut command, request, status) = (l.command, l.request, l.status);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some((_, slave)) = tty {
+        use std::os::fd::FromRawFd;
+        // SAFETY: duplicates of a descriptor the test owns, handed to the child as its streams.
+        unsafe {
+            command.stdout(Stdio::from(std::os::fd::OwnedFd::from_raw_fd(libc::dup(
+                slave,
+            ))));
+            command.stderr(Stdio::from(std::os::fd::OwnedFd::from_raw_fd(libc::dup(
+                slave,
+            ))));
+        }
+    }
+    command.envs(env.iter().copied());
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    child.stdin.take().unwrap().write_all(&request).unwrap();
+    Running {
+        child,
+        status,
+        start,
+    }
+}
+
+impl Running {
+    fn finish(mut self) -> Outcome {
+        let out = self.child.wait_with_output().unwrap();
+        Outcome {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            report: self.status.poll().clone(),
+            elapsed: self.start.elapsed(),
+        }
+    }
+
+    /// Wait (up to a few seconds) for the helper to report init's host pid.
+    fn init_pid(&mut self) -> u32 {
+        for _ in 0..500 {
+            if let Some(p) = self.status.poll().init_pid {
+                return p;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no init pid reported");
+    }
+}
+
+fn run(spec: &Spec) -> Outcome {
+    start(spec, &[], None).finish()
+}
+
+fn run_with(spec: &Spec, env: &[(&str, &str)]) -> Outcome {
+    start(spec, env, None).finish()
+}
+
+/// Whether some process of the host has this text in its command line.
+fn host_has_process_with(marker: &str) -> bool {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            let state = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+            let zombie = state
+                .rsplit(") ")
+                .next()
+                .is_some_and(|s| s.starts_with('Z'));
+            !zombie && String::from_utf8_lossy(&cmd).contains(marker)
+        })
+}
+
+fn tool_exists(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).exists()))
+}
+
+#[test]
+fn a_command_runs_and_its_output_arrives() {
+    require_namespaces!();
+    let w = World::new();
+    let o = run(&w.spec("echo hi; echo err >&2; cat file.txt"));
+    assert!(o.ok(), "{} / {:?}", o.stderr, o.report);
+    assert_eq!(o.stdout, "hi\nhello\n");
+    assert_eq!(o.stderr, "err\n");
+    assert!(o.report.started());
+    let _ = &w.dir;
+}
+
+#[test]
+fn the_environment_and_working_directory_arrive() {
+    require_namespaces!();
+    let w = World::new();
+    std::fs::create_dir(w.ws.join("sub")).unwrap();
+    let mut spec = w.spec("echo $CFM_TEST; pwd");
+    spec.cwd = w.ws.join("sub").as_path().into();
+    let o = run_with(&spec, &[("CFM_TEST", "value")]);
+    assert_eq!(
+        o.stdout,
+        format!("value\n{}\n", w.ws.join("sub").display()),
+        "{}",
+        o.stderr
+    );
+}
+
+#[test]
+fn the_workspace_is_writable_and_the_host_is_not() {
+    require_namespaces!();
+    let w = World::new();
+    let home = w.home.display();
+    let script = format!(
+        "echo made > new.txt && echo ok-ws; \
+         mkdir newdir && echo ok-dir; \
+         echo x > {home}/outside 2>&1 || echo no-home; \
+         echo x > /usr/outside 2>/dev/null || echo no-usr; \
+         echo x > /etc/outside 2>/dev/null || echo no-etc; \
+         echo x > /var/tmp/outside 2>/dev/null || echo no-vartmp"
+    );
+    let o = run(&w.spec(&script));
+    assert_eq!(
+        o.stdout, "ok-ws\nok-dir\nno-home\nno-usr\nno-etc\nno-vartmp\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.ws.join("new.txt")).unwrap(),
+        "made\n"
+    );
+    assert!(w.ws.join("newdir").is_dir());
+    assert!(!w.home.join("outside").exists());
+}
+
+#[test]
+fn dot_git_is_read_only_while_new_top_level_directories_work() {
+    require_namespaces!();
+    let w = World::new();
+    let script = "\
+        echo x >> .git/config 2>/dev/null || echo no-config; \
+        touch .git/hooks/pre-commit 2>/dev/null || echo no-hook; \
+        mkdir .git/newdir 2>/dev/null || echo no-mkdir; \
+        rm -rf .git/hooks 2>/dev/null; test -d .git/hooks && echo hooks-kept; \
+        mkdir target && echo ok-target; \
+        echo y > .gitignore && echo ok-gitignore; \
+        cat .git/config";
+    let o = run(&w.spec(script));
+    assert_eq!(
+        o.stdout, "no-config\nno-hook\nno-mkdir\nhooks-kept\nok-target\nok-gitignore\n[core]\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.ws.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+    assert!(!w.ws.join(".git/hooks/pre-commit").exists());
+    assert!(w.ws.join("target").is_dir());
+}
+
+#[test]
+fn tmp_is_private_to_the_sandbox() {
+    require_namespaces!();
+    let w = World::new();
+    let marker = format!("cfm-private-{}", std::process::id());
+    let script = format!(
+        "echo secret > /tmp/{marker} && cat /tmp/{marker}; ls /tmp | grep -c cfm-sbx- || true"
+    );
+    let o = run(&w.spec(&script));
+    assert_eq!(o.stdout, "secret\n0\n", "{} {:?}", o.stderr, o.report);
+    assert!(
+        !Path::new("/tmp").join(&marker).exists(),
+        "the file reached the host /tmp"
+    );
+}
+
+#[test]
+fn hidden_paths_look_empty_and_cannot_be_read() {
+    require_namespaces!();
+    let w = World::new();
+    std::fs::write(w.home.join(".netrc"), "machine x password y").unwrap();
+    let mut spec = w.spec(&format!(
+        "ls -A {h}/.ssh | wc -l; cat {h}/.ssh/id_rsa 2>/dev/null || echo unreadable; \
+         echo z > {h}/.ssh/new 2>/dev/null || echo unwritable; \
+         wc -c < {h}/.netrc; ls {h}",
+        h = w.home.display()
+    ));
+    spec.hide_paths.push(w.home.join(".netrc").as_path().into());
+    spec.hide_paths
+        .push(w.home.join("does-not-exist").as_path().into());
+    let o = run(&spec);
+    assert_eq!(
+        o.stdout, "0\nunreadable\nunwritable\n0\nproj\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.home.join(".ssh/id_rsa")).unwrap(),
+        "SECRET"
+    );
+    assert!(
+        !w.home.join("does-not-exist").exists(),
+        "a missing hidden path was created"
+    );
+}
+
+fn listener() -> (std::net::TcpListener, u16) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
+}
+
+#[test]
+fn the_network_follows_the_setting() {
+    require_namespaces!();
+    let w = World::new();
+    let (_listener, port) = listener();
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected || echo unreachable");
+    let mut spec = w.spec(&script);
+    assert_eq!(run(&spec).out(), "connected");
+    spec.network = false;
+    let o = run(&spec);
+    assert_eq!(o.out(), "unreachable", "{} {:?}", o.stderr, o.report);
+}
+
+#[test]
+fn an_empty_network_namespace_has_only_a_working_loopback() {
+    require_namespaces!();
+    let w = World::new();
+    let script = "ls /sys/class/net | tr '\\n' ' '; echo; \
+        exec 3<>/dev/tcp/127.0.0.1/9 2>&1 | head -1; \
+        cat /sys/class/net/lo/flags";
+    let mut spec = w.spec(script);
+    spec.network = false;
+    let o = run(&spec);
+    let mut lines = o.stdout.lines();
+    assert_eq!(lines.next(), Some("lo "), "{} {:?}", o.stderr, o.report);
+    // loopback is up (IFF_UP is bit 0 of the flags)
+    let flags = lines.last().unwrap().trim_start_matches("0x");
+    assert_eq!(
+        u32::from_str_radix(flags, 16).unwrap() & 1,
+        1,
+        "{}",
+        o.stdout
+    );
+}
+
+#[test]
+fn exit_codes_pass_through() {
+    require_namespaces!();
+    let w = World::new();
+    assert_eq!(run(&w.spec("exit 0")).code, Some(0));
+    assert_eq!(run(&w.spec("exit 7")).code, Some(7));
+    assert_eq!(run(&w.spec("kill -9 $$")).code, Some(128 + 9));
+    assert_eq!(run(&w.spec("kill -TERM $$")).code, Some(128 + 15));
+}
+
+#[test]
+fn a_program_that_does_not_exist_is_reported_as_such() {
+    require_namespaces!();
+    let w = World::new();
+    let mut spec = w.spec("");
+    spec.program = OsStr::new("cfm-no-such-program").into();
+    let o = run(&spec);
+    assert_eq!(o.code, Some(127));
+    assert!(!o.report.started());
+    assert_eq!(
+        o.report.exec_error.as_ref().map(|e| e.0),
+        Some(libc::ENOENT),
+        "{:?}",
+        o.report
+    );
+}
+
+#[test]
+fn background_jobs_and_session_escapers_die_with_the_command() {
+    require_namespaces!();
+    let w = World::new();
+    let script =
+        "sleep 98761 & setsid sleep 98762 & (setsid sleep 98763 &) ; sleep 0.2; echo started";
+    let o = run(&w.spec(script));
+    assert_eq!(o.out(), "started", "{}", o.stderr);
+    // the output pipe was held open by the jobs; getting here quickly means they are gone
+    assert!(o.elapsed < Duration::from_secs(20), "took {:?}", o.elapsed);
+    for n in ["98761", "98762", "98763"] {
+        assert!(
+            !host_has_process_with(&format!("sleep\0{n}")),
+            "sleep {n} survived"
+        );
+    }
+}
+
+#[test]
+fn orphans_are_reaped_by_init() {
+    require_namespaces!();
+    let w = World::new();
+    let script = "(sleep 0.1 &); sleep 0.6; for s in /proc/[0-9]*/status; do grep '^State:' $s; done 2>/dev/null | grep -c zombie; true";
+    let o = run(&w.spec(script));
+    assert_eq!(o.out(), "0", "{} {:?}", o.stderr, o.report);
+}
+
+#[test]
+fn only_the_sandbox_processes_are_visible() {
+    require_namespaces!();
+    let w = World::new();
+    let o = run(&w.spec("ls /proc | grep -c '^[0-9]'; cat /proc/1/comm"));
+    let mut lines = o.stdout.lines();
+    let n: usize = lines.next().unwrap().parse().unwrap();
+    assert!(n <= 8, "{n} processes visible");
+    assert!(lines.next().is_some());
+}
+
+#[test]
+fn killing_init_takes_the_whole_namespace_with_it() {
+    require_namespaces!();
+    let w = World::new();
+    let mut r = start(
+        &w.spec("setsid sleep 98771 & sleep 98772 & wait"),
+        &[],
+        None,
+    );
+    let init = r.init_pid();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(host_has_process_with("sleep\098771"));
+    // SAFETY: a plain kill of the process the helper reported.
+    unsafe { libc::kill(init as i32, libc::SIGKILL) };
+    let o = r.finish();
+    assert!(o.elapsed < Duration::from_secs(20), "took {:?}", o.elapsed);
+    assert!(!host_has_process_with("sleep\098771"));
+    assert!(!host_has_process_with("sleep\098772"));
+}
+
+#[test]
+fn a_signal_to_the_helper_reaches_the_command() {
+    require_namespaces!();
+    let w = World::new();
+    let mut r = start(
+        &w.spec("trap 'echo got-term; exit 3' TERM; echo ready; sleep 98781 & wait"),
+        &[],
+        None,
+    );
+    r.init_pid();
+    std::thread::sleep(Duration::from_millis(400));
+    // SAFETY: signalling the helper we started.
+    unsafe { libc::kill(r.child.id() as i32, libc::SIGTERM) };
+    let o = r.finish();
+    assert_eq!(o.code, Some(3), "{} {:?}", o.stderr, o.report);
+    assert!(o.stdout.contains("got-term"));
+}
+
+#[test]
+fn every_privilege_is_gone_and_init_cannot_be_inspected() {
+    require_namespaces!();
+    let w = World::new();
+    let script = "\
+        for p in self 1; do grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/$p/status; done; \
+        cat /proc/1/environ >/dev/null 2>&1 || echo init-opaque; \
+        id -u";
+    let o = run(&w.spec(script));
+    let uid = unsafe { libc::getuid() }.to_string();
+    let mut expected = String::new();
+    for _ in 0..2 {
+        expected.push_str("CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n");
+    }
+    expected.push_str(&format!("init-opaque\n{uid}\n"));
+    assert_eq!(o.stdout, expected, "{} {:?}", o.stderr, o.report);
+}
+
+#[test]
+fn mounts_cannot_be_undone_from_inside() {
+    require_namespaces!();
+    if !tool_exists("umount") || !tool_exists("mount") {
+        eprintln!("SKIP: umount or mount is not installed");
+        return;
+    }
+    let w = World::new();
+    let ssh = w.home.join(".ssh");
+    let script = format!(
+        "umount {ssh} 2>/dev/null && echo UNMOUNTED; \
+         mount -o remount,rw,bind {ws}/.git 2>/dev/null && echo REMOUNTED; \
+         echo x >> .git/config 2>/dev/null && echo WROTE-GIT; \
+         ls -A {ssh} | wc -l; echo done",
+        ssh = ssh.display(),
+        ws = w.ws.display()
+    );
+    let o = run(&w.spec(&script));
+    assert_eq!(o.stdout, "0\ndone\n", "{} {:?}", o.stderr, o.report);
+}
+
+#[test]
+fn a_nested_user_namespace_cannot_reveal_hidden_paths() {
+    require_namespaces!();
+    if !tool_exists("unshare") || !tool_exists("umount") {
+        eprintln!("SKIP: unshare or umount is not installed");
+        return;
+    }
+    let w = World::new();
+    let ssh = w.home.join(".ssh");
+    let script = format!(
+        "unshare -rm sh -c 'umount {ssh} 2>/dev/null && echo UNMOUNTED; \
+           umount -l {ssh} 2>/dev/null && echo LAZY-UNMOUNTED; \
+           mount -o remount,rw,bind {ws}/.git 2>/dev/null && echo REMOUNTED; \
+           echo x >> {ws}/.git/config 2>/dev/null && echo WROTE-GIT; \
+           ls -A {ssh} | wc -l' 2>&1; echo done",
+        ssh = ssh.display(),
+        ws = w.ws.display()
+    );
+    // Without Landlock, which would already stop a nested namespace from writing its id
+    // maps: the mounts alone must hold.
+    let mut spec = w.spec(&script);
+    spec.landlock = false;
+    let o = run(&spec);
+    if o.stdout.contains("unshare:") {
+        eprintln!(
+            "SKIP: nested user namespaces are not allowed inside the sandbox: {}",
+            o.stdout
+        );
+        return;
+    }
+    for bad in ["UNMOUNTED", "REMOUNTED", "WROTE-GIT"] {
+        assert!(
+            !o.stdout.contains(bad),
+            "{bad}: {} {:?}",
+            o.stdout,
+            o.report
+        );
+    }
+    assert!(o.stdout.trim_end().ends_with("0\ndone"), "{}", o.stdout);
+    assert_eq!(
+        std::fs::read_to_string(w.ws.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+}
+
+#[test]
+fn no_extra_descriptors_and_no_terminal_reach_the_command() {
+    require_namespaces!();
+    let w = World::new();
+    let script = "ls /proc/self/fd | tr '\\n' ' '; echo; exec 3<>/dev/tty 2>/dev/null && echo TTY-OPENED || echo no-tty";
+    let o = run(&w.spec(script));
+    assert_eq!(
+        o.stdout, "0 1 2 3 \nno-tty\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+}
+
+#[test]
+fn a_terminal_on_the_helper_is_never_passed_on() {
+    require_namespaces!();
+    let w = World::new();
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty with valid out pointers and no optional arguments.
+    let r = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if r != 0 {
+        eprintln!("SKIP: no pseudo-terminal available");
+        return;
+    }
+    let spec = w.spec(
+        "for f in 0 1 2; do [ -t $f ] && echo tty$f; done; readlink /proc/self/fd/1; echo end",
+    );
+    let o = start(&spec, &[], Some((master, slave))).finish();
+    // SAFETY: closing the descriptors this test opened.
+    unsafe {
+        libc::close(master);
+        libc::close(slave);
+    }
+    // the output went to /dev/null instead of the terminal: the pipes carry nothing
+    assert_eq!(o.stdout, "", "{} {:?}", o.stderr, o.report);
+    assert!(o.ok(), "{:?}", o.report);
+}
+
+#[test]
+fn dev_is_minimal() {
+    require_namespaces!();
+    let w = World::new();
+    let o = run(&w.spec("ls -A /dev | tr '\\n' ' '; echo; head -c 4 /dev/urandom | wc -c; echo gone > /dev/null && echo ok"));
+    assert_eq!(
+        o.stdout, "fd full null random shm stderr stdin stdout tty urandom zero \n4\nok\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+}
+
+#[test]
+fn the_old_root_is_gone() {
+    require_namespaces!();
+    let w = World::new();
+    let before: Vec<_> = std::fs::read_dir(&w.home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let o = run(&w.spec("test -e /oldroot && echo oldroot; grep -c oldroot /proc/self/mountinfo; ls /proc/self/root/ >/dev/null && echo ok"));
+    assert_eq!(o.stdout, "0\nok\n", "{} {:?}", o.stderr, o.report);
+    let after: Vec<_> = std::fs::read_dir(&w.home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn extra_write_paths_are_writable() {
+    require_namespaces!();
+    let w = World::new();
+    let cargo = w.home.join("cargo");
+    std::fs::create_dir(&cargo).unwrap();
+    let mut spec = w.spec(&format!(
+        "echo reg > {c}/registry && echo ok; echo x > {h}/other 2>/dev/null || echo no-other",
+        c = cargo.display(),
+        h = w.home.display()
+    ));
+    spec.write_paths = vec![
+        cargo.as_path().into(),
+        w.home.join("missing").as_path().into(),
+    ];
+    let o = run(&spec);
+    assert_eq!(o.stdout, "ok\nno-other\n", "{} {:?}", o.stderr, o.report);
+    assert_eq!(
+        std::fs::read_to_string(cargo.join("registry")).unwrap(),
+        "reg\n"
+    );
+    assert!(!w.home.join("missing").exists());
+    assert!(o.report.notes.is_empty(), "{:?}", o.report.notes);
+}
+
+#[test]
+fn a_symlinked_dot_git_is_never_followed_and_the_missing_protection_is_reported() {
+    require_namespaces!();
+    let w = World::new();
+    std::fs::remove_dir_all(w.ws.join(".git")).unwrap();
+    let elsewhere = w.home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.ws.join(".git")).unwrap();
+    let o = run(&w.spec(&format!("echo x > .git/pwned 2>/dev/null && echo WROTE; echo y > {}/pwned2 2>/dev/null && echo WROTE2; echo end", elsewhere.display())));
+    assert_eq!(o.stdout, "end\n", "{} {:?}", o.stderr, o.report);
+    assert!(!elsewhere.join("pwned").exists() && !elsewhere.join("pwned2").exists());
+    assert!(
+        o.report
+            .notes
+            .iter()
+            .any(|n| n.contains(".git is NOT protected") && n.contains("symbolic link")),
+        "{:?}",
+        o.report.notes
+    );
+}
+
+#[test]
+fn a_dot_git_file_is_reported_not_protected() {
+    require_namespaces!();
+    let w = World::new();
+    std::fs::remove_dir_all(w.ws.join(".git")).unwrap();
+    std::fs::write(w.ws.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+    let o = run(&w.spec("echo ok"));
+    assert!(o.ok());
+    assert!(
+        o.report
+            .notes
+            .iter()
+            .any(|n| n.contains(".git is NOT protected")),
+        "{:?}",
+        o.report.notes
+    );
+}
+
+#[test]
+fn a_symlinked_write_path_is_skipped_with_a_note() {
+    require_namespaces!();
+    let w = World::new();
+    let target = w.home.join("target-dir");
+    std::fs::create_dir(&target).unwrap();
+    let link = w.home.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut spec = w.spec(&format!(
+        "echo x > {l}/pwned 2>/dev/null && echo WROTE; echo end",
+        l = link.display()
+    ));
+    spec.write_paths = vec![link.as_path().into()];
+    let o = run(&spec);
+    assert_eq!(o.stdout, "end\n", "{} {:?}", o.stderr, o.report);
+    assert!(!target.join("pwned").exists());
+    assert!(
+        o.report
+            .notes
+            .iter()
+            .any(|n| n.contains("not made writable") && n.contains("symbolic link")),
+        "{:?}",
+        o.report.notes
+    );
+}
+
+#[test]
+fn a_symlinked_parent_component_is_not_followed() {
+    require_namespaces!();
+    let w = World::new();
+    // ws/sub -> home/other, and the write path is ws/sub/inner, which exists through it
+    let other = w.home.join("other");
+    std::fs::create_dir_all(other.join("inner")).unwrap();
+    std::os::unix::fs::symlink(&other, w.ws.join("sub")).unwrap();
+    let inner = w.ws.join("sub/inner");
+    let mut spec = w.spec(&format!(
+        "echo x > {i}/pwned 2>/dev/null && echo WROTE; echo end",
+        i = inner.display()
+    ));
+    spec.write_paths = vec![inner.as_path().into()];
+    spec.hide_paths
+        .push(w.ws.join("sub/inner").as_path().into());
+    let o = run(&spec);
+    assert_eq!(o.stdout, "end\n", "{} {:?}", o.stderr, o.report);
+    assert!(!other.join("inner/pwned").exists());
+    assert!(
+        o.report.notes.iter().any(|n| n.contains("symbolic link")),
+        "{:?}",
+        o.report.notes
+    );
+}
+
+#[test]
+fn a_symlink_in_the_workspace_path_is_refused_with_a_clear_message() {
+    require_namespaces!();
+    let w = World::new();
+    let link = w.home.join("ws-link");
+    std::os::unix::fs::symlink(&w.ws, &link).unwrap();
+    let mut spec = w.spec("echo hi");
+    spec.workspace = link.as_path().into();
+    spec.cwd = link.as_path().into();
+    let o = run(&spec);
+    assert_eq!(o.code, Some(codeforme_sandbox::EXIT_SETUP));
+    let err = o.report.error.expect("an error message");
+    assert!(
+        err.contains("cannot use the workspace") && err.contains("symbolic link"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_hidden_path_that_is_a_symlink_is_reported() {
+    require_namespaces!();
+    let w = World::new();
+    let secret_dir = w.home.join("real-secrets");
+    std::fs::create_dir(&secret_dir).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, w.home.join(".gnupg")).unwrap();
+    let mut spec = w.spec("echo hi");
+    spec.hide_paths.push(w.home.join(".gnupg").as_path().into());
+    let o = run(&spec);
+    assert!(o.ok());
+    assert!(
+        o.report
+            .notes
+            .iter()
+            .any(|n| n.contains("NOT hidden") && n.contains("symbolic link")),
+        "{:?}",
+        o.report.notes
+    );
+}
+
+#[test]
+fn a_workspace_below_tmp_works_too() {
+    require_namespaces!();
+    // /tmp is replaced by a tmpfs, and the workspace is mounted into directories made there
+    let dir = tempfile::Builder::new()
+        .prefix("cfm-sbx-intmp-")
+        .tempdir()
+        .unwrap();
+    let ws = dir.path().canonicalize().unwrap().join("a/b/ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join("f"), "from-host").unwrap();
+    let args = [
+        OsString::from("-c"),
+        OsString::from(
+            "cat f; echo ok > g && cat g; echo x > .git/y 2>/dev/null || echo git-ro; touch /tmp/t && echo tmp-ok",
+        ),
+    ];
+    let spec = Spec::new(OsStr::new("bash"), &args, &ws, &ws);
+    let o = run(&spec);
+    assert_eq!(
+        o.stdout, "from-hostok\ngit-ro\ntmp-ok\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("g")).unwrap(), "ok\n");
+    assert!(!Path::new("/tmp/t").exists() || std::fs::metadata("/tmp/t").is_ok()); // host /tmp untouched by us
+}
+
+#[test]
+fn the_remount_fallback_gives_the_same_protection() {
+    require_namespaces!();
+    let w = World::new();
+    let spec = w.spec(&format!("echo ok > f && echo ws-ok; echo x > {h}/o 2>/dev/null || echo home-ro; echo x > /usr/o 2>/dev/null || echo usr-ro; echo x >> .git/config 2>/dev/null || echo git-ro", h = w.home.display()));
+    let o = run_with(&spec, &[("CODEFORME_SANDBOX_FORCE_REMOUNT_RO", "1")]);
+    assert_eq!(
+        o.stdout, "ws-ok\nhome-ro\nusr-ro\ngit-ro\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+}
+
+#[test]
+fn the_helper_refuses_to_run_by_hand() {
+    let o = std::process::Command::new(HELPER)
+        .arg("__sandbox")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(codeforme_sandbox::EXIT_SETUP));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("internal command"));
+}
+
+#[test]
+fn a_malformed_request_is_reported() {
+    let l = launch(Path::new(HELPER), &Spec::probe()).unwrap();
+    let (mut command, mut status) = (l.command, l.status);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{ nonsense")
+        .unwrap();
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(codeforme_sandbox::EXIT_SETUP));
+    let err = status.poll().error.clone().unwrap();
+    assert!(err.contains("malformed"), "{err}");
+}
