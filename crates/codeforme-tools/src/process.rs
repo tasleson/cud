@@ -203,8 +203,9 @@ enum Init {
     /// A handle on it. Init is killed through the handle (a pidfd), never through the bare
     /// pid, which could name another process by the time it is used.
     Pidfd(PidFd),
-    /// A kernel without pidfds (before Linux 5.3): the bare pid, which is only used while
-    /// the helper, which waits for init, still exists.
+    /// No handle could be had (a kernel without pidfds, before Linux 5.3, or no descriptor to
+    /// spare): the bare pid, which is only used while the helper, which waits for init, still
+    /// exists.
     Pid(u32),
     /// It had ended before a handle could be opened (`ESRCH`): there is nothing to kill, and
     /// nothing more to wait for.
@@ -216,8 +217,10 @@ impl Init {
     fn opened(pid: u32, handle: std::io::Result<PidFd>) -> Init {
         match handle {
             Ok(fd) => Init::Pidfd(fd),
-            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Init::Pid(pid),
-            Err(_) => Init::Gone,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Init::Gone,
+            // ENOSYS, but also EMFILE, ENFILE or EPERM: they say nothing about init, which
+            // is then still there and must still be killed.
+            Err(_) => Init::Pid(pid),
         }
     }
 }
@@ -773,8 +776,11 @@ mod tests {
         let gone = std::io::Error::from_raw_os_error(libc::ESRCH);
         let init = Init::opened(1, Err(gone));
         assert!(matches!(init, Init::Gone));
-        let old_kernel = std::io::Error::from_raw_os_error(libc::ENOSYS);
-        assert!(matches!(Init::opened(7, Err(old_kernel)), Init::Pid(7)));
+        // anything but ESRCH leaves init alive and to be killed, by its pid if need be
+        for errno in [libc::ENOSYS, libc::EMFILE, libc::ENFILE, libc::EPERM] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(matches!(Init::opened(7, Err(err)), Init::Pid(7)), "{errno}");
+        }
         let own = PidFd::open(std::process::id()).unwrap();
         assert!(matches!(Init::opened(1, Ok(own)), Init::Pidfd(_)));
     }
