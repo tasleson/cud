@@ -460,6 +460,7 @@ impl Launcher for Arc<MemLauncher> {
             stderr: None,
             child: None,
             guard: None,
+            why_it_ended: None,
         })
     }
 }

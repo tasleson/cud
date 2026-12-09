@@ -149,6 +149,7 @@ impl Launcher for SandboxLauncher {
             Prepared::Namespace(plan) => {
                 tracing::debug!("starting {:?} in the namespace sandbox", spec.program);
                 let server = spawn_namespace_server(&spec, &plan, &self.workspace)?;
+                let why_it_ended = server.why_it_ended();
                 self.add_notes(server.notes);
                 let mut child = server.child;
                 Ok(Transport {
@@ -157,6 +158,7 @@ impl Launcher for SandboxLauncher {
                     stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
                     child: Some(child),
                     guard: Some(Box::new(server.guard)),
+                    why_it_ended: Some(why_it_ended),
                 })
             }
             other => self.launch_landlock(&spec, other),
@@ -190,6 +192,7 @@ impl SandboxLauncher {
             stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
             child: Some(child),
             guard: None,
+            why_it_ended: None,
         })
     }
 }

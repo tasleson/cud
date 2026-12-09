@@ -523,12 +523,13 @@ const SERVER_START_POLL: Duration = Duration::from_millis(1);
 
 /// Ends a language server's PID namespace through init's pidfd when dropped, whichever way
 /// the server went away: init's death takes with it every process the server started, also
-/// those that left its process group.
-pub(crate) struct NamespaceGuard(NamespaceHandle);
+/// those that left its process group. The handle is shared with the server's
+/// [`NamespaceServer::why_it_ended`], which reads the helper's report after the fact.
+pub(crate) struct NamespaceGuard(Arc<Mutex<NamespaceHandle>>);
 
 impl Drop for NamespaceGuard {
     fn drop(&mut self) {
-        self.0.kill_init();
+        self.0.lock().unwrap().kill_init();
     }
 }
 
@@ -540,6 +541,33 @@ pub(crate) struct NamespaceServer {
     pub notes: Vec<String>,
 }
 
+impl NamespaceServer {
+    /// What the helper has to say about a server that ended: that the program could not be
+    /// executed, which is reported after the start was. Meant to be asked once the server
+    /// has ended, when nothing more is to come.
+    pub fn why_it_ended(&self) -> codeforme_lsp::ExplainEnd {
+        let handle = self.guard.0.clone();
+        Box::new(move || {
+            let mut handle = handle.lock().unwrap();
+            let (errno, text) = handle.status.poll().exec_error.clone()?;
+            Some(exec_failure(errno, &text))
+        })
+    }
+}
+
+/// The report of a program that could not be executed, with what to look at first: inside
+/// the sandbox `/tmp` is a new, empty directory and the hidden paths are covered.
+fn exec_failure(errno: i32, text: &str) -> String {
+    let text = if text.is_empty() {
+        std::io::Error::from_raw_os_error(errno).to_string()
+    } else {
+        text.to_string()
+    };
+    format!(
+        "{text}; the program must exist inside the sandbox (not under /tmp, which the sandbox replaces, nor under a hidden path) and be executable, with a valid interpreter if it is a script"
+    )
+}
+
 /// Start `spec.program` in the namespace sandbox with a pipe for each of its standard
 /// streams, wait until the sandbox is set up and the program is about to run, and hand over
 /// the child with a [`NamespaceGuard`] on init. A set-up that fails is an error that says why.
@@ -548,8 +576,9 @@ pub(crate) struct NamespaceServer {
 /// thread that lives as long as the session) and is killed through init's pidfd when the
 /// guard is dropped.
 ///
-/// A program that cannot be executed is only seen as the server's end of file: set-up is
-/// reported before the exec, and the report of a failed exec comes after it.
+/// A program that cannot be executed is not always seen here: set-up is reported before the
+/// exec, and the report of a failed exec comes after it. [`NamespaceServer::why_it_ended`]
+/// has it for the caller that sees the server end.
 pub(crate) fn spawn_namespace_server(
     spec: &Spec<'_>,
     plan: &NamespacePlan,
@@ -557,19 +586,25 @@ pub(crate) fn spawn_namespace_server(
 ) -> std::io::Result<NamespaceServer> {
     let (mut child, status) = spawn_namespace(spec, plan, workspace, Some(Stdio::piped()))?;
     // from here a failure drops the guard, which ends whatever the helper started
-    let mut guard = NamespaceGuard(NamespaceHandle::new(status));
+    let guard = NamespaceGuard(Arc::new(Mutex::new(NamespaceHandle::new(status))));
     let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
     loop {
-        guard.0.watch();
-        let report = guard.0.status.poll();
-        if let Some(why) = &report.error {
-            return Err(std::io::Error::other(setup_failure(why)));
-        }
-        if let Some((errno, _)) = report.exec_error {
-            return Err(std::io::Error::from_raw_os_error(errno));
-        }
-        if report.exec && !guard.0.waiting_for_init() {
-            break;
+        {
+            let mut handle = guard.0.lock().unwrap();
+            handle.watch();
+            let report = handle.status.poll();
+            if let Some(why) = &report.error {
+                return Err(std::io::Error::other(setup_failure(why)));
+            }
+            if let Some((errno, text)) = &report.exec_error {
+                return Err(std::io::Error::new(
+                    std::io::Error::from_raw_os_error(*errno).kind(),
+                    exec_failure(*errno, text),
+                ));
+            }
+            if report.exec && !handle.waiting_for_init() {
+                break;
+            }
         }
         if let Some(exit) = child.try_wait()? {
             return Err(std::io::Error::other(setup_failure(&format!(
@@ -585,6 +620,8 @@ pub(crate) fn spawn_namespace_server(
     }
     let notes = guard
         .0
+        .lock()
+        .unwrap()
         .status
         .poll()
         .notes

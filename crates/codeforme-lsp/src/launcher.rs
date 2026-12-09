@@ -30,7 +30,13 @@ pub struct Transport {
     /// before the process group is killed: a server in a PID namespace is ended through its
     /// init, which also ends processes that left the group. `None` if the group is enough.
     pub guard: Option<Box<dyn Send>>,
+    /// Asked when the server ended during the handshake: why it could not even start, if the
+    /// launcher knows more than the exit itself (a sandbox that could not execute it).
+    pub why_it_ended: Option<ExplainEnd>,
 }
+
+/// See [`Transport::why_it_ended`].
+pub type ExplainEnd = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub trait Launcher: Send + Sync {
     /// The file `program` names: a path (relative ones to `cwd`), or a name found in a
@@ -90,6 +96,7 @@ impl Launcher for ProcessLauncher {
             stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
             child: Some(child),
             guard: None,
+            why_it_ended: None,
         })
     }
 }

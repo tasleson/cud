@@ -205,7 +205,10 @@ fn exec_command(
         .exec();
     status.send(&Message::ExecError(
         err.raw_os_error().unwrap_or(0),
-        err.to_string(),
+        format!(
+            "cannot execute {}: {err}",
+            spec.program.as_os_str().to_string_lossy()
+        ),
     ));
     // SAFETY: as above.
     unsafe { libc::_exit(EXIT_EXEC_FAILED) }

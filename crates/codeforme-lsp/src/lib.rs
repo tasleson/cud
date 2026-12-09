@@ -22,7 +22,7 @@ pub use client::{BoxRead, BoxWrite, CallOpts, Client, Published};
 pub use error::LspError;
 #[cfg(feature = "testing")]
 pub use launcher::ProcessLauncher;
-pub use launcher::{LaunchRequest, Launcher, Transport, locate_program};
+pub use launcher::{ExplainEnd, LaunchRequest, Launcher, Transport, locate_program};
 pub use manager::Manager;
 pub use server::{
     Capabilities, Server, SyncLimits, Synced, Timeouts, kill_all_servers, location_path,

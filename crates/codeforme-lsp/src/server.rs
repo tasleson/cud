@@ -211,6 +211,7 @@ impl Server {
     ) -> Result<Arc<Server>, LspError> {
         let name = spec.name.clone();
         let guard = transport.guard;
+        let why_it_ended = transport.why_it_ended;
         let process = transport.child.map(|c| Process::new(c, guard));
         if let Some(stderr) = transport.stderr {
             let name = name.clone();
@@ -250,7 +251,11 @@ impl Server {
             .await
             .map_err(|e| match e {
                 LspError::Crashed(_) => {
-                    start_err("it exited during the handshake (see the log with -v)".into())
+                    let reason = match why_it_ended.and_then(|why| why()) {
+                        Some(why) => format!("it exited during the handshake: {why}"),
+                        None => "it exited during the handshake (see the log with -v)".into(),
+                    };
+                    start_err(reason)
                 }
                 LspError::Timeout { after, .. } => start_err(format!(
                     "no answer to `initialize` after {}s",

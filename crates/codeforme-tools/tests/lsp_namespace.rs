@@ -28,8 +28,7 @@ const READY: &str = "ready";
 const ESCAPER_SECONDS: &str = "48151";
 /// How long one test may take before it is failed (clangd's cold start is the slowest part).
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Tests that run, and mean something, where namespaces are unavailable (the fallback one is
-/// about their absence).
+/// Tests that run, and mean something, where namespaces are unavailable.
 const NO_NAMESPACE_TESTS: [&str; 2] = ["landlock_fallback", "libtest_flags"];
 /// Flags of the libtest command line that take their value as the next argument.
 const FLAGS_WITH_VALUE: [&str; 6] = [
@@ -299,6 +298,55 @@ async fn the_fake_language_server_answers_through_the_namespace(helper: Helper) 
     manager.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Start the program as the only server of a manager and return what the failure says.
+async fn start_error(helper: Helper, w: &World, program: &Path) -> String {
+    let file = w.ws.join("a.rs");
+    std::fs::write(&file, "fn foo() {}\n").unwrap();
+    let launcher = LspSandboxLauncher::new(namespace_config(&helper, vec![]), w.ws.clone());
+    let entry = ServerEntry {
+        command: Some(program.to_string_lossy().into_owned()),
+        extensions: Some(vec!["rs".into()]),
+        ..ServerEntry::default()
+    };
+    let specs = merge_specs(&BTreeMap::from([("broken".to_string(), entry)])).unwrap();
+    let manager = Manager::new(specs, w.ws.clone(), Timeouts::default(), Arc::new(launcher));
+    let err = manager
+        .server_for(&file, &CancellationToken::new())
+        .await
+        .err()
+        .expect("the server cannot start");
+    err.to_string()
+}
+
+async fn a_server_that_cannot_be_executed_says_so_and_where_to_look(helper: Helper) {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    // visible, but its interpreter is not there: the exec fails inside the sandbox
+    let script = w.ws.join("server.sh");
+    std::fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let msg = start_error(helper.clone(), &w, &script).await;
+    assert!(
+        msg.contains(&format!("cannot execute {}", script.display()))
+            && msg.contains("must exist inside the sandbox"),
+        "{msg}"
+    );
+    // present on the host, but under the /tmp the sandbox replaces
+    let outside = tempfile::Builder::new()
+        .prefix("cfm-lspns-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let script = outside.path().join("server.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let msg = start_error(helper, &w, &script).await;
+    assert!(
+        msg.contains(&format!("cannot execute {}", script.display()))
+            && msg.contains("not under /tmp"),
+        "{msg}"
+    );
+}
+
 /// A real server, through the namespace: clangd finds the definition of `add` in a tiny project.
 async fn clangd_answers_through_the_namespace(helper: Helper) {
     if std::process::Command::new("clangd")
@@ -498,6 +546,7 @@ async fn run_all(filter: Option<&str>) -> usize {
         a_server_keeps_its_stdin_and_stdout,
         a_failed_set_up_is_an_error_that_says_why,
         the_fake_language_server_answers_through_the_namespace,
+        a_server_that_cannot_be_executed_says_so_and_where_to_look,
         clangd_answers_through_the_namespace,
         a_server_and_what_it_left_behind_die_when_it_is_dropped,
         a_server_dies_when_codeforme_dies,
@@ -517,6 +566,7 @@ async fn run_all(filter: Option<&str>) -> usize {
         if filter.is_some_and(|f| !name.contains(f)) {
             continue;
         }
+        // these do not need the namespace backend (the fallback one is about its absence)
         if !namespaces && !NO_NAMESPACE_TESTS.iter().any(|t| name.contains(t)) {
             continue;
         }
