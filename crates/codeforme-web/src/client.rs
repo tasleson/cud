@@ -128,8 +128,7 @@ impl WebClient {
         } else {
             MODE_ARTICLE
         };
-        if let Some(cache) = &self.cache
-            && let Some((entry, age)) = cache.get(url.as_str(), mode)
+        if let Some((entry, age)) = self.cache_get(url.as_str(), mode).await
             && self.cached_target_allowed(&entry.final_url, &request)
         {
             return Ok(Page {
@@ -349,12 +348,24 @@ impl WebClient {
             body_truncated,
             cached_age: None,
         };
-        self.store(&requested, mode, &page);
+        self.store(&requested, mode, &page).await;
         Ok(page)
     }
 
-    fn store(&self, url: &str, mode: &str, page: &Page) {
-        let Some(cache) = &self.cache else { return };
+    /// The cached answer for `url`, read on a blocking thread.
+    async fn cache_get(&self, url: &str, mode: &str) -> Option<(Entry, Duration)> {
+        let cache = self.cache.clone()?;
+        let (url, mode) = (url.to_string(), mode.to_string());
+        tokio::task::spawn_blocking(move || cache.get(&url, &mode))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn store(&self, url: &str, mode: &str, page: &Page) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
         let entry = Entry {
             url: url.to_string(),
             mode: mode.to_string(),
@@ -366,8 +377,10 @@ impl WebClient {
             body_truncated: page.body_truncated,
             fetched_at: now_secs(),
         };
-        if let Err(e) = cache.put(&entry) {
-            tracing::warn!("web cache write failed: {e}");
+        match tokio::task::spawn_blocking(move || cache.put(&entry)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("web cache write failed: {e}"),
+            Err(e) => tracing::warn!("web cache write failed: {e}"),
         }
     }
 }

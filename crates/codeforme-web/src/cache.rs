@@ -1,20 +1,30 @@
 //! A bounded on-disk cache of processed pages, keyed by URL and mode.
 //!
 //! One JSON file per entry, written to a temporary file and renamed into place so a reader
-//! never sees half an entry, even across processes. The directory is pruned on every write:
-//! expired entries go first, then the oldest until it fits.
+//! never sees half an entry, even across processes. The directory is pruned now and then
+//! (on the first write of a process, then every [`PRUNE_EVERY_PUTS`] writes or after
+//! about one entry's worth of new bytes): expired entries go first, then the oldest by write
+//! time (first in, first out) until it fits. Reads do not refresh an entry: an entry lives
+//! for its TTL from the fetch whether it is read or not, so oldest-written is also the one
+//! that expires first, and eviction order needs no bookkeeping on the read path.
+//!
+//! The calls do blocking file work; an async caller runs them on `spawn_blocking`.
 
 use crate::extract::Method;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ENTRY_EXTENSION: &str = "json";
 const TEMP_PREFIX: &str = ".tmp-";
 /// One entry may use at most this share of the cache, so a single page cannot evict the rest.
 const MAX_ENTRY_SHARE: u64 = 4;
+/// The directory is scanned after this many writes at the latest.
+pub const PRUNE_EVERY_PUTS: u64 = 16;
 
 /// What is kept of a fetched page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,11 +61,19 @@ fn fnv1a(parts: &[&str]) -> u64 {
     hash
 }
 
+/// What has been written since the directory was last scanned.
+#[derive(Debug)]
+struct SincePrune {
+    puts: AtomicU64,
+    bytes: AtomicU64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     dir: PathBuf,
     ttl: Duration,
     max_bytes: u64,
+    since_prune: Arc<SincePrune>,
 }
 
 impl DiskCache {
@@ -64,6 +82,11 @@ impl DiskCache {
             dir,
             ttl,
             max_bytes,
+            // the first write scans, to clear what an earlier run left behind
+            since_prune: Arc::new(SincePrune {
+                puts: AtomicU64::new(PRUNE_EVERY_PUTS),
+                bytes: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -95,7 +118,16 @@ impl DiskCache {
         tmp.write_all(&bytes)?;
         let path = self.path_for(&entry.url, &entry.mode);
         tmp.persist(&path).map_err(|e| e.error)?;
-        self.prune(&path)
+        let since = &self.since_prune;
+        let puts = since.puts.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes =
+            since.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+        if puts >= PRUNE_EVERY_PUTS || bytes >= self.max_bytes / MAX_ENTRY_SHARE {
+            since.puts.store(0, Ordering::Relaxed);
+            since.bytes.store(0, Ordering::Relaxed);
+            self.prune(&path)?;
+        }
+        Ok(())
     }
 
     /// Delete expired entries and stray temporary files, then the oldest entries until the
@@ -224,6 +256,7 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
+        c.prune(&c.path_for("https://a/5", "article")).unwrap();
         let size: u64 = fs::read_dir(&c.dir)
             .unwrap()
             .map(|e| e.unwrap().metadata().unwrap().len())
@@ -231,6 +264,55 @@ mod tests {
         assert!(size <= 5000, "{size}");
         assert!(c.get("https://a/5", "article").is_some(), "newest kept");
         assert!(c.get("https://a/0", "article").is_none(), "oldest dropped");
+    }
+
+    #[test]
+    fn the_directory_is_scanned_on_the_first_write_and_then_only_now_and_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cache(&dir, 3600, 1 << 30);
+        let stale = c.dir.join("stale.json");
+        let make_stale = || {
+            fs::create_dir_all(&c.dir).unwrap();
+            fs::write(&stale, b"x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&stale)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        };
+        make_stale();
+        c.put(&entry("https://a/0", "x")).unwrap();
+        assert!(!stale.exists(), "the first write scans");
+        make_stale();
+        for i in 1..PRUNE_EVERY_PUTS {
+            c.put(&entry(&format!("https://a/{i}"), "x")).unwrap();
+            assert!(stale.exists(), "write {i} does not scan");
+        }
+        c.put(&entry("https://a/last", "x")).unwrap();
+        assert!(
+            !stale.exists(),
+            "the scan comes after {PRUNE_EVERY_PUTS} writes"
+        );
+    }
+
+    #[test]
+    fn a_burst_of_big_entries_scans_early() {
+        let dir = tempfile::tempdir().unwrap();
+        // one entry may be a quarter of the cache; a few of them pass the limit long before
+        // the write count would trigger a scan
+        let (max, quarter) = (5000, 1250);
+        let c = cache(&dir, 3600, max);
+        c.put(&entry("https://a/first", "x")).unwrap();
+        for i in 0..8 {
+            c.put(&entry(&format!("https://a/{i}"), &"y".repeat(900)))
+                .unwrap();
+        }
+        let size: u64 = fs::read_dir(&c.dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(size <= max + 2 * quarter, "{size}");
     }
 
     #[test]

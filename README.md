@@ -694,8 +694,10 @@ Where a fetch may go:
 
 Pages are cached on disk in the user cache directory (`~/.cache/codeforme/web` on Linux), one
 file per URL and mode, for `cache_ttl_secs` (default one hour; a cached result says how
-old it is). Files are written to a temporary name and renamed, expired ones and the oldest ones are deleted
-to stay under `cache_max_mib` (default 64), and `cache = false` turns it off. The cache keeps
+old it is). Files are written to a temporary name and renamed; every few writes (and on the first of a
+session) expired ones and then the oldest-written ones (reading does not refresh an entry, so this is
+first in, first out) are deleted to stay roughly under `cache_max_mib` (default 64; it can be
+exceeded briefly between scans). The file work runs off the async worker threads, and `cache = false` turns it off. The cache keeps
 what was fetched for the URL asked for. A cached page is served only if `deny` rules still allow the host
 it ended at after redirects and the address rules still allow it when it is an IP address; robots.txt
 and name resolution are not repeated for it, since nothing is sent.
