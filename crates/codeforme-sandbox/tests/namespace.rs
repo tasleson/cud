@@ -7,6 +7,7 @@ use codeforme_sandbox::spec::Spec;
 use codeforme_sandbox::status::Report;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::OnceLock;
@@ -118,6 +119,18 @@ fn start(spec: &Spec, env: &[(&str, &str)], tty: Option<(i32, i32)>) -> Running 
         }
     }
     command.envs(env.iter().copied());
+    // The helper (and init, and the command, with it) must not outlive the test that started
+    // it, which a panic before the explicit kill or an interrupted run would otherwise leave
+    // behind. The signal comes when the thread that started it ends, which is the test's.
+    // SAFETY: the closure only calls prctl, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn().unwrap();
     drop(command);
     child.stdin.take().unwrap().write_all(&request).unwrap();
@@ -924,6 +937,30 @@ fn the_helper_keeps_no_capabilities_and_cannot_be_inspected() {
     // SAFETY: a plain kill of the helper we started.
     unsafe { libc::kill(helper as i32, libc::SIGKILL) };
     r.finish();
+}
+
+#[test]
+fn the_sandbox_does_not_outlive_the_test_that_started_it() {
+    require_namespaces!();
+    let w = World::new();
+    let spec = w.spec("sleep 98793");
+    // a test that panics before it kills the helper ends its thread just the same
+    let started = std::thread::spawn(move || {
+        let mut r = start(&spec, &[], None);
+        r.init_pid();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(host_has_process_with("sleep\098793"), "it is running");
+        // the child is waited for by nobody here: the thread just ends
+        std::mem::forget(r);
+    });
+    started.join().unwrap();
+    for _ in 0..500 {
+        if !host_has_process_with("sleep\098793") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the sandbox outlived the thread that started it");
 }
 
 #[test]
