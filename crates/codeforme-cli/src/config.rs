@@ -67,12 +67,20 @@ pub struct Config {
     /// `[permissions]`: default action and rules for tool calls.
     #[serde(default)]
     pub permissions: PermissionsConfig,
-    /// Shell sandbox: `"landlock"` (default, best effort) or `"off"`.
+    /// Shell sandbox: `"auto"` (default: namespaces if usable, else Landlock, else none),
+    /// `"namespace"` (required), `"landlock"` or `"off"`.
     #[serde(default)]
     pub sandbox: SandboxMode,
     /// Extra directories the sandboxed shell may write to (e.g. `~/.cargo`).
     #[serde(default)]
     pub sandbox_write_paths: Vec<PathBuf>,
+    /// Whether sandboxed commands have network access (default true). False gives them an
+    /// empty network namespace with only loopback; the namespace backend only.
+    pub sandbox_network: Option<bool>,
+    /// Extra paths the namespace backend hides from the shell, on top of the built-in
+    /// secret directories (see [`BUILTIN_HIDDEN_IN_HOME`]). `~/` is the home directory.
+    #[serde(default)]
+    pub sandbox_hide_paths: Vec<PathBuf>,
     /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
     /// pylsp, typescript-language-server, gopls, clangd) and new ones.
     #[serde(default)]
@@ -98,7 +106,66 @@ pub fn default_config_path() -> Option<PathBuf> {
     ProjectDirs::from("", "", "codeforme").map(|d| d.config_dir().join(CONFIG_FILE))
 }
 
+/// Directories (relative to the home directory) that hold credentials; the namespace sandbox
+/// hides them from shell commands.
+pub const BUILTIN_HIDDEN_IN_HOME: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".password-store",
+];
+
+/// `~` and `~/x` are the home directory; anything else is returned as it is.
+fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(h)) => h.join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl Config {
+    /// Whether sandboxed shell commands may use the network (default true).
+    pub fn sandbox_network(&self) -> bool {
+        self.sandbox_network.unwrap_or(true)
+    }
+
+    /// Every path the namespace sandbox hides, resolved now (at start-up, before the model
+    /// can change anything): the built-in credential directories of the home directory,
+    /// the configured ones, and the directories of codeforme itself that hold its settings
+    /// and sessions. A path that does not exist is left out; one that is a symbolic link is
+    /// replaced by what it points to, so the real directory is the one hidden.
+    pub fn sandbox_hide_paths(&self) -> Vec<PathBuf> {
+        let dirs = ProjectDirs::from("", "", "codeforme");
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let mut wanted: Vec<PathBuf> = home
+            .iter()
+            .flat_map(|h| BUILTIN_HIDDEN_IN_HOME.iter().map(|p| h.join(p)))
+            .collect();
+        wanted.extend(
+            self.sandbox_hide_paths
+                .iter()
+                .map(|p| expand_home(p, home.as_deref())),
+        );
+        if let Some(d) = &dirs {
+            wanted.extend([d.config_dir().to_path_buf(), d.data_dir().to_path_buf()]);
+            wanted.extend(d.state_dir().map(Path::to_path_buf));
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in wanted {
+            if let Ok(real) = p.canonicalize()
+                && !out.contains(&real)
+            {
+                out.push(real);
+            }
+        }
+        out
+    }
+
     /// The environment variables the configured providers read their API keys from.
     pub fn secret_env_names(&self) -> Vec<String> {
         self.providers
@@ -373,7 +440,7 @@ cache_read = 0.0
         assert_eq!(c.sandbox, SandboxMode::Off);
         assert_eq!(c.permissions.rules.len(), 2);
         assert_eq!(c.permissions.rules[0].pattern.as_deref(), Some("cargo *"));
-        assert_eq!(Config::default().sandbox, SandboxMode::Landlock);
+        assert_eq!(Config::default().sandbox, SandboxMode::Auto);
         for bad in [
             "sandbox = \"docker\"",
             "[permissions]\ndefault = \"maybe\"",
@@ -382,6 +449,103 @@ cache_read = 0.0
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn every_sandbox_mode_and_the_network_setting_are_parsed() {
+        for (name, want) in [
+            ("auto", SandboxMode::Auto),
+            ("namespace", SandboxMode::Namespace),
+            ("landlock", SandboxMode::Landlock),
+            ("off", SandboxMode::Off),
+        ] {
+            let c = Config::parse(&format!("sandbox = \"{name}\"")).unwrap();
+            assert_eq!(c.sandbox, want, "{name}");
+        }
+        assert!(
+            Config::default().sandbox_network(),
+            "network allowed by default"
+        );
+        let c = Config::parse("sandbox_network = false").unwrap();
+        assert!(!c.sandbox_network());
+        assert!(Config::parse("sandbox_network = \"no\"").is_err());
+    }
+
+    #[test]
+    fn hidden_paths_are_the_builtin_ones_plus_the_configured_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::write(home.join(".netrc"), "x").unwrap();
+        std::fs::create_dir_all(home.join("extra/secrets")).unwrap();
+        let real = home.join("real-aws");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, home.join(".aws")).unwrap();
+        let c = Config::parse(&format!(
+            "sandbox_hide_paths = [\"~/extra/secrets\", \"{}\", \"~/missing\"]",
+            home.join(".ssh").display()
+        ))
+        .unwrap();
+        let paths = with_home(&home, || c.sandbox_hide_paths());
+        for want in [
+            home.join(".ssh"),
+            home.join(".config/gcloud"),
+            home.join(".netrc"),
+            home.join("extra/secrets"),
+            // a link is replaced by what it points to
+            real.clone(),
+        ] {
+            assert!(
+                paths.contains(&want),
+                "{} missing from {paths:?}",
+                want.display()
+            );
+        }
+        // missing paths are skipped, and a path named twice is hidden once
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.ends_with("missing") || p.ends_with(".gnupg"))
+        );
+        assert_eq!(paths.iter().filter(|p| **p == home.join(".ssh")).count(), 1);
+    }
+
+    /// Run `f` with `$HOME` pointing at `home`.
+    fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("HOME");
+        // SAFETY: serialized by LOCK; no other test in this module reads HOME concurrently.
+        unsafe { std::env::set_var("HOME", home) };
+        let out = f();
+        // SAFETY: as above.
+        unsafe {
+            match old {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn home_is_expanded_only_as_a_leading_component() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            expand_home(Path::new("~/x/y"), Some(home)),
+            Path::new("/home/u/x/y")
+        );
+        assert_eq!(expand_home(Path::new("~"), Some(home)), home);
+        assert_eq!(
+            expand_home(Path::new("~other/x"), Some(home)),
+            Path::new("~other/x")
+        );
+        assert_eq!(
+            expand_home(Path::new("/abs"), Some(home)),
+            Path::new("/abs")
+        );
+        assert_eq!(expand_home(Path::new("~/x"), None), Path::new("~/x"));
     }
 
     #[test]

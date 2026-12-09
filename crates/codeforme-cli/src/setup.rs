@@ -189,6 +189,8 @@ pub struct Session {
     earlier_spend: Cost,
     /// Problems found while starting that the user should see (the caller decides where).
     pub warnings: Vec<String>,
+    /// The shell sandbox backend in use, for `--verbose`.
+    pub sandbox_summary: String,
 }
 
 /// What the session being resumed had cost before this process.
@@ -421,12 +423,16 @@ impl Prepared {
             permissions: config.permissions.clone(),
             sandbox: config.sandbox,
             sandbox_write_paths: config.sandbox_write_paths.clone(),
+            sandbox_network: config.sandbox_network(),
+            sandbox_hide_paths: config.sandbox_hide_paths(),
             scrub_env: config.secret_env_names(),
             lsp: config.lsp_config()?,
             web: config.web_settings()?,
             prompter: options.prompter.clone(),
             notices: options.notices.clone(),
         })?;
+        // a fallback or a refusal is something the user must see, not only the log
+        warnings.extend(wiring.sandbox.warning.clone());
         let sink_writer = wiring.conversation.clone();
         let compaction_writer = wiring.conversation.clone();
         let agent = Agent::new(
@@ -453,6 +459,7 @@ impl Prepared {
             lsp: wiring.lsp,
             _lock: wiring.lock,
             warnings,
+            sandbox_summary: wiring.sandbox.summary,
         })
     }
 }
@@ -609,6 +616,8 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -909,6 +918,8 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -1114,6 +1125,8 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),

@@ -130,8 +130,7 @@ async fn grep_then_edit_then_undo() {
         ToolEnv::new(cp.clone()),
         SandboxConfig {
             mode: SandboxMode::Off,
-            extra_write_paths: vec![],
-            scrub_env: vec![],
+            ..SandboxConfig::default()
         },
     );
 

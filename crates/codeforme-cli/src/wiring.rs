@@ -7,8 +7,9 @@ use codeforme_perm::{
     Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request, ReviewLock,
 };
 use codeforme_tools::{
-    Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig, SandboxMode,
-    SessionLock, SessionMeta, ToolEnv, Web, WebSettings, registry_with_lsp,
+    BackendReport, Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig,
+    SandboxMode, SessionLock, SessionMeta, ToolEnv, Web, WebSettings, backend_report,
+    registry_with_lsp,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -26,6 +27,8 @@ pub struct Wiring {
     pub conversation: Arc<ConversationWriter>,
     /// Keeps other processes off the session for as long as it is held.
     pub lock: SessionLock,
+    /// Which shell sandbox backend is active, and what the user should be told about it.
+    pub sandbox: BackendReport,
 }
 
 pub struct WiringOptions<'a> {
@@ -43,6 +46,10 @@ pub struct WiringOptions<'a> {
     pub permissions: PermissionsConfig,
     pub sandbox: SandboxMode,
     pub sandbox_write_paths: Vec<PathBuf>,
+    /// False gives shell commands an empty network namespace (namespace backend only).
+    pub sandbox_network: bool,
+    /// The paths the namespace backend hides from shell commands.
+    pub sandbox_hide_paths: Vec<PathBuf>,
     /// Secret environment variables `lint` keeps from the linters it starts.
     pub scrub_env: Vec<String>,
     pub lsp: LspConfig,
@@ -78,6 +85,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         .workspace_root
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", opts.workspace_root.display()))?;
+    let workspace_root = root.clone();
     let meta = SessionMeta {
         workspace_root: root,
         ..opts.meta
@@ -109,7 +117,13 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         mode: opts.sandbox,
         extra_write_paths: opts.sandbox_write_paths,
         scrub_env: opts.scrub_env,
+        // The namespace helper is this very executable, started with a hidden argument.
+        helper: std::env::current_exe().ok(),
+        network: opts.sandbox_network,
+        hide_paths: opts.sandbox_hide_paths,
     };
+    let sandbox_report = backend_report(&sandbox, &workspace_root);
+    tracing::info!("shell sandbox: {}", sandbox_report.summary);
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
     let web = Web::new(opts.web).map_err(anyhow::Error::msg)?;
     let registry = registry_with_lsp(env, sandbox, &lsp, &web);
@@ -130,6 +144,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         review_lock,
         conversation,
         lock,
+        sandbox: sandbox_report,
     })
 }
 
@@ -364,6 +379,8 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -473,6 +490,8 @@ mod tests {
             permissions: PermissionsConfig::default(),
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),

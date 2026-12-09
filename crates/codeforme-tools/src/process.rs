@@ -9,7 +9,7 @@ use crate::sandbox::{
 use codeforme_core::{CancellationToken, ToolError};
 use codeforme_sandbox::launch::{StatusPipe, launch};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -361,6 +361,16 @@ pub(crate) fn spawn_with_stdin(
     cmd.spawn().map(|c| (c, note))
 }
 
+/// The paths to hide, without the ones that contain the workspace: hiding a directory above
+/// the project would hide the project.
+fn hide_paths_for<'a>(plan: &'a NamespacePlan, workspace: &Path) -> Vec<&'a Path> {
+    plan.hide_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|h| !workspace.starts_with(h))
+        .collect()
+}
+
 /// Start the program through the namespace helper (a copy of codeforme's own binary): the
 /// command, the workspace and the paths travel to it as data over its standard input, and it
 /// reports on a pipe of its own.
@@ -375,7 +385,10 @@ fn spawn_namespace(
         .iter()
         .map(|p| p.as_path().into())
         .collect();
-    request.hide_paths = plan.hide_paths.iter().map(|p| p.as_path().into()).collect();
+    request.hide_paths = hide_paths_for(plan, workspace)
+        .into_iter()
+        .map(|p| p.into())
+        .collect();
     request.network = plan.network;
     let launched = launch(&plan.helper, &request)?;
     let status = launched.status;
@@ -517,6 +530,25 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_hidden_path_above_the_workspace_is_not_hidden() {
+        let plan = NamespacePlan {
+            helper: PathBuf::from("/x"),
+            write_paths: vec![],
+            hide_paths: vec![
+                "/home/u/.ssh".into(),
+                "/home/u/.config".into(),
+                "/home/u".into(),
+            ],
+            network: true,
+        };
+        let ws = Path::new("/home/u/.config/proj");
+        assert_eq!(hide_paths_for(&plan, ws), [Path::new("/home/u/.ssh")]);
+        // a sibling whose name merely starts the same way is not an ancestor
+        let ws = Path::new("/home/u/.ssh-keys/proj");
+        assert_eq!(hide_paths_for(&plan, ws).len(), 2);
+    }
 
     #[test]
     fn capped_unit() {

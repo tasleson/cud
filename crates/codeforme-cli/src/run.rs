@@ -136,6 +136,9 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
     for w in &session.warnings {
         eprintln!("warning: {w}");
     }
+    if args.verbose && !args.json {
+        eprintln!("sandbox: {}", session.sandbox_summary);
+    }
     let session_id = session.id.clone();
     if session.resumed_messages > 0 && !args.json {
         eprintln!(
