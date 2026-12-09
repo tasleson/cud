@@ -20,6 +20,7 @@ const BLOCKED: &[(&str, &str)] = &[
     ("172.16.0.0/12", "private"),
     ("192.0.0.0/24", "reserved for protocol assignments"),
     ("192.0.2.0/24", "documentation"),
+    ("192.88.99.0/24", "deprecated 6to4 relay anycast"),
     ("192.168.0.0/16", "private"),
     ("198.18.0.0/15", "benchmarking"),
     ("198.51.100.0/24", "documentation"),
@@ -28,7 +29,9 @@ const BLOCKED: &[(&str, &str)] = &[
     ("240.0.0.0/4", "reserved"),
     ("::/128", "unspecified"),
     ("::1/128", "loopback"),
+    ("64:ff9b:1::/48", "NAT64 local-use"),
     ("100::/64", "discard-only"),
+    ("2001::/32", "Teredo tunnel"),
     ("2001:db8::/32", "documentation"),
     ("fc00::/7", "unique local"),
     ("fe80::/10", "link-local"),
@@ -53,13 +56,18 @@ pub struct Blocked {
     pub reason: &'static str,
 }
 
-/// The IPv4 address an IPv6 address stands for (mapped `::ffff:a.b.c.d`, NAT64
-/// `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules apply to it as well.
+/// The IPv4 address an IPv6 address stands for (mapped `::ffff:a.b.c.d`, the deprecated
+/// IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules
+/// apply to it as well. (Teredo and the NAT64 local-use prefix hide it too well to be
+/// read, and are blocked outright instead.)
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = ip.octets();
     if let Some(v4) = ip.to_ipv4_mapped() {
         Some(v4)
     } else if o[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+    } else if o[..12] == [0; 12] && !matches!(o[12..], [0, 0, 0, 0 | 1]) {
+        // `::` and `::1` are the unspecified and loopback addresses, not IPv4-compatible
         Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
     } else if o[..2] == [0x20, 0x02] {
         Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]))
@@ -215,6 +223,27 @@ mod tests {
             ("64:ff9b::808:808", None),
             ("2002:7f00:1::1", Some("loopback")),
             ("2002:808:808::1", None),
+            // IPv4-compatible (`::/96`): the IPv4 part is checked
+            ("::127.0.0.1", Some("loopback")),
+            ("::7f00:1", Some("loopback")),
+            ("::10.0.0.1", Some("private")),
+            ("::169.254.169.254", Some("link-local")),
+            ("::192.168.1.1", Some("private")),
+            ("::808:808", None),
+            ("::2", Some("unspecified")), // 0.0.0.2 is in 0.0.0.0/8
+            // ranges that are blocked whatever they hold
+            ("2001::1", Some("Teredo tunnel")),
+            (
+                "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+                Some("Teredo tunnel"),
+            ),
+            ("2001:1::1", None),
+            ("64:ff9b:1::1", Some("NAT64 local-use")),
+            ("64:ff9b:1:ffff::8.8.8.8", Some("NAT64 local-use")),
+            ("64:ff9b:2::1", None),
+            ("192.88.99.1", Some("deprecated 6to4 relay anycast")),
+            ("192.88.98.255", None),
+            ("192.88.100.0", None),
         ];
         for (addr, want) in cases {
             assert_eq!(blocked_reason(ip(addr)), want, "{addr}");
@@ -234,6 +263,9 @@ mod tests {
             (&["10.0.0.0/8"], "intranet", "192.168.0.1", false),
             // an IPv4 network covers the mapped form of its addresses
             (&["10.0.0.0/8"], "intranet", "::ffff:10.0.0.9", true),
+            (&["10.0.0.0/8"], "intranet", "::10.0.0.9", true),
+            (&["10.0.0.0/8"], "intranet", "::11.0.0.9", true),
+            (&["2001::/32"], "teredo", "2001::5", true),
             (&["localhost"], "localhost", "127.0.0.1", true),
             (&["localhost"], "LOCALHOST.", "::1", true),
             (&["localhost"], "evil.example", "127.0.0.1", false),

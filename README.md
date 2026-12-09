@@ -671,7 +671,9 @@ Where a fetch may go:
   sent, cached or shown back). Addresses that are loopback, private (`10/8`, `172.16/12`,
   `192.168/16`), link-local (including the `169.254.169.254` cloud metadata address),
   unique-local, carrier-grade NAT, multicast, unspecified, reserved or documentation
-  ranges are refused, as are the IPv4-mapped, NAT64 and 6to4 IPv6 forms of them. The rule
+  ranges are refused, as are the IPv4-mapped, IPv4-compatible (`::a.b.c.d`), NAT64 and 6to4 IPv6 forms
+  of them and the Teredo (`2001::/32`) and NAT64 local-use (`64:ff9b:1::/48`) ranges, which hide an
+  IPv4 address too well to check. The old 6to4 relay anycast `192.88.99.0/24` is refused too. The rule
   is applied to the addresses a name resolves to, never to the name. A custom DNS
   resolver returns only the addresses that pass and the connection is made to exactly
   those, so a name cannot answer differently the second time (DNS rebinding). A URL with an
