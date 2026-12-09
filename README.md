@@ -695,6 +695,13 @@ Where a fetch may go:
   (4xx) allows everything; one that cannot be read (5xx, network error) closes the site, as
   RFC 9309 says, but only for a minute, so one flaky request does not lock the origin for the
   hour (the error says it will be tried again). Crawl delays are not applied.
+- Requests are paced: those to one host (redirect hops included, a cached page sends none)
+  start at least `host_interval_ms` apart (default 1000; 0 turns the spacing off; at most an hour), queuing
+  when several fetches name the same host. A host that answers HTTP 429, or 503 with a
+  `Retry-After` header, is left alone for the time it asked (seconds or an HTTP date; 60
+  seconds for a 429 without one; never more than 10 minutes). Meanwhile a fetch to it fails
+  at once, without sending anything, and the error tells the model how many seconds to wait.
+  The wait for a slot counts against `timeout_secs`.
 - A fetch has `timeout_secs` for everything (robots.txt, every hop, the body) and reads at most
   `max_body_kib` of a body, stopping the download there; a page longer than that is
   converted from its beginning and marked. Cancelling (Ctrl-C) stops it at once.
@@ -801,6 +808,7 @@ lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
 timeout_secs = 30        # a whole fetch or search, robots.txt and redirects included
 max_body_kib = 2048      # response bytes read; the rest is dropped and the page marked cut
 max_redirects = 5
+host_interval_ms = 1000  # least time between two requests to one host; 0 = no spacing
 allow = []               # hosts, "*.corp.example" patterns, addresses or CIDRs that may be private
 cache = true             # keep fetched pages on disk
 cache_ttl_secs = 3600

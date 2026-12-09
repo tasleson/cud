@@ -7,6 +7,8 @@ use std::time::Duration;
 pub const USER_AGENT_TOKEN: &str = "codeforme";
 /// The whole fetch (robots.txt, every redirect hop and the body) must finish in this long.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Requests to one host start at least this far apart.
+pub const DEFAULT_HOST_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest response body read; the rest is dropped and the page marked truncated.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -51,6 +53,10 @@ pub struct WebConfig {
     pub connect_timeout: Duration,
     pub max_body_bytes: usize,
     pub max_redirects: usize,
+    /// Least time between the starts of two requests to one host (redirect hops count);
+    /// `Duration::ZERO` turns the spacing off. A host that answers 429 is left alone
+    /// regardless.
+    pub host_interval: Duration,
     /// Hosts, host patterns (`*.corp.example`), addresses and CIDR networks that may be
     /// reached even though they are private. See [`crate::AddressPolicy`].
     pub allow: Vec<String>,
@@ -64,6 +70,7 @@ impl Default for WebConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            host_interval: DEFAULT_HOST_INTERVAL,
             allow: Vec::new(),
             cache: CacheConfig::default(),
         }

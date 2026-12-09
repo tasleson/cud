@@ -14,6 +14,7 @@ fn config(cache_dir: Option<&std::path::Path>) -> WebConfig {
     let mut config = WebConfig {
         allow: vec!["127.0.0.1".into()],
         timeout: Duration::from_secs(5),
+        host_interval: Duration::ZERO,
         ..WebConfig::default()
     };
     config.cache.enabled = cache_dir.is_some();
@@ -649,4 +650,82 @@ async fn live_fetch_of_a_public_page() {
     let client = WebClient::new(WebConfig::default()).unwrap();
     let page = get(&client, "https://example.com/", false).await.unwrap();
     assert!(page.text.contains("Example Domain"), "{}", page.text);
+}
+
+#[tokio::test]
+async fn a_429_with_retry_after_backs_the_host_off_without_sending_more() {
+    let server = page_server().await;
+    Mock::given(path("/limited"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&server)
+        .await;
+    let client = WebClient::new(config(None)).unwrap();
+    let base = server.uri();
+    let first = get(&client, &format!("{base}/limited"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            first,
+            WebError::RateLimited {
+                retry_after_secs: 119..=120,
+                ..
+            }
+        ),
+        "{first}"
+    );
+    assert!(first.to_string().contains("slow down"), "{first}");
+    let seen = server.received_requests().await.unwrap().len();
+    // a different path of the same host is refused too, and nothing reaches the server
+    let second = get(&client, &format!("{base}/post"), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(second, WebError::RateLimited { .. }), "{second}");
+    assert_eq!(server.received_requests().await.unwrap().len(), seen);
+}
+
+#[tokio::test]
+async fn a_503_backs_off_only_when_it_says_for_how_long() {
+    // (Retry-After, whether the host is backed off afterwards)
+    for (retry_after, backed_off) in [(Some("30"), true), (None, false)] {
+        let server = page_server().await;
+        let mut busy = ResponseTemplate::new(503);
+        if let Some(v) = retry_after {
+            busy = busy.insert_header("retry-after", v);
+        }
+        Mock::given(path("/busy"))
+            .respond_with(busy)
+            .mount(&server)
+            .await;
+        let client = WebClient::new(config(None)).unwrap();
+        let base = server.uri();
+        let first = get(&client, &format!("{base}/busy"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(first, WebError::RateLimited { .. }),
+            backed_off,
+            "{first}"
+        );
+        let second = get(&client, &format!("{base}/post"), false).await;
+        assert_eq!(second.is_ok(), !backed_off, "{second:?}");
+    }
+}
+
+#[tokio::test]
+async fn requests_to_one_host_start_a_host_interval_apart() {
+    const INTERVAL: Duration = Duration::from_millis(300);
+    let server = page_server().await;
+    let client = WebClient::new(WebConfig {
+        host_interval: INTERVAL,
+        ..config(None)
+    })
+    .unwrap();
+    let url = format!("{}/post", server.uri());
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        get(&client, &url, false).await.unwrap();
+    }
+    // the first goes at once, the next two wait one interval each (measured loosely)
+    assert!(started.elapsed() >= 2 * INTERVAL - Duration::from_millis(20));
 }

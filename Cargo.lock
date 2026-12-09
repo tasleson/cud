@@ -554,6 +554,7 @@ dependencies = [
  "futures",
  "htmd",
  "html5ever",
+ "httpdate",
  "ipnet",
  "mime",
  "reqwest",

@@ -12,6 +12,7 @@ dom_query.workspace = true
 dom_smoothie.workspace = true
 encoding_rs.workspace = true
 futures.workspace = true
+httpdate.workspace = true
 htmd.workspace = true
 html5ever.workspace = true
 ipnet.workspace = true

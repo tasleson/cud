@@ -15,6 +15,7 @@ mod config;
 mod content;
 mod error;
 mod extract;
+mod pace;
 mod resolver;
 mod robots;
 mod search;
@@ -24,8 +25,8 @@ pub use addr::{AddressPolicy, Blocked, blocked_reason};
 pub use client::{FetchRequest, Page, WebClient, host_key};
 pub use config::{
     CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_TIMEOUT, USER_AGENT_TOKEN, WebConfig,
-    default_cache_dir, user_agent,
+    DEFAULT_HOST_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_TIMEOUT,
+    USER_AGENT_TOKEN, WebConfig, default_cache_dir, user_agent,
 };
 pub use error::WebError;
 pub use extract::Method;

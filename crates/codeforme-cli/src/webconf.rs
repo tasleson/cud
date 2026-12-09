@@ -9,6 +9,8 @@ use std::time::Duration;
 pub const DEFAULT_BRAVE_KEY_ENV: &str = "BRAVE_API_KEY";
 const BYTES_PER_KIB: usize = 1024;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+/// The longest `host_interval_ms` accepted (one hour); more would only overflow the clock.
+const MAX_HOST_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +42,9 @@ pub struct WebSection {
     /// Largest response body read, in KiB.
     pub max_body_kib: Option<usize>,
     pub max_redirects: Option<usize>,
+    /// Least time between two requests to one host, in milliseconds (default 1000; 0 turns
+    /// the spacing off). A host that answers HTTP 429 is left alone however this is set.
+    pub host_interval_ms: Option<u64>,
     /// Hosts (`localhost`, `*.corp.example`), addresses and CIDR networks that may be fetched
     /// although they are private, loopback or link-local.
     #[serde(default)]
@@ -57,6 +62,13 @@ fn at_least_one<T: Default + PartialEq>(name: &str, v: Option<T>) -> Result<Opti
         bail!("[web] {name} must be at least 1");
     }
     Ok(v)
+}
+
+fn host_interval(ms: Option<u64>) -> Result<Option<Duration>> {
+    if ms.is_some_and(|ms| ms > MAX_HOST_INTERVAL_MS) {
+        bail!("[web] host_interval_ms must be at most {MAX_HOST_INTERVAL_MS}");
+    }
+    Ok(ms.map(Duration::from_millis))
 }
 
 impl SearchSection {
@@ -125,6 +137,7 @@ impl WebSection {
             max_body_bytes: at_least_one("max_body_kib", self.max_body_kib)?
                 .map_or(defaults.max_body_bytes, |k| k.saturating_mul(BYTES_PER_KIB)),
             max_redirects: self.max_redirects.unwrap_or(defaults.max_redirects),
+            host_interval: host_interval(self.host_interval_ms)?.unwrap_or(defaults.host_interval),
             allow: self.allow.clone(),
             cache: CacheConfig {
                 enabled: self.cache.unwrap_or(cache_defaults.enabled),
@@ -165,6 +178,7 @@ mod tests {
         let d = WebConfig::default();
         assert_eq!(s.fetch.timeout, d.timeout);
         assert_eq!(s.fetch.max_body_bytes, d.max_body_bytes);
+        assert_eq!(s.fetch.host_interval, d.host_interval);
         assert!(s.fetch.allow.is_empty() && s.fetch.cache.enabled && s.search.is_none());
     }
 
@@ -175,6 +189,7 @@ mod tests {
             timeout_secs = 10
             max_body_kib = 512
             max_redirects = 2
+            host_interval_ms = 250
             allow = ["localhost", "10.0.0.0/8"]
             cache = false
             cache_ttl_secs = 60
@@ -188,6 +203,7 @@ mod tests {
         assert_eq!(s.fetch.timeout, Duration::from_secs(10));
         assert_eq!(s.fetch.max_body_bytes, 512 * 1024);
         assert_eq!(s.fetch.max_redirects, 2);
+        assert_eq!(s.fetch.host_interval, Duration::from_millis(250));
         assert_eq!(s.fetch.allow, ["localhost", "10.0.0.0/8"]);
         assert!(!s.fetch.cache.enabled);
         assert_eq!(s.fetch.cache.ttl, Duration::from_secs(60));
@@ -234,6 +250,10 @@ mod tests {
         for (text, want) in [
             ("[web]\ntimeout_secs = 0", "timeout_secs must be at least 1"),
             ("[web]\nmax_body_kib = 0", "max_body_kib must be at least 1"),
+            (
+                "[web]\nhost_interval_ms = 18446744073709551615",
+                "host_interval_ms must be at most",
+            ),
             (
                 "[web]\ncache_ttl_secs = 0",
                 "cache_ttl_secs must be at least 1",

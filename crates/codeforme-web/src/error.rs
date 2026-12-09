@@ -23,6 +23,10 @@ pub enum WebError {
         "robots.txt of {origin} could not be read ({reason}), so the site is treated as closed to crawlers for now (it is tried again in a minute)"
     )]
     RobotsUnavailable { origin: String, reason: String },
+    #[error(
+        "{host} asked codeforme to slow down (HTTP 429 or 503 with Retry-After); do not fetch from it again for {retry_after_secs} seconds"
+    )]
+    RateLimited { host: String, retry_after_secs: u64 },
     #[error("more than {0} redirects")]
     TooManyRedirects(usize),
     #[error("redirect from {0} without a usable Location header")]

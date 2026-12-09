@@ -7,6 +7,7 @@ use crate::config::{USER_AGENT_TOKEN, WebConfig, default_cache_dir, user_agent};
 use crate::content::{self, Kind};
 use crate::error::{WebError, error_chain};
 use crate::extract::{Method, convert};
+use crate::pace::{Pacer, backoff_for};
 use crate::resolver::GuardedResolver;
 use crate::robots::{ROBOTS_MAX_BYTES, RobotsCache, Rules};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
@@ -57,6 +58,7 @@ pub struct WebClient {
     config: WebConfig,
     cache: Option<DiskCache>,
     robots: RobotsCache,
+    pacer: Pacer,
 }
 
 /// The key a host is known by in permission rules and the address allowlist: lower case,
@@ -104,12 +106,14 @@ impl WebClient {
                     .map(|dir| DiskCache::new(dir, config.cache.ttl, config.cache.max_bytes))
             })
             .flatten();
+        let pacer = Pacer::new(config.host_interval);
         Ok(WebClient {
             http,
             policy,
             config,
             cache,
             robots: RobotsCache::default(),
+            pacer,
         })
     }
 
@@ -197,6 +201,8 @@ impl WebClient {
             if robots {
                 self.check_robots(&url, request).await?;
             }
+            let host = host_key(&url).unwrap_or_default();
+            self.pacer.wait(&host).await?;
             let response = self
                 .http
                 .get(url.clone())
@@ -204,6 +210,11 @@ impl WebClient {
                 .send()
                 .await
                 .map_err(|e| WebError::from_transport(url.as_str(), &e))?;
+            if let Some(wait) =
+                backoff_for(response.status(), response.headers(), SystemTime::now())
+            {
+                return Err(self.pacer.back_off(&host, wait));
+            }
             let location = response
                 .status()
                 .is_redirection()
