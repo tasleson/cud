@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Why Rust Pays Off</title>
+  <style>body { font-family: serif; }</style>
+  <script>function tracking() { return 1; }</script>
+</head>
+<body>
+  <nav id="menu"><a href="/">Home | About</a> <a href="/archive">Archive</a></nav>
+  <article>
+    <h1>Why Rust Pays Off</h1>
+    <p class="byline">By Ferris Crab</p>
+    <p>Memory safety without a garbage collector is the headline feature of Rust, but it is
+    the combination with expressive types that keeps teams productive over years of maintenance.
+    Ownership turns a whole class of runtime failures into compile errors.</p>
+    <p>Read more in <a href="/book">the book</a>, which walks through borrowing, lifetimes and
+    traits with examples that compile. Teams report that refactors become boring, which is the
+    highest praise a systems language can earn.</p>
+    <pre><code>fn main() {
+    let greeting = "hello";
+    println!("{greeting}");
+}</code></pre>
+    <p>The tooling story matters as much as the language: one build tool, one formatter, and a
+    linter that explains itself. New contributors are productive within days rather than weeks.</p>
+  </article>
+  <aside><p>Subscribe to our newsletter for weekly links.</p></aside>
+  <footer>Copyright Example Corp</footer>
+</body>
+</html>

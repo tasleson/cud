@@ -1,0 +1,139 @@
+//! HTML to Markdown: the main article by Readability, or the whole page.
+
+use dom_smoothie::{Config, Readability};
+use htmd::HtmlToMarkdown;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Pages with more elements than this are converted whole rather than scored by
+/// Readability, whose cost grows with the element count.
+const MAX_ELEMENTS_TO_PARSE: usize = 50_000;
+/// An article shorter than this many characters is probably a navigation block Readability
+/// settled for; the whole page is more useful then.
+const MIN_ARTICLE_CHARS: usize = 120;
+/// Elements that hold no text a reader would see.
+const SKIPPED_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "head"];
+
+/// How the Markdown was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Method {
+    /// The main content found by Readability.
+    Article,
+    /// Every element of the page.
+    FullPage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extracted {
+    pub title: Option<String>,
+    pub markdown: String,
+    pub method: Method,
+}
+
+fn to_markdown(html: &str) -> Result<String, String> {
+    HtmlToMarkdown::builder()
+        .skip_tags(SKIPPED_TAGS.to_vec())
+        .build()
+        .convert(html)
+        .map(|md| md.trim().to_string())
+        .map_err(|e| format!("cannot convert the page to Markdown: {e}"))
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!s.is_empty()).then_some(s)
+}
+
+/// Convert `html`, fetched from `url`. With `full_page` the Readability step is skipped.
+/// Otherwise the whole page is the fallback when Readability finds no article.
+pub fn html_to_markdown(html: &str, url: &Url, full_page: bool) -> Result<Extracted, String> {
+    let config = Config {
+        max_elements_to_parse: MAX_ELEMENTS_TO_PARSE,
+        ..Config::default()
+    };
+    let readability = Readability::new(html, Some(url.as_str()), Some(config));
+    let mut title = None;
+    let mut article = None;
+    if let Ok(mut r) = readability {
+        title = non_empty(&r.get_article_title());
+        if !full_page {
+            article = r.parse().ok();
+        }
+    }
+    if let Some(a) = article {
+        title = non_empty(&a.title).or(title);
+        if a.text_content.trim().chars().count() >= MIN_ARTICLE_CHARS
+            && let Ok(markdown) = to_markdown(&a.content)
+            && !markdown.is_empty()
+        {
+            return Ok(Extracted {
+                title,
+                markdown,
+                method: Method::Article,
+            });
+        }
+    }
+    Ok(Extracted {
+        title,
+        markdown: to_markdown(html)?,
+        method: Method::FullPage,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ARTICLE: &str = include_str!("../tests/fixtures/article.html");
+    const NO_ARTICLE: &str = include_str!("../tests/fixtures/no_article.html");
+
+    fn url() -> Url {
+        Url::parse("https://example.com/post").unwrap()
+    }
+
+    #[test]
+    fn an_article_keeps_its_text_and_loses_the_page_furniture() {
+        let got = html_to_markdown(ARTICLE, &url(), false).unwrap();
+        assert_eq!(got.method, Method::Article);
+        assert_eq!(got.title.as_deref(), Some("Why Rust Pays Off"));
+        let md = &got.markdown;
+        assert!(
+            md.contains("Memory safety without a garbage collector"),
+            "{md}"
+        );
+        assert!(md.contains("[the book](https://example.com/book)"), "{md}");
+        assert!(md.contains("```") || md.contains("    let "), "{md}");
+        for furniture in ["Subscribe to our newsletter", "Home | About", "tracking()"] {
+            assert!(!md.contains(furniture), "{furniture} in {md}");
+        }
+    }
+
+    #[test]
+    fn full_page_mode_keeps_everything_visible() {
+        let got = html_to_markdown(ARTICLE, &url(), true).unwrap();
+        assert_eq!(got.method, Method::FullPage);
+        assert_eq!(got.title.as_deref(), Some("Why Rust Pays Off"));
+        assert!(got.markdown.contains("Subscribe to our newsletter"));
+        assert!(
+            got.markdown
+                .contains("Memory safety without a garbage collector")
+        );
+        assert!(!got.markdown.contains("tracking()"), "scripts are dropped");
+    }
+
+    #[test]
+    fn a_page_without_an_article_falls_back_to_the_whole_page() {
+        let got = html_to_markdown(NO_ARTICLE, &url(), false).unwrap();
+        assert_eq!(got.method, Method::FullPage);
+        assert_eq!(got.title.as_deref(), Some("Status"));
+        assert!(
+            got.markdown.contains("All systems operational"),
+            "{}",
+            got.markdown
+        );
+        assert!(
+            got.markdown.contains("[Docs](https://example.com/docs)")
+                || got.markdown.contains("Docs")
+        );
+    }
+}
