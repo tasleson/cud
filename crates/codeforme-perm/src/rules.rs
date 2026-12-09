@@ -215,12 +215,10 @@ fn glob_matches(pattern: &str, subject: &str) -> bool {
 /// non-ASCII label that is not a glob turned into punycode, so `"Bücher.Example"` matches
 /// the `xn--bcher-kva.example` the URL's host is reduced to.
 fn normalise_host_pattern(pattern: &str) -> String {
-    const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
-    pattern
-        .trim_end_matches('.')
+    trim_trailing_dot(pattern)
         .split('.')
         .map(|label| {
-            if label.is_ascii() || label.contains(GLOB_CHARS) {
+            if label.is_ascii() || label.contains(HOST_GLOB_CHARS) {
                 label.to_lowercase()
             } else {
                 match url::Host::parse(label) {
@@ -231,6 +229,37 @@ fn normalise_host_pattern(pattern: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(".")
+}
+
+const HOST_GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
+
+/// `pattern` without the dot that makes a host name absolute. A dot escaped by a backslash
+/// is the same dot, written the way the rest of the pattern writes dots, so both go;
+/// otherwise a `\.` at the end would leave a dangling `\` that matches nothing.
+fn trim_trailing_dot(pattern: &str) -> &str {
+    let mut rest = pattern;
+    while let Some(before) = rest.strip_suffix('.') {
+        let slashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        rest = if slashes % 2 == 1 {
+            &before[..before.len() - 1]
+        } else {
+            before
+        };
+    }
+    rest
+}
+
+/// Why a host pattern cannot work, if so. A label that mixes a glob with non-ASCII cannot
+/// be turned into punycode, and a request host is always punycode, so such a rule would
+/// never match.
+fn host_pattern_problem(pattern: &str) -> Option<String> {
+    let label = pattern
+        .split('.')
+        .find(|l| !l.is_ascii() && l.contains(HOST_GLOB_CHARS))?;
+    Some(format!(
+        "the label `{label}` mixes a glob with non-ASCII characters, which a host name \
+         never matches; write the punycode form (xn--...)"
+    ))
 }
 
 /// The pattern of `rule` as it is compared with what `req` is about.
@@ -577,14 +606,25 @@ impl Grant {
 impl Policy {
     pub fn new(config: PermissionsConfig, mode: Mode) -> Result<Policy, PolicyError> {
         for (i, r) in config.rules.iter().enumerate() {
-            if let Some(p) = &r.pattern
-                && let Err(e) = glob_builder(p, FS_CASE_INSENSITIVE).build()
-            {
+            let Some(p) = &r.pattern else { continue };
+            // a host rule is compared in its normalised form, so that is what must be valid
+            let (checked, host_problem) = if is_web_fetch(&r.tool) {
+                (normalise_host_pattern(p), host_pattern_problem(p))
+            } else {
+                (p.clone(), None)
+            };
+            let problem = host_problem.or_else(|| {
+                glob_builder(&checked, FS_CASE_INSENSITIVE)
+                    .build()
+                    .err()
+                    .map(|e| e.to_string())
+            });
+            if let Some(reason) = problem {
                 return Err(PolicyError::BadPattern {
                     index: i + 1,
                     tool: r.tool.clone(),
                     pattern: p.clone(),
-                    reason: e.to_string(),
+                    reason,
                 });
             }
         }
@@ -1322,6 +1362,52 @@ mod tests {
                 "{action:?} {pattern} {url}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_trailing_dot_is_trimmed_only_as_a_whole() {
+        let cases = [
+            ("evil.com.", "evil.com"),
+            ("evil.com..", "evil.com"),
+            ("evil\\.com\\.", "evil\\.com"),
+            ("evil\\.com\\\\.", "evil\\.com\\\\"),
+            ("evil.com", "evil.com"),
+        ];
+        for (pattern, want) in cases {
+            assert_eq!(normalise_host_pattern(pattern), want, "{pattern}");
+        }
+        // the rule with an escaped trailing dot is valid and does deny
+        let rules = [("web_fetch", Some("evil\\.com\\."), Action::Deny)];
+        let p = Policy::new(cfg(&rules, Action::Ask), Mode::Normal).unwrap();
+        assert!(matches!(
+            p.decide(&fetch("https://evil.com/")),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn host_patterns_mixing_a_glob_and_non_ascii_are_refused() {
+        for pattern in [
+            "*b\u{fc}cher.example",
+            "b[\u{fc}]cher.example",
+            "b?\u{fc}cher.example",
+            "shop.b\u{fc}*.example",
+        ] {
+            let rules = [("web_fetch", Some(pattern), Action::Deny)];
+            let err = Policy::new(cfg(&rules, Action::Ask), Mode::Normal)
+                .err()
+                .unwrap_or_else(|| panic!("{pattern} was accepted"))
+                .to_string();
+            assert!(err.contains("punycode"), "{pattern}: {err}");
+        }
+        // plain globs, and non-ASCII labels without one, stay fine
+        for pattern in ["*.b\u{fc}cher.example", "b\u{fc}cher.*", "*.example"] {
+            let rules = [("web_fetch", Some(pattern), Action::Deny)];
+            assert!(Policy::new(cfg(&rules, Action::Ask), Mode::Normal).is_ok());
+        }
+        // other tools' patterns are paths, not hosts
+        let rules = [("read_file", Some("*b\u{fc}cher*"), Action::Deny)];
+        assert!(Policy::new(cfg(&rules, Action::Ask), Mode::Normal).is_ok());
     }
 
     #[test]
