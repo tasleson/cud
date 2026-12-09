@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-lint", "crates/codeforme-lsp", "crates/codeforme-web", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
+members = ["crates/codeforme-lint", "crates/codeforme-lsp", "crates/codeforme-web", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-sandbox", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ codeforme-usage = { path = "crates/codeforme-usage" }
 codeforme-perm = { path = "crates/codeforme-perm" }
 codeforme-core = { path = "crates/codeforme-core" }
 codeforme-providers = { path = "crates/codeforme-providers" }
+codeforme-sandbox = { path = "crates/codeforme-sandbox" }
 codeforme-tools = { path = "crates/codeforme-tools" }
 codeforme-tui = { path = "crates/codeforme-tui" }
 
@@ -60,6 +61,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 ratatui-textarea = "0.9"
 regex = "1"
+# Mount API, openat2, capability and prctl wrappers for the namespace sandbox.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "mount", "process", "thread", "pipe", "stdio"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
 # Parser and matcher only: the default `git` feature brings its own gix (0.90) and an HTTP stack.
 rustsec = { version = "0.34", default-features = false }

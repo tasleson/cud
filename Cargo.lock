@@ -453,6 +453,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeforme-sandbox"
+version = "0.1.0"
+dependencies = [
+ "landlock",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codeforme-tools"
 version = "0.1.0"
 dependencies = [
@@ -460,6 +472,7 @@ dependencies = [
  "codeforme-core",
  "codeforme-lint",
  "codeforme-lsp",
+ "codeforme-sandbox",
  "codeforme-web",
  "diffy",
  "directories",

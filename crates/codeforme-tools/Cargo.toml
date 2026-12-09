@@ -10,6 +10,7 @@ license.workspace = true
 codeforme-core.workspace = true
 codeforme-lint.workspace = true
 codeforme-lsp.workspace = true
+codeforme-sandbox.workspace = true
 codeforme-web.workspace = true
 async-trait.workspace = true
 diffy.workspace = true
