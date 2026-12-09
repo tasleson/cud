@@ -112,7 +112,11 @@ fn piece_len(text: &str, want: usize) -> usize {
         end += 1;
     }
     let from = end.saturating_sub(LOOK_BACK);
-    text[from..end].rfind('>').map_or(end, |i| from + i + 1)
+    // `from` need not be a character boundary, and `>` is ASCII, so search the bytes
+    text.as_bytes()[from..end]
+        .iter()
+        .rposition(|&b| b == b'>')
+        .map_or(end, |i| from + i + 1)
 }
 
 /// Feed `html` to the parser piece by piece, measuring after each, and stop at the first

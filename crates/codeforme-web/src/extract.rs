@@ -306,4 +306,23 @@ mod tests {
         assert_eq!(got.method, Method::PlainText);
         assert!(got.markdown.ends_with("xtail"), "{}", &got.markdown[..20]);
     }
+
+    #[test]
+    fn multibyte_pages_over_the_piece_size_do_not_panic() {
+        const SIZE: usize = 2 * 1024 * 1024;
+        let cases = [
+            ("cjk", format!("<p>{}</p>", "日本語のテキスト".repeat(3000))),
+            ("e acute", format!("<p>{}</p>", "é".repeat(SIZE / 2))),
+            (
+                "euro in comment",
+                format!("<!--{}-->x", "€".repeat(SIZE / 3)),
+            ),
+            ("emoji", format!("<p>{}</p>", "😀".repeat(SIZE / 4))),
+            ("mixed", format!("<p>{}</p>", "é>€>😀>".repeat(300_000))),
+        ];
+        for (name, html) in cases {
+            assert!(html.len() > 2048, "{name}");
+            html_to_markdown(&html, &url(), true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
 }
