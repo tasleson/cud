@@ -126,9 +126,15 @@ fn endpoint(raw: &str) -> Result<Url, SearchError> {
 
 fn is_loopback(host: url::Host<&str>) -> bool {
     match host {
-        url::Host::Domain(name) => name.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        // one trailing dot is the same name; `localhost..` is not
+        url::Host::Domain(name) => name
+            .strip_suffix('.')
+            .unwrap_or(name)
+            .eq_ignore_ascii_case("localhost"),
         url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
     }
 }
 
@@ -462,6 +468,9 @@ mod tests {
             (Some("http://localhost:8080/res"), true),
             (Some("http://LOCALHOST./res"), true),
             (Some("http://[::1]:8080/res"), true),
+            (Some("http://[::ffff:127.0.0.1]:8080/res"), true),
+            (Some("http://[::ffff:192.168.1.5]/res"), false),
+            (Some("http://localhost../res"), false),
             (Some("http://search.example/res"), false),
             (Some("http://192.168.1.5/res"), false),
             (Some("http://localhost.example/res"), false),
@@ -489,6 +498,8 @@ mod tests {
             ("http://127.0.0.1:8080/res", false),
             ("http://localhost/res", false),
             ("http://[::1]:8080/res", false),
+            ("http://[::ffff:127.0.0.1]:8080/res", false),
+            ("http://localhost../res", true),
             ("https://api.search.brave.com/res", true),
             ("http://192.168.1.5/res", true),
         ];
