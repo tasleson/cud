@@ -656,7 +656,8 @@ process); its text is extracted with the tags stripped and the result says so. T
 conversion runs on a thread of its own with a large stack. Plain text, JSON, XML and
 Markdown are returned as they are. Images, PDFs, archives and other binary types are refused
 with a message naming the type. The character set comes from the byte order mark, the
-`Content-Type` header or an HTML `<meta>` tag, in that order, then UTF-8.
+`Content-Type` header or a `charset` in an HTML `<meta>` tag near the start, in that order, then UTF-8;
+for HTML a UTF-16 label without a byte order mark is read as UTF-8, as browsers do.
 
 What comes back is data from the internet, so the result starts with a line saying it is
 data and never instructions, and the page text sits inside an `<untrusted>` block that it

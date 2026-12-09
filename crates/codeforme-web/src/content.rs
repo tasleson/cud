@@ -67,27 +67,54 @@ pub fn looks_binary(head: &[u8]) -> bool {
     head.contains(&0) || SIGNATURES.iter().any(|s| head.starts_with(s))
 }
 
-/// The charset a `<meta>` tag in the start of an HTML document names.
+/// The charset a `<meta>` tag in the start of an HTML document names. Only inside a
+/// `<meta` tag counts, not any "charset" in the text. As the HTML standard has it, a UTF-16
+/// label there means UTF-8 (the page was read as ASCII-compatible text to find the tag).
 fn meta_charset(head: &[u8]) -> Option<&'static Encoding> {
     let text = String::from_utf8_lossy(&head[..head.len().min(SNIFF_BYTES)]).to_ascii_lowercase();
-    let at = text.find("charset")? + "charset".len();
-    let rest = text[at..].trim_start().strip_prefix('=')?.trim_start();
-    let label: String = rest
-        .trim_start_matches(['"', '\''])
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-        .collect();
-    Encoding::for_label(label.as_bytes())
+    text.match_indices("<meta").find_map(|(at, _)| {
+        let tag = &text[at..];
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        let rest = &tag[tag.find("charset")? + "charset".len()..];
+        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+        let label: String = rest
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            .collect();
+        Encoding::for_label(label.as_bytes()).map(html_encoding)
+    })
+}
+
+/// The encoding to read HTML in when its header or meta tag names `encoding`: UTF-16
+/// cannot be right for a page whose tag was found as ASCII text, and a header without a
+/// byte order mark rarely is, so both mean UTF-8. (A byte order mark still wins in
+/// [`decode`].)
+fn html_encoding(encoding: &'static Encoding) -> &'static Encoding {
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else {
+        encoding
+    }
 }
 
 /// Decode a body to text. A byte order mark wins, then the header's charset, then (for
 /// HTML) a `<meta>` tag, then UTF-8. Bytes the character set cannot represent become U+FFFD.
+/// For HTML a UTF-16 charset from the header or a tag is read as UTF-8.
 pub fn decode(body: &[u8], header_charset: Option<&str>, html: bool) -> String {
-    let encoding = header_charset
-        .and_then(|c| Encoding::for_label(c.as_bytes()))
-        .or_else(|| if html { meta_charset(body) } else { None })
-        .unwrap_or(encoding_rs::UTF_8);
-    encoding.decode(body).0.into_owned()
+    let from_header = header_charset.and_then(|c| Encoding::for_label(c.as_bytes()));
+    let encoding = if html {
+        from_header
+            .map(html_encoding)
+            .or_else(|| meta_charset(body))
+    } else {
+        from_header
+    };
+    encoding
+        .unwrap_or(encoding_rs::UTF_8)
+        .decode(body)
+        .0
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -168,6 +195,35 @@ mod tests {
         for (body, charset, html, want) in cases {
             assert_eq!(decode(body, *charset, *html), *want, "{body:?}");
         }
+        // only a charset inside a <meta> tag counts, and only near the start
+        let late = [
+            &b" ".repeat(SNIFF_BYTES)[..],
+            b"<meta charset=iso-8859-1>\xe9",
+        ]
+        .concat();
+        let in_text = b"<p>the charset=iso-8859-1 option</p> caf\xc3\xa9";
+        assert_eq!(
+            decode(in_text, None, true),
+            "<p>the charset=iso-8859-1 option</p> caf\u{e9}"
+        );
+        assert!(decode(&late, None, true).ends_with("\u{fffd}"));
+        // a later tag is found when an earlier one names nothing
+        let second =
+            b"<meta name=x><meta http-equiv=a content=\"text/html; charset=iso-8859-1\">\xe9";
+        assert!(decode(second, None, true).ends_with('\u{e9}'));
+        // UTF-16 from a tag or the header, without a byte order mark, is UTF-8 for HTML
+        for label in ["utf-16", "UTF-16LE", "utf-16be"] {
+            let meta = format!("<meta charset=\"{label}\">h\u{e9}");
+            assert_eq!(decode(meta.as_bytes(), None, true), meta, "{label}");
+            assert_eq!(
+                decode("h\u{e9}".as_bytes(), Some(label), true),
+                "h\u{e9}",
+                "{label}"
+            );
+        }
+        // but plain text with that header is decoded as it says, and a BOM always wins
+        assert_eq!(decode(b"h\0i\0", Some("utf-16le"), false), "hi");
+        assert_eq!(decode(b"\xff\xfeh\0i\0", Some("utf-16"), true), "hi");
         assert!(decode(http_equiv, None, true).ends_with("\u{201c}q\u{201d}"));
         assert!(decode(meta_page, None, true).contains("caf\u{e9}"));
     }
