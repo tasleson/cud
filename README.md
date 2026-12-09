@@ -707,7 +707,9 @@ first in, first out) are deleted to stay roughly under `cache_max_mib` (default 
 exceeded briefly between scans). The file work runs off the async worker threads, and `cache = false` turns it off. The cache keeps
 what was fetched for the URL asked for. A cached page is served only if `deny` rules still allow the host
 it ended at after redirects and the address rules still allow it when it is an IP address; robots.txt
-and name resolution are not repeated for it, since nothing is sent.
+and name resolution are not repeated for it, since nothing is sent. Only that final host is
+re-checked: the hosts of the redirect hops in between are not, so a `deny` rule added after a
+page was cached does not drop a cached page that merely passed through that host.
 
 `web_search` takes a `query` and a `count` (default 5, at most 20) and lists
 title, URL and snippet for each result inside the same kind of block. Backends:
