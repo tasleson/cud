@@ -124,6 +124,9 @@ fn piece_len(text: &str, want: usize) -> usize {
 /// bytes of `html` it was made from: all of it when the page is within the limits (and the
 /// parse is finished), or what was read up to the piece that went over.
 fn parse_until_over(html: &str, within: &impl Fn(Shape) -> bool) -> (Document, usize) {
+    // Scripting off, as `dom_query` parses. `htmd` re-parses with scripting on, which reads
+    // `<noscript>` as markup, so its tree can be a few levels deeper (1 to 3 in fuzzing).
+    // That is bounded, and well inside what the depth cap and the large stack allow for.
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
             scripting_enabled: false,

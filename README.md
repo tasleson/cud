@@ -650,8 +650,8 @@ article), `max_length` (characters, default 20000, at most 50000) and `offset` (
 the next part of a long page; a cut page says which `offset` continues it). HTML goes through
 `dom_smoothie`, a port of Mozilla's Readability, and the article is converted to Markdown
 with `htmd`; when Readability finds no article (an index, a status page, a table) or
-`raw` is set, the whole page is converted instead, without scripts and styles. The page is parsed once, the way the converters parse it, and the depth of the
-resulting tree is measured, not guessed from the markup: if it is more than 256 elements deep, or
+`raw` is set, the whole page is converted instead, without scripts and styles. The page is parsed once, as `dom_query` does, and the depth of the
+resulting tree is measured (the converters re-parse it and may find it a few levels deeper, which the cap leaves room for), not guessed from the markup: if it is more than 256 elements deep, or
 has more than 400,000 elements, the converters (which recurse per level, so one hostile page
 could crash the process) never see it. Its visible text is read from the tree instead, with
 a line per block, and the result says so. The
