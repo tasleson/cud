@@ -606,10 +606,13 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   exist, and the only directories made are inside the sandbox's own `/tmp`. Every path is
   resolved with `openat2` (`RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`) and mounted by file
   descriptor, so a workspace the model controls cannot steer set-up through a symbolic link
-  onto the host (bubblewrap CVE-2026-87766). A `.git`, hidden path or write path that is a
-  symbolic link, or lies below one, is skipped, and a note says so (for `.git` and hidden
-  paths: `[sandbox: .git is NOT protected: ...]`, `[sandbox: NOT hidden: ...]`). A workspace
-  path with a symbolic link in it is refused with an error.
+  onto the host (bubblewrap CVE-2026-87766). A `.git` or write path that is a symbolic
+  link, or lies below one, is skipped, and a note says so (for `.git`:
+  `[sandbox: .git is NOT protected: ...]`). A hidden path (built-in or from
+  `sandbox_hide_paths`) that exists but cannot be resolved safely is an error and the
+  command does not run, so a credential is never left visible by accident; a hidden path that
+  does not exist is skipped. A workspace path with a symbolic link in it is refused with an
+  error too.
 - The helper refuses to run setuid, with file capabilities or with real and effective ids
   that differ, and it must be single-threaded; init drops all capabilities (effective,
   permitted, inheritable, ambient and the bounding set), sets `no_new_privs`, and is

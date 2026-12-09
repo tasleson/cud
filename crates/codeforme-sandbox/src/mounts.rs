@@ -13,9 +13,10 @@
 //!   exist, and the only directories made are inside our own `/tmp` tmpfs.
 //! * Every path is resolved with `openat2` and `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH |
 //!   RESOLVE_NO_MAGICLINKS`, then mounted by file descriptor (`open_tree`, `move_mount`),
-//!   so a symbolic link swapped in later is not followed. A path that contains one is
-//!   skipped with a note, and for `.git` and hidden paths the note says the protection
-//!   is missing.
+//!   so a symbolic link swapped in later is not followed. A write path or exposed path
+//!   that contains one is skipped with a note, and so is `.git` (the note says the
+//!   protection is missing). A hidden path that exists but cannot be resolved safely is
+//!   an error and nothing runs: a credential must not stay visible by accident.
 //! * The old root is detached after `pivot_root`, and nothing refers to it any more.
 
 use crate::spec::Spec;
@@ -679,17 +680,23 @@ fn directory_cover(writable_for_now: bool) -> Result<OwnedFd> {
 
 /// Cover `path`: an empty read-only directory, or an empty file (`/dev/null`). The
 /// `exposed` paths below a hidden directory are bound back in afterwards.
+///
+/// A path that does not exist is skipped (nothing to hide). One that exists but cannot be
+/// resolved safely (a symbolic link, a permission error, ...) is an error and nothing runs:
+/// hiding is what keeps credentials and the sockets of host services from the command, so
+/// carrying on with the path exposed would be the one outcome the user cannot be allowed to
+/// miss. This holds for the built-in paths and for `sandbox_hide_paths` alike; the message
+/// says how to get out.
 fn hide(root: &Root<'_>, path: &Path, exposed: &[&Exposed]) -> Result<()> {
     let target = match root.resolve(path, false) {
         Ok(fd) => fd,
         Err(e) if is_enoent(&e) => return Ok(()),
         Err(e) => {
-            root.status.note(format!(
-                "NOT hidden: {} ({})",
+            return Err(format!(
+                "cannot hide {} ({}); the sandbox does not run with it exposed: remove it from sandbox_hide_paths if you configured it, or set sandbox = \"landlock\" or \"off\" to run without hiding anything",
                 path.display(),
                 resolve_reason(e)
             ));
-            return Ok(());
         }
     };
     let kind = ctx("cannot examine a hidden path", fstat(&target))?;
@@ -697,19 +704,14 @@ fn hide(root: &Root<'_>, path: &Path, exposed: &[&Exposed]) -> Result<()> {
     let cover = if is_dir {
         directory_cover(!exposed.is_empty())?
     } else {
-        match root
-            .resolve(Path::new("/dev/null"), false)
+        root.resolve(Path::new("/dev/null"), false)
             .and_then(|n| clone_tree(n.as_fd(), false))
-        {
-            Ok(fd) => fd,
-            Err(e) => {
-                root.status.note(format!(
-                    "NOT hidden: {} (no /dev/null to cover it with: {e})",
+            .map_err(|e| {
+                format!(
+                    "cannot hide {}: there is no /dev/null to cover it with ({e})",
                     path.display()
-                ));
-                return Ok(());
-            }
-        }
+                )
+            })?
     };
     ctx(
         format!("cannot hide {}", path.display()),
@@ -743,7 +745,11 @@ fn expose_in_cover(root: &Root<'_>, dir: &Path, exposed: &[&Exposed]) -> Result<
     }
     own.own.clear();
     let cover = ctx("cannot find the hidden directory", own.resolve(dir, false))?;
-    // not recursive: what was bound back keeps its own access
+    // Not recursive: what was bound back keeps its own access. If this fails the cover stays
+    // writable, which is a note and not an error because it is still a hide: it is an empty
+    // tmpfs of a few kilobytes that masks the real directory, so nothing of the host is
+    // readable or changeable through it; the command can only put a little data of its own
+    // into it, and that vanishes with the namespace.
     if let Err(e) = sys::set_readonly(cover.as_fd(), false) {
         root.status.note(format!(
             "{} is hidden, but its cover could not be made read-only ({e})",

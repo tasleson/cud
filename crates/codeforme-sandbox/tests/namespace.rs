@@ -735,8 +735,6 @@ fn a_symlinked_parent_component_is_not_followed() {
         i = inner.display()
     ));
     spec.write_paths = vec![inner.as_path().into()];
-    spec.hide_paths
-        .push(w.ws.join("sub/inner").as_path().into());
     let o = run(&spec);
     assert_eq!(o.stdout, "end\n", "{} {:?}", o.stderr, o.report);
     assert!(!other.join("inner/pwned").exists());
@@ -766,24 +764,30 @@ fn a_symlink_in_the_workspace_path_is_refused_with_a_clear_message() {
 }
 
 #[test]
-fn a_hidden_path_that_is_a_symlink_is_reported() {
+fn a_hidden_path_that_cannot_be_resolved_safely_stops_the_command() {
     require_namespaces!();
     let w = World::new();
     let secret_dir = w.home.join("real-secrets");
     std::fs::create_dir(&secret_dir).unwrap();
     std::os::unix::fs::symlink(&secret_dir, w.home.join(".gnupg")).unwrap();
-    let mut spec = w.spec("echo hi");
+    let mut spec = w.spec("echo ran");
     spec.hide_paths.push(w.home.join(".gnupg").as_path().into());
     let o = run(&spec);
-    assert!(o.ok());
+    assert_eq!(o.code, Some(codeforme_sandbox::EXIT_SETUP));
+    assert_eq!(o.stdout, "", "the command must not have run");
+    let err = o.report.error.expect("an error message");
     assert!(
-        o.report
-            .notes
-            .iter()
-            .any(|n| n.contains("NOT hidden") && n.contains("symbolic link")),
-        "{:?}",
-        o.report.notes
+        err.contains("cannot hide")
+            && err.contains(".gnupg")
+            && err.contains("symbolic link")
+            && err.contains("sandbox_hide_paths"),
+        "{err}"
     );
+    // a hidden path that does not exist is nothing to hide, and no error
+    let mut spec = w.spec("echo ran");
+    spec.hide_paths
+        .push(w.home.join(".nothing").as_path().into());
+    assert!(run(&spec).ok());
 }
 
 #[test]
