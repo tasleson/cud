@@ -13,16 +13,17 @@
 //! their author, and a line that was edited or added gets none; untracked files and
 //! workspaces outside a repository get no author or age. One file's blame is a single call
 //! into git that cannot be interrupted, so the time limit and cancellation are checked
-//! between files, and at most [`MAX_BLAMED_FILES`] files are blamed.
+//! between files, and at most [`MAX_BLAMED_FILES`] files are blamed. A file whose HEAD copy is
+//! over the scan size limit, or whose diff takes too long, is left unblamed and the output says so.
 
-use crate::git::{Blamer, LineAuthor};
+use crate::git::{Blamer, HeadContent, LineAuthor};
 use crate::limits::{cap_output, format_age};
 use crate::scan::{
     self, DEFAULT_MAX_RESULTS, MAX_MAX_RESULTS, check_budget, push_file_notes, push_timeout_note,
     read_each,
 };
 use crate::syntax::{self, LangSpec, is_comment, lang_for_path};
-use crate::walk::{Target, WalkOpts, clamp_results, collect_files};
+use crate::walk::{MAX_SCAN_FILE_BYTES, Target, WalkOpts, clamp_results, collect_files};
 use async_trait::async_trait;
 use codeforme_core::{Tool, ToolContext, ToolError, ToolOutput, clip, plural};
 use regex::Regex;
@@ -40,6 +41,8 @@ const DEFAULT_MARKERS: [&str; 4] = ["TODO", "FIXME", "HACK", "XXX"];
 const TEXT_CHARS: usize = 100;
 /// Most files blamed in one call; blame walks history, so it is the costly part.
 const MAX_BLAMED_FILES: usize = 200;
+/// The most time one file's diff against HEAD may take.
+const DIFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// Blame stops after this long and the rest is listed without authors.
 const BLAME_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 /// Files without a tree-sitter grammar that are still searched, by extension.
@@ -304,17 +307,27 @@ enum BlameOutcome {
         blamed: usize,
         /// Files left unblamed for the file or time limit.
         cut: bool,
+        /// Files not blamed because HEAD's copy is too large or too slow to compare.
+        skipped: usize,
     },
 }
 
 /// Which line of `old` each line of `new` is, for the lines the two share: both 1-based. Lines
 /// are compared without surrounding whitespace, so a changed line ending does not hide a line.
-fn map_to_old(old: &str, new: &str) -> HashMap<usize, usize> {
+///
+/// `None` when the diff did not finish by `deadline`: its answer is then only partial.
+fn map_to_old(old: &str, new: &str, deadline: Instant) -> Option<HashMap<usize, usize>> {
     let (old, new): (Vec<&str>, Vec<&str>) = (
         old.lines().map(str::trim).collect(),
         new.lines().map(str::trim).collect(),
     );
-    similar::TextDiff::from_slices(&old, &new)
+    let diff = similar::TextDiff::configure()
+        .deadline(deadline)
+        .diff_slices(&old, &new);
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mapped = diff
         .ops()
         .iter()
         .flat_map(|op| match *op {
@@ -327,7 +340,8 @@ fn map_to_old(old: &str, new: &str) -> HashMap<usize, usize> {
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
-        .collect()
+        .collect();
+    Some(mapped)
 }
 
 /// Attach authors to the items where git blame can say who wrote them.
@@ -340,7 +354,7 @@ fn annotate(ctx: &ToolContext, scan: &mut Scan) -> Result<BlameOutcome, ToolErro
     for (i, item) in scan.items.iter().enumerate() {
         by_file.entry(item.path.clone()).or_default().push(i);
     }
-    let (mut blamed, mut cut) = (0, false);
+    let (mut blamed, mut cut, mut skipped) = (0, false, 0);
     for (n, (path, indexes)) in by_file.iter().enumerate() {
         if ctx.cancel.is_cancelled() {
             return Err(scan::cancelled());
@@ -349,16 +363,25 @@ fn annotate(ctx: &ToolContext, scan: &mut Scan) -> Result<BlameOutcome, ToolErro
             cut = true;
             break;
         }
-        let Some(head) = blamer.head_content(path) else {
-            continue;
+        let head = match blamer.head_content(path, MAX_SCAN_FILE_BYTES) {
+            None => continue,
+            Some(HeadContent::TooLarge) => {
+                skipped += 1;
+                continue;
+            }
+            Some(HeadContent::Data(head)) => head,
         };
         let Ok(current) = std::fs::read(ctx.workspace_root.join(path)) else {
             continue;
         };
-        let to_head = map_to_old(
+        let Some(to_head) = map_to_old(
             &String::from_utf8_lossy(&head),
             &String::from_utf8_lossy(&current),
-        );
+            Instant::now() + DIFF_BUDGET,
+        ) else {
+            skipped += 1;
+            continue;
+        };
         let at_head: Vec<Option<usize>> = indexes
             .iter()
             .map(|&i| to_head.get(&scan.items[i].line).copied())
@@ -386,7 +409,11 @@ fn annotate(ctx: &ToolContext, scan: &mut Scan) -> Result<BlameOutcome, ToolErro
             }
         }
     }
-    Ok(BlameOutcome::Done { blamed, cut })
+    Ok(BlameOutcome::Done {
+        blamed,
+        cut,
+        skipped,
+    })
 }
 
 /// Oldest first for the items with an author, then the others by path and line.
@@ -416,11 +443,22 @@ fn render(scan: &Scan, blame: &BlameOutcome, limit: usize) -> String {
         plural(total)
     );
     match blame {
-        BlameOutcome::Done { blamed, cut } if total > 0 => {
+        BlameOutcome::Done {
+            blamed,
+            cut,
+            skipped,
+        } if total > 0 => {
             let _ = writeln!(
                 out,
                 "blame: {blamed} of {total} have an author; oldest first"
             );
+            if *skipped > 0 {
+                let _ = writeln!(
+                    out,
+                    "[{skipped} file{} not blamed: HEAD's copy is over {MAX_SCAN_FILE_BYTES} bytes or too slow to compare]",
+                    plural(*skipped)
+                );
+            }
             if *cut {
                 let _ = writeln!(
                     out,
@@ -631,6 +669,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_file_whose_head_copy_is_too_large_is_not_blamed_and_says_so() {
+        let mut t = TestRepo::new();
+        let big = format!(
+            "// TODO: old\n{}",
+            "x\n".repeat(usize::try_from(MAX_SCAN_FILE_BYTES).unwrap())
+        );
+        t.commit(
+            &[("big.rs", Some(&big)), ("ok.rs", Some("// TODO: fine\n"))],
+            "first",
+        );
+        t.fx.write("big.rs", b"// TODO: old\n");
+        let out = run(&t.fx, json!({})).await.unwrap();
+        assert!(
+            out.contains("blame: 1 of 2 have an author")
+                && out.contains("1 file not blamed: HEAD's copy is over"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("big.rs:1") && !l.contains('[')),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_diff_past_its_deadline_maps_nothing() {
+        let text: String = (0..2000).map(|i| format!("{i}\n")).collect();
+        let other: String = (0..2000).map(|i| format!("{}\n", i * 7)).collect();
+        assert!(map_to_old(&text, &other, Instant::now()).is_none());
+    }
+
     #[test]
     fn work_tree_lines_map_to_the_head_lines_they_came_from() {
         // (head, work tree, [(work tree line, head line)])
@@ -641,7 +711,11 @@ mod tests {
             ("a\r\nb\r\n", "a\nb\n", vec![(1, 1), (2, 2)]),
             ("a\n", "", vec![]),
         ] {
-            let mut got: Vec<(usize, usize)> = map_to_old(old, new).into_iter().collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut got: Vec<(usize, usize)> = map_to_old(old, new, deadline)
+                .unwrap()
+                .into_iter()
+                .collect();
             got.sort();
             assert_eq!(got, want, "{old:?} -> {new:?}");
         }

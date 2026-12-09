@@ -923,13 +923,17 @@ impl Blamer {
         })
     }
 
-    /// The file as committed at HEAD, or `None` when HEAD has no such file.
-    pub(crate) fn head_content(&self, path: &str) -> Option<Vec<u8>> {
+    /// The file as committed at HEAD, `None` when HEAD has no such file, and
+    /// [`HeadContent::TooLarge`] (without reading it) when the blob is over `max_bytes`.
+    pub(crate) fn head_content(&self, path: &str, max_bytes: u64) -> Option<HeadContent> {
         let rel = self.repo.rel(path).ok()?;
         let tree = self.repo.repo.head_commit().ok()?.tree().ok()?;
         let entry = tree.lookup_entry_by_path(&rel).ok()??;
         entry.mode().is_blob().then_some(())?;
-        Some(entry.object().ok()?.detach().data)
+        if self.repo.repo.find_header(entry.object_id()).ok()?.size() > max_bytes {
+            return Some(HeadContent::TooLarge);
+        }
+        Some(HeadContent::Data(entry.object().ok()?.detach().data))
     }
 
     /// Who last changed the lines of the workspace-relative `path` from `first` to `last`
@@ -947,6 +951,12 @@ impl Blamer {
         }
         Some(FileBlame { lines })
     }
+}
+
+/// What [`Blamer::head_content`] found.
+pub(crate) enum HeadContent {
+    Data(Vec<u8>),
+    TooLarge,
 }
 
 // ---- added lines, for scan_secrets ----
