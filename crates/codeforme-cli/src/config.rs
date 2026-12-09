@@ -156,18 +156,54 @@ pub const BUILTIN_HIDDEN_IN_HOME: &[&str] = &[
 
 /// Host services reachable through unix sockets that the namespace sandbox hides: the
 /// container engines and libvirt (each can start a privileged container or VM that mounts
-/// anything), the manager of systemd (`systemd-run` starts units outside the sandbox) and the
-/// system D-Bus (polkit, systemd, NetworkManager and the like are all reached through it).
-/// The user's runtime directory, which holds the session bus and the agents' sockets, is
-/// hidden too (see [`runtime_dir`]).
+/// anything), everything of systemd's runtime directory (the manager's private socket, from
+/// which `systemd-run` starts units outside the sandbox, and the varlink services of
+/// `io.systemd.*`; two of its directories come back, see [`BUILTIN_EXPOSED_RUNTIME`]), the
+/// system D-Bus (polkit, systemd, NetworkManager and the like are all reached through it)
+/// and the credential brokers of Kerberos (`gssproxy`, the KCM cache). The user's runtime
+/// directory, which holds the session bus and the agents' sockets, is hidden too (see
+/// [`runtime_dir`]), and so are the `gssproxy*.sock` sockets found in `/run`
+/// (see [`gssproxy_sockets`]).
 pub const BUILTIN_HIDDEN_RUNTIME: &[&str] = &[
     "/run/docker.sock",
     "/var/run/docker.sock",
     "/run/podman",
     "/run/libvirt",
-    "/run/systemd/private",
+    "/run/systemd",
     "/run/dbus/system_bus_socket",
+    "/run/gssproxy.sock",
+    "/run/gssproxy.default.sock",
+    "/run/.heim_org.h5l.kcm-socket",
 ];
+
+/// What is kept visible inside [`BUILTIN_HIDDEN_RUNTIME`]: the resolver's files (`/etc/resolv.conf`
+/// is usually a link to `/run/systemd/resolve/stub-resolv.conf`, and without it no name
+/// resolves) and the journal's sockets (programs log through them).
+pub const BUILTIN_EXPOSED_RUNTIME: &[&str] = &["/run/systemd/resolve", "/run/systemd/journal"];
+
+/// Where the Kerberos credential broker puts its sockets, and how the files are named.
+const GSSPROXY_DIR: &str = "/run";
+const GSSPROXY_PREFIX: &str = "gssproxy";
+const GSSPROXY_SUFFIX: &str = ".sock";
+
+/// The `gssproxy*.sock` sockets in `dir`: one per configured service, named by its
+/// configuration, so the two usual names are not the whole set.
+fn gssproxy_sockets(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(GSSPROXY_PREFIX) && name.ends_with(GSSPROXY_SUFFIX)
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
 
 /// The user's runtime directory: `$XDG_RUNTIME_DIR` if it is set to an absolute path, else
 /// the place systemd makes it, `/run/user/<uid>`.
@@ -199,6 +235,7 @@ impl Config {
                 .sandbox_expose_paths
                 .iter()
                 .map(|p| expand_home(p, home.as_deref()))
+                .chain(BUILTIN_EXPOSED_RUNTIME.iter().map(PathBuf::from))
                 .collect(),
             keep_env: self.sandbox_keep_env.clone(),
             git_writable: self.sandbox_git_writable.unwrap_or(false),
@@ -226,6 +263,7 @@ impl Config {
             .flat_map(|h| BUILTIN_HIDDEN_IN_HOME.iter().map(|p| h.join(p)))
             .collect();
         wanted.extend(BUILTIN_HIDDEN_RUNTIME.iter().map(PathBuf::from));
+        wanted.extend(gssproxy_sockets(Path::new(GSSPROXY_DIR)));
         // SAFETY: getuid has no failure mode and no arguments.
         let uid = unsafe { libc::getuid() };
         wanted.push(runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"), uid));
@@ -581,8 +619,11 @@ cache_read = 0.0
             "/var/run/docker.sock",
             "/run/podman",
             "/run/libvirt",
-            "/run/systemd/private",
+            "/run/systemd",
             "/run/dbus/system_bus_socket",
+            "/run/gssproxy.sock",
+            "/run/gssproxy.default.sock",
+            "/run/.heim_org.h5l.kcm-socket",
         ] {
             assert!(
                 paths.contains(&PathBuf::from(want)),
@@ -610,13 +651,43 @@ cache_read = 0.0
         // nothing is resolved here: that happens for every command
         assert!(paths.contains(&PathBuf::from("/home/u/.gnupg")));
         let tuning = with_home(home, || c.sandbox_tuning().unwrap());
+        // the configured ones, then the resolver and the journal inside /run/systemd
         assert_eq!(
             tuning.expose_paths,
             [
                 PathBuf::from("/home/u/.config/gh/hosts.yml"),
-                PathBuf::from("/run/user/1000/podman/podman.sock")
+                PathBuf::from("/run/user/1000/podman/podman.sock"),
+                PathBuf::from("/run/systemd/resolve"),
+                PathBuf::from("/run/systemd/journal"),
             ]
         );
+    }
+
+    #[test]
+    fn every_gssproxy_socket_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "gssproxy.sock",
+            "gssproxy.default.sock",
+            "gssproxy-nfs.sock",
+            "gssproxy.pid",
+            "other.sock",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let names: Vec<_> = gssproxy_sockets(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "gssproxy-nfs.sock",
+                "gssproxy.default.sock",
+                "gssproxy.sock"
+            ]
+        );
+        assert!(gssproxy_sockets(Path::new("/nonexistent-dir")).is_empty());
     }
 
     #[test]

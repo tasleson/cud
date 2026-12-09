@@ -379,6 +379,33 @@ fn the_runtime_directory_is_hidden_and_an_exposed_socket_inside_it_is_not() {
     );
 }
 
+#[test]
+fn systemd_runtime_is_hidden_but_the_resolver_and_the_journal_stay() {
+    require_namespaces!();
+    let kept: Vec<&str> = ["journal", "resolve"]
+        .into_iter()
+        .filter(|n| Path::new("/run/systemd").join(n).exists())
+        .collect();
+    let resolver_works = std::fs::read_to_string("/etc/resolv.conf")
+        .is_ok_and(|t| t.lines().any(|l| l.starts_with("nameserver")));
+    if kept.is_empty() || !Path::new("/run/systemd/private").exists() || !resolver_works {
+        eprintln!("SKIP: this host has no systemd runtime directory with a resolver");
+        return;
+    }
+    let rig = Rig::new("");
+    let script = "echo \"listing: $(ls -A /run/systemd | tr '\\n' ' ')\"; \
+                  grep -q '^nameserver' /etc/resolv.conf && echo resolver-readable; \
+                  test -e /run/systemd/private && echo private-visible || echo private-hidden";
+    let (out, _) = rig.run(&[(script, None)], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let results = rig.tool_results();
+    let want = format!(
+        "listing: {} \nresolver-readable\nprivate-hidden\n",
+        kept.join(" ")
+    );
+    assert!(results.contains(&want), "want {want:?} in {results}");
+}
+
 /// Run `codeforme` itself inside the sandbox with Landlock on: there a nested user namespace
 /// cannot get its id maps written, so the namespace backend is unavailable to the inner
 /// process, which is exactly a machine without the feature.

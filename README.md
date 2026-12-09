@@ -552,10 +552,14 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   the host services that can act for you through a unix socket: your runtime directory
   (`$XDG_RUNTIME_DIR`, read at start-up, else `/run/user/UID`: the session bus, the ssh, gpg
   and keyring agents, the Wayland socket, the user's systemd, rootless podman),
-  `/run/docker.sock` (and `/var/run/`), `/run/podman`, `/run/libvirt`,
-  `/run/systemd/private` and the system bus `/run/dbus/system_bus_socket`. The system bus
-  is hidden because polkit, systemd and NetworkManager are all reached through it, and
-  name resolution does not use it. A path that is needed stays visible when
+  `/run/docker.sock` (and `/var/run/`), `/run/podman`, `/run/libvirt`, the system bus
+  `/run/dbus/system_bus_socket`, the Kerberos credential brokers (`/run/gssproxy*.sock`,
+  `/run/.heim_org.h5l.kcm-socket`) and all of `/run/systemd` (the manager's private socket,
+  from which `systemd-run` starts units outside the sandbox, and the `io.systemd.*` varlink
+  services) except `/run/systemd/resolve`, which holds the resolver's `resolv.conf` that
+  `/etc/resolv.conf` usually links to, and `/run/systemd/journal`, which programs log
+  through. The system bus is hidden because polkit, systemd and NetworkManager are all
+  reached through it, and name resolution does not use it. A path that is needed stays visible when
   `sandbox_expose_paths` lists it, for example
   `sandbox_expose_paths = ["/run/user/1000/podman/podman.sock"]`: it is bound back from the
   host into the empty directory (by descriptor, with the same symbolic link rules as
@@ -644,9 +648,11 @@ visible secret directories and, if chosen, of the network; it is not a complete 
   loopback and local network, such as a database or a docker daemon on a TCP port.
 - Unix sockets: those under the hidden paths and the paths you expose are the only ones
   dealt with. Every other pathname socket on the read-only host stays connectable, for
-  example `/run/systemd/journal/socket`, `/run/cups`, `/run/avahi-daemon`, `/run/nscd`, the
-  resolver's, a socket in your home or in a project directory, and anything you put in
-  `sandbox_expose_paths`. Abstract sockets of the host (the X11 and D-Bus ones) are
+  example `/run/systemd/journal/socket`, the resolver's, `/run/pcscd` (smart cards),
+  `/run/cups`, `/run/avahi-daemon`, `/run/abrt`, `/run/nscd`, the system's
+  `ssh-unix-local` socket, a socket in your home or in a project directory, and anything you
+  put in `sandbox_expose_paths`. Add any of those to `sandbox_hide_paths` if you do not want
+  the command to reach it. Abstract sockets of the host (the X11 and D-Bus ones) are
   reachable on a kernel without Landlock ABI 6 (before Linux 6.12) unless
   `sandbox_network = false`, which gives the command an empty network namespace with none of
   them. The private `/tmp` hides `/tmp/.X11-unix`.
