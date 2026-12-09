@@ -327,6 +327,15 @@ async fn loopback_and_private_addresses_are_blocked_by_default() {
         "http://[::ffff:127.0.0.1]/".to_string(),
         "http://0.0.0.0/".to_string(),
         "http://2130706433/".to_string(), // 127.0.0.1 as one decimal number
+        "http://0x7f000001/".to_string(), // ... as hex
+        "http://0x7f.0.0.1/".to_string(),
+        "http://0177.0.0.1/".to_string(), // ... as octal
+        "http://127.1/".to_string(),      // ... shortened
+        "http://[::7f00:1]/".to_string(), // IPv4-compatible IPv6
+        "http://[::127.0.0.1]/".to_string(),
+        "http://[2001::1]/".to_string(), // Teredo
+        "http://[64:ff9b:1::1]/".to_string(),
+        "http://192.88.99.1/".to_string(),
     ] {
         let err = get(&client, &url, false).await.unwrap_err();
         assert!(matches!(err, WebError::Blocked(_)), "{url}: {err}");
