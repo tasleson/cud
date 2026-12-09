@@ -8,6 +8,7 @@ use crate::sandbox::{
 };
 use codeforme_core::{CancellationToken, ToolError};
 use codeforme_sandbox::launch::{StatusPipe, launch};
+use codeforme_sandbox::pidfd::PidFd;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -191,13 +192,61 @@ fn kill_group(pgid: u32) {
     }
 }
 
-/// SIGKILL init, the first process of the sandbox's PID namespace: the kernel then kills
-/// every process in the namespace, however it detached itself.
-fn kill_init(status: &mut StatusPipe) {
-    if let Some(pid) = status.poll().init_pid {
-        // SAFETY: plain syscall with integer arguments; a stale pid yields ESRCH.
-        unsafe {
-            libc::kill(pid as i32, libc::SIGKILL);
+/// How often to look for init's pid in the helper's report until a handle on it is open.
+const PIDFD_WATCH_INTERVAL: Duration = Duration::from_millis(5);
+
+/// The running namespace sandbox as the caller sees it: the helper's report, and a handle on
+/// init once its pid is known. Init is killed through the handle (a pidfd), never through
+/// the bare pid, which could name another process by the time it is used.
+struct NamespaceHandle {
+    status: StatusPipe,
+    init: Option<PidFd>,
+    /// A kernel without pidfds (before Linux 5.3): the bare pid, which is only used while
+    /// the helper, which waits for init, still exists.
+    init_pid: Option<u32>,
+}
+
+impl NamespaceHandle {
+    fn new(status: StatusPipe) -> NamespaceHandle {
+        NamespaceHandle {
+            status,
+            init: None,
+            init_pid: None,
+        }
+    }
+
+    /// Whether init's pid has not been seen yet.
+    fn waiting_for_init(&self) -> bool {
+        self.init.is_none() && self.init_pid.is_none()
+    }
+
+    /// Open the handle as soon as the helper has reported init's pid. Done while the helper
+    /// is alive and waiting for init, which keeps the pid from being reused.
+    fn watch(&mut self) {
+        let Some(pid) = self.status.poll().init_pid else {
+            return;
+        };
+        match PidFd::open(pid) {
+            Ok(fd) => self.init = Some(fd),
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => self.init_pid = Some(pid),
+            // gone already: there is nothing to kill
+            Err(_) => self.init_pid = None,
+        }
+    }
+
+    /// SIGKILL init, the first process of the sandbox's PID namespace: the kernel then
+    /// kills every process in the namespace, however it detached itself.
+    fn kill_init(&mut self) {
+        if self.waiting_for_init() {
+            self.watch();
+        }
+        if let Some(fd) = &self.init {
+            let _ = fd.kill();
+        } else if let Some(pid) = self.init_pid {
+            // SAFETY: plain syscall with integer arguments; a stale pid yields ESRCH.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
         }
     }
 }
@@ -207,13 +256,15 @@ fn kill_init(status: &mut StatusPipe) {
 struct Guard {
     armed: bool,
     pgid: Option<u32>,
-    namespace: Option<StatusPipe>,
+    namespace: Option<NamespaceHandle>,
 }
 
 impl Guard {
+    /// Kill the command. The helper must not have been waited for yet: its pid (the group
+    /// id) could be another process's afterwards.
     fn kill(&mut self) {
-        if let Some(status) = &mut self.namespace {
-            kill_init(status);
+        if let Some(ns) = &mut self.namespace {
+            ns.kill_init();
         }
         if let Some(pgid) = self.pgid {
             kill_group(pgid);
@@ -465,7 +516,7 @@ pub(crate) async fn run(
     let mut guard = Guard {
         armed: true,
         pgid,
-        namespace,
+        namespace: namespace.map(NamespaceHandle::new),
     };
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -474,31 +525,48 @@ pub(crate) async fn run(
     let mut out_task = tokio::spawn(drain(stdout, out.clone()));
     let mut err_task = tokio::spawn(drain(stderr, err.clone()));
 
-    let ended = tokio::select! {
-        st = child.wait() => match st {
-            Ok(st) => Ended::Exited(st),
-            Err(e) => return Err(RunError::Wait(e)),
-        },
-        _ = tokio::time::sleep(spec.timeout) => Ended::TimedOut,
-        _ = cancel.cancelled() => Ended::Cancelled,
+    let deadline = tokio::time::sleep(spec.timeout);
+    tokio::pin!(deadline);
+    let ended = loop {
+        let watching = guard
+            .namespace
+            .as_ref()
+            .is_some_and(|n| n.waiting_for_init());
+        tokio::select! {
+            st = child.wait() => break match st {
+                Ok(st) => Ended::Exited(st),
+                Err(e) => return Err(RunError::Wait(e)),
+            },
+            _ = &mut deadline => break Ended::TimedOut,
+            _ = cancel.cancelled() => break Ended::Cancelled,
+            _ = tokio::time::sleep(PIDFD_WATCH_INTERVAL), if watching => {
+                if let Some(ns) = &mut guard.namespace {
+                    ns.watch();
+                }
+            }
+        }
     };
     // Leftover background processes die with the command; this also closes the pipes. The
     // namespace is killed through its init, and the helper's group goes with it.
     if !matches!(ended, Ended::Exited(_)) {
         guard.kill();
         let _ = child.wait().await;
-    } else if let Some(pgid) = pgid {
+    } else if guard.namespace.is_none()
+        && let Some(pgid) = pgid
+    {
+        // Not with the namespace backend: init's death took everything with it, and the
+        // helper's pid is free to be reused now that it has been waited for.
         kill_group(pgid);
     }
     guard.disarm();
-    if let (Ended::Exited(st), Some(status)) = (&ended, &mut guard.namespace)
-        && let Some(failure) = namespace_failure(status, st)
+    if let (Ended::Exited(st), Some(ns)) = (&ended, &mut guard.namespace)
+        && let Some(failure) = namespace_failure(&mut ns.status, st)
     {
         return Err(failure);
     }
-    if let Some(status) = &mut guard.namespace {
+    if let Some(ns) = &mut guard.namespace {
         sandbox_notes.extend(
-            status
+            ns.status
                 .poll()
                 .notes
                 .iter()
