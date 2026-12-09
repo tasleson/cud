@@ -6,7 +6,7 @@
 use crate::body::read_capped;
 use crate::error::error_chain;
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, RETRY_AFTER};
+use reqwest::header::{ACCEPT, HeaderValue, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use std::fmt;
@@ -111,13 +111,60 @@ pub enum BackendConfig {
     Brave { url: Option<String>, key: KeySource },
 }
 
+/// A search endpoint: an http or https URL.
+fn endpoint(raw: &str) -> Result<Url, SearchError> {
+    let url = Url::parse(raw)
+        .map_err(|e| SearchError::Config(format!("search `url` `{raw}` is not valid: {e}")))?;
+    if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
+        Ok(url)
+    } else {
+        Err(SearchError::Config(format!(
+            "search `url` `{raw}` must be an http or https URL"
+        )))
+    }
+}
+
+fn is_loopback(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(name) => name.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+/// The Brave endpoint. The API key travels with every request, so plain http is accepted
+/// only to the local machine (a test server or a local proxy).
+fn brave_endpoint(raw: Option<&str>) -> Result<Url, SearchError> {
+    let raw = raw.unwrap_or(BRAVE_DEFAULT_URL);
+    let url = endpoint(raw)?;
+    if url.scheme() == "http" && !url.host().is_some_and(is_loopback) {
+        return Err(SearchError::Config(format!(
+            "search `url` `{raw}` is plain http, which would send the Brave API key in clear text; use https"
+        )));
+    }
+    Ok(url)
+}
+
+/// The key as a request header, marked sensitive so it is kept out of debug output.
+fn key_header(key: &str) -> Result<HeaderValue, SearchError> {
+    let mut value = HeaderValue::from_str(key).map_err(|_| {
+        SearchError::Config(
+            "the Brave Search API key has characters not allowed in a header".into(),
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// Build the backend `config` describes, with the limits every request gets.
 pub fn build_backend(
     config: &BackendConfig,
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<Arc<dyn SearchBackend>, SearchError> {
-    // No redirects: a key or query must not follow one to another host.
+    // No redirects: a key or query must not follow one to another host. System proxies are
+    // honoured, unlike for page fetches: the endpoint is one the user chose (often on the
+    // LAN, where a proxy setting may be needed to reach it), not something a page names.
     let http = reqwest::Client::builder()
         .user_agent(crate::config::user_agent())
         .redirect(reqwest::redirect::Policy::none())
@@ -129,17 +176,6 @@ pub fn build_backend(
                 error_chain(&e)
             ))
         })?;
-    let endpoint = |raw: &str| -> Result<Url, SearchError> {
-        let url = Url::parse(raw)
-            .map_err(|e| SearchError::Config(format!("search `url` `{raw}` is not valid: {e}")))?;
-        if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
-            Ok(url)
-        } else {
-            Err(SearchError::Config(format!(
-                "search `url` `{raw}` must be an http or https URL"
-            )))
-        }
-    };
     Ok(match config {
         BackendConfig::SearxNg { url } => {
             let mut base = endpoint(url)?;
@@ -158,7 +194,7 @@ pub fn build_backend(
         }
         BackendConfig::Brave { url, key } => Arc::new(Brave {
             http,
-            url: endpoint(url.as_deref().unwrap_or(BRAVE_DEFAULT_URL))?,
+            url: brave_endpoint(url.as_deref())?,
             key: key.clone(),
             max_body_bytes,
         }),
@@ -363,7 +399,7 @@ impl SearchBackend for Brave {
             .http
             .get(url)
             .header(ACCEPT, "application/json")
-            .header(BRAVE_KEY_HEADER, key);
+            .header(BRAVE_KEY_HEADER, key_header(&key)?);
         let answer: BraveAnswer = get_json(self.name(), request, self.max_body_bytes).await?;
         Ok(answer
             .web
@@ -373,5 +409,46 @@ impl SearchBackend for Brave {
             .filter_map(|r| hit(r.title, r.url, r.description))
             .take(count)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_brave_endpoints_must_be_local() {
+        let cases = [
+            (None, true),
+            (Some("https://search.example/res"), true),
+            (Some("http://127.0.0.1:8080/res"), true),
+            (Some("http://localhost:8080/res"), true),
+            (Some("http://LOCALHOST./res"), true),
+            (Some("http://[::1]:8080/res"), true),
+            (Some("http://search.example/res"), false),
+            (Some("http://192.168.1.5/res"), false),
+            (Some("http://localhost.example/res"), false),
+            (Some("ftp://search.example/res"), false),
+        ];
+        for (url, ok) in cases {
+            let got = brave_endpoint(url);
+            assert_eq!(got.is_ok(), ok, "{url:?}: {got:?}");
+            if let (false, Err(e)) = (ok, &got)
+                && url.is_some_and(|u| u.starts_with("http:"))
+            {
+                assert!(e.to_string().contains("clear text"), "{e}");
+            }
+        }
+        let config = BackendConfig::Brave {
+            url: Some("http://search.example/res".into()),
+            key: KeySource::Literal("k".into()),
+        };
+        assert!(build_backend(&config, Duration::from_secs(1), 1024).is_err());
+    }
+
+    #[test]
+    fn the_key_header_is_sensitive() {
+        assert!(key_header("secret").unwrap().is_sensitive());
+        assert!(key_header("bad\nkey").is_err());
     }
 }

@@ -712,6 +712,10 @@ title, URL and snippet for each result inside the same kind of block. Backends:
   key was refused, 429 means a rate limit (with `Retry-After` when sent), anything else shows the status.
 
 Search requests are not redirected (a key must not follow one), and share the `[web]` time and size limits.
+Unlike page fetches, they honour the system proxy settings (`HTTPS_PROXY` and the like): the endpoint
+is one you chose, often on a LAN where a proxy may be needed, so the Brave key goes through whatever proxy
+you configured. A Brave `url` that is plain `http` is refused when the config loads unless its host is
+loopback, since the key would travel in clear text.
 
 Rules (see Permissions) match the host of a `web_fetch`:
 
