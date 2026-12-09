@@ -683,7 +683,9 @@ Where a fetch may go:
 - `allow` in `[web]` lists exceptions: a host name (`localhost`, or `*.corp.example`, which
   also covers `corp.example`) may resolve to private addresses, and an address or CIDR
   (`10.1.0.0/16`, `::1`) may be reached by any name. Allowing `localhost` does not allow
-  `127.0.0.1` typed as an address, or a redirect to it.
+  `127.0.0.1` typed as an address, or a redirect to it. Note that a host name in `allow` allows
+  every address that name resolves to, including link-local ones such as the `169.254.169.254` cloud
+  metadata address, so allow only names you control; an address or CIDR entry is the narrower choice.
 - robots.txt is read once an hour per origin and applied to the page and to every redirect
   target, with the user agent `codeforme/<version>` (the product and version, nothing about
   the user or the machine). A group for `codeforme` wins over `*`. A missing robots.txt
