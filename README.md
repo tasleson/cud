@@ -579,8 +579,10 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `HF_TOKEN`, `PGPASSWORD`,
   `KRB5CCNAME`, ...) removed, and every `CODEFORME_*` variable. So is any variable whose
   name ends in `_API_KEY`, `_TOKEN`, `_SECRET`, `_SECRET_KEY`, `_PASSWORD`, `_PASSWD`,
-  `_ACCESS_KEY` or `_CREDENTIALS`, in any case (`STRIPE_API_KEY`, `db_password`); the exact
-  names, the suffixes and the prefixes are listed in `crates/codeforme-tools/src/scrub.rs`.
+  `_PASSPHRASE`, `_PRIVATE_KEY`, `_ACCESS_KEY` or `_CREDENTIALS`, in any case
+  (`STRIPE_API_KEY`, `db_password`), and Rails' `SECRET_KEY_BASE`; the exact names, the
+  suffixes and the prefixes are listed in `crates/codeforme-tools/src/scrub.rs`. The
+  `lint` tool and the language servers get the same scrubbed environment.
   The same holds for `sandbox = "landlock"`. With `sandbox = "off"`
   (or when no backend works) the environment is left as it is. `sandbox_keep_env =
   ["GH_TOKEN"]` names variables the shell keeps anyway, for `gh` and the like;

@@ -59,6 +59,8 @@ const SECRET_ENV: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "PGPASSWORD",
     "KRB5CCNAME",
+    // Rails' session signing key: its name ends in neither of the usual suffixes
+    "SECRET_KEY_BASE",
 ];
 /// Variables whose names end like this hold a credential whatever the service (`STRIPE_API_KEY`,
 /// `MY_APP_SECRET`), so they go too, without being listed one by one. Compared without regard
@@ -70,6 +72,8 @@ const SECRET_ENV_SUFFIXES: &[&str] = &[
     "_SECRET_KEY",
     "_PASSWORD",
     "_PASSWD",
+    "_PASSPHRASE",
+    "_PRIVATE_KEY",
     "_ACCESS_KEY",
     "_CREDENTIALS",
 ];
@@ -170,6 +174,12 @@ mod tests {
             ("DB_PASSWD", true),
             ("WEBHOOK_SECRET", true),
             ("S3_SECRET_KEY", true),
+            ("GPG_PASSPHRASE", true),
+            ("deploy_passphrase", true),
+            ("TLS_PRIVATE_KEY", true),
+            ("SECRET_KEY_BASE", true),
+            ("PASSPHRASE", false),
+            ("PRIVATE_KEY", false),
             ("MINIO_ACCESS_KEY", true),
             ("SERVICE_CREDENTIALS", true),
             // the suffix needs its underscore, and `_KEY` alone is not enough
