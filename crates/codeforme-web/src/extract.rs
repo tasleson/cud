@@ -325,4 +325,35 @@ mod tests {
             html_to_markdown(&html, &url(), true).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
+
+    #[test]
+    fn templates_full_of_elements_become_plain_text() {
+        let n = 100_000;
+        let pages = [
+            (
+                "flat",
+                format!("<template>{}</template>", "<div>".repeat(n)),
+            ),
+            (
+                "nested",
+                format!("{}{}", "<template>".repeat(n), "<div>".repeat(10)),
+            ),
+            (
+                "in svg",
+                format!("<svg><template>{}</template></svg>", "<div>".repeat(n)),
+            ),
+        ];
+        for (name, body) in pages {
+            let html = format!("<html><body>{body}visible text</body></html>");
+            let started = std::time::Instant::now();
+            let got = html_to_markdown(&html, &url(), false).unwrap();
+            assert_eq!(got.method, Method::PlainText, "{name}");
+            assert!(
+                started.elapsed() < QUICK,
+                "{name} took {:?}",
+                started.elapsed()
+            );
+            eprintln!("{name}: {:?}", started.elapsed());
+        }
+    }
 }

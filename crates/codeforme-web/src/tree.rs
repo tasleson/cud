@@ -160,6 +160,11 @@ pub fn shape(doc: &Document) -> Shape {
         };
         shape.max_depth = shape.max_depth.max(depth);
         stack.extend(node.children_it(false).map(|c| (c, depth)));
+        // a template's contents hang off a parentless fragment, not off its children
+        let contents = node.element_ref().and_then(|el| el.template_contents);
+        if let Some(fragment) = contents.and_then(|id| node.tree.get(&id)) {
+            stack.push((fragment, depth + 1));
+        }
     }
     shape
 }
@@ -213,6 +218,27 @@ mod tests {
 
     fn shape_of(html: &str) -> Shape {
         shape(&Document::from(html))
+    }
+
+    #[test]
+    fn template_contents_are_measured() {
+        // (html, depth, elements); html, head and body are added by the parser, and the
+        // contents sit one level below the template
+        let cases = [
+            ("<template><div></div></template>", 5, 5),
+            (
+                "<template><template><div></div></template></template>",
+                7,
+                6,
+            ),
+            ("<template><p><b>x</b></p></template>", 6, 6),
+            // not an html template: an ordinary element
+            ("<svg><template><g></g></template></svg>", 5, 6),
+        ];
+        for (html, depth, elements) in cases {
+            let got = shape_of(html);
+            assert_eq!((got.max_depth, got.elements), (depth, elements), "{html}");
+        }
     }
 
     #[test]
