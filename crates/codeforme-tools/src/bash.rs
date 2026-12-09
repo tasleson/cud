@@ -44,13 +44,38 @@ impl Bash {
 const READ_ONLY_ERROR: &str = "Read-only file system";
 const GIT_READ_ONLY_HINT: &str = "[sandbox: .git is read-only in the sandbox; ask the user to run this git command, or set sandbox_git_writable = true]";
 
+/// The directory the namespace sandbox keeps read-only.
+const DOT_GIT: &str = ".git";
+/// What may follow `.git` in a path as an error message prints it: more path, or the end of
+/// a quotation or of the path itself. `.gitignore`, `.github` and `.gitconfig` continue with
+/// a letter and do not match.
+const AFTER_DOT_GIT: &[char] = &['/', '\'', '"', '`', ':'];
+
+/// Whether `line` names a `.git` directory (or something in it) as a path.
+fn mentions_dot_git(line: &str) -> bool {
+    line.match_indices(DOT_GIT).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + DOT_GIT.len()..].chars().next();
+        // `foo.git/` is a bare repository, not a `.git` directory
+        before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            && after.is_none_or(|c| AFTER_DOT_GIT.contains(&c))
+    })
+}
+
 /// Whether a command that failed in the namespace sandbox most likely failed because `.git`
-/// is read-only there: the output says the file system is read-only, and either mentions
-/// `.git` or the command is a git one.
+/// is read-only there: a line of the output says the file system is read-only and names a
+/// `.git` path. A line that names no path at all (git's "unable to create temporary file:
+/// Read-only file system") counts when the command is a git one; one that names another
+/// path does not, whatever the command.
 fn git_was_read_only(command: &str, code: Option<i32>, output: &str) -> bool {
-    code != Some(0)
-        && output.contains(READ_ONLY_ERROR)
-        && (output.contains(".git") || command.split_whitespace().any(|w| w == "git"))
+    if code == Some(0) {
+        return false;
+    }
+    let git_command = || command.split_whitespace().any(|w| w == "git");
+    output
+        .lines()
+        .filter(|l| l.contains(READ_ONLY_ERROR))
+        .any(|l| mentions_dot_git(l) || (!l.contains('/') && git_command()))
 }
 
 #[async_trait]
@@ -629,12 +654,77 @@ mod tests {
             ("git commit -m x", Some(128), git_err, true),
             // the output names .git although the command is a script
             ("./release.sh", Some(1), git_err, true),
-            // a git command failing for a read-only place that is not .git: still worth saying
-            ("git status && touch /usr/x", Some(1), other_err, true),
-            ("touch /usr/x", Some(1), other_err, false),
+            ("git commit", None, git_err, true),
             ("git commit -m x", Some(0), git_err, false),
             ("git log", Some(128), "fatal: not a git repository", false),
-            ("git commit", None, git_err, true),
+            // the path is not .git, whatever the command
+            ("touch /usr/x", Some(1), other_err, false),
+            ("git status && touch /usr/x", Some(1), other_err, false),
+            // a read-only message without a path, from a git command
+            (
+                "git commit",
+                Some(128),
+                "error: unable to create temporary file: Read-only file system",
+                true,
+            ),
+            (
+                "make",
+                Some(2),
+                "error: unable to create temporary file: Read-only file system",
+                false,
+            ),
+            // each form of the path
+            (
+                "x",
+                Some(1),
+                "mkdir: cannot create directory '.git': Read-only file system",
+                true,
+            ),
+            (
+                "x",
+                Some(1),
+                "cannot create \"/w/.git\": Read-only file system",
+                true,
+            ),
+            ("x", Some(1), "touch: /w/.git: Read-only file system", true),
+            (
+                "x",
+                Some(1),
+                "can't write /w/.git/HEAD: Read-only file system",
+                true,
+            ),
+            // names that merely start with .git, or end in it
+            (
+                "x",
+                Some(1),
+                "touch: cannot touch '/w/.gitignore': Read-only file system",
+                false,
+            ),
+            (
+                "x",
+                Some(1),
+                "touch: cannot touch '/w/.github/ci.yml': Read-only file system",
+                false,
+            ),
+            (
+                "x",
+                Some(1),
+                "cannot create '/w/.gitconfig': Read-only file system",
+                false,
+            ),
+            (
+                "x",
+                Some(1),
+                "cannot create '/w/repo.git/x': Read-only file system",
+                false,
+            ),
+            // .git mentioned on another line than the read-only error
+            (
+                "x",
+                Some(1),
+                "see .git/config\ntouch: cannot touch '/usr/x': Read-only file system",
+                false,
+            ),
         ] {
             assert_eq!(
                 git_was_read_only(command, code, output),
