@@ -37,6 +37,18 @@ async fn get(client: &WebClient, url: &str, full_page: bool) -> Result<Page, Web
         .await
 }
 
+async fn fetch_denying(client: &WebClient, url: &str, denied: &str) -> Result<Page, WebError> {
+    let cancel = CancellationToken::new();
+    client
+        .fetch(FetchRequest {
+            url,
+            full_page: false,
+            host_denied: &|host| host == denied,
+            cancel: &cancel,
+        })
+        .await
+}
+
 async fn page_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -517,6 +529,42 @@ async fn a_cached_page_is_served_without_the_network_until_it_expires() {
     assert!(get(&other, &url, false).await.unwrap().cached_age.is_some());
     // the other mode is a different entry
     server.verify().await;
+}
+
+#[tokio::test]
+async fn a_cached_page_is_not_served_once_its_final_host_is_denied() {
+    let server = page_server().await;
+    let hop = MockServer::start().await;
+    let target = format!("http://127.0.0.1:{}/post", server.address().port());
+    Mock::given(path("/go"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", target.as_str()))
+        .mount(&hop)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(Some(dir.path()));
+    cfg.allow = vec!["localhost".into(), "127.0.0.1".into()];
+    let client = WebClient::new(cfg).unwrap();
+    let url = format!("http://localhost:{}/go", hop.address().port());
+    assert!(
+        fetch_denying(&client, &url, "nobody")
+            .await
+            .unwrap()
+            .cached_age
+            .is_none()
+    );
+    assert!(
+        fetch_denying(&client, &url, "nobody")
+            .await
+            .unwrap()
+            .cached_age
+            .is_some()
+    );
+    // the user denies the host the redirect ended at: the cache must not bypass the rule
+    let err = fetch_denying(&client, &url, "127.0.0.1").await.unwrap_err();
+    assert!(
+        matches!(&err, WebError::HostDenied(h) if h == "127.0.0.1"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

@@ -27,8 +27,10 @@ pub struct FetchRequest<'a> {
     pub url: &'a str,
     /// Convert the whole page instead of looking for its main article.
     pub full_page: bool,
-    /// Whether a `deny` rule names this host. Asked for the first URL and for every host a
-    /// redirect leads to, so a redirect cannot reach what the rules forbid.
+    /// Whether a `deny` rule names this host. Asked for the first URL, for every host a
+    /// redirect leads to, and for the final host of a cached answer (a cached page is
+    /// served only if the host it ended at is still allowed), so neither a redirect nor
+    /// the cache can reach what the rules forbid.
     pub host_denied: &'a (dyn Fn(&str) -> bool + Send + Sync),
     pub cancel: &'a CancellationToken,
 }
@@ -128,6 +130,7 @@ impl WebClient {
         };
         if let Some(cache) = &self.cache
             && let Some((entry, age)) = cache.get(url.as_str(), mode)
+            && self.cached_target_allowed(&entry.final_url, &request)
         {
             return Ok(Page {
                 final_url: entry.final_url,
@@ -147,6 +150,14 @@ impl WebClient {
             }
         };
         Ok(page)
+    }
+
+    /// Whether a cached answer may still be served: the page it ended at (after redirects)
+    /// must pass the checks a fresh hop would, so a `deny` rule added since it was cached
+    /// also covers a host the request was redirected to. Needs no DNS. When it fails the
+    /// entry is treated as a miss and the normal fetch path refuses with the proper error.
+    fn cached_target_allowed(&self, final_url: &str, request: &FetchRequest<'_>) -> bool {
+        Url::parse(final_url).is_ok_and(|url| self.vet(&url, request).is_ok())
     }
 
     /// Scheme, `deny` rules and, for a URL with an IP address in it (which no resolver sees),
