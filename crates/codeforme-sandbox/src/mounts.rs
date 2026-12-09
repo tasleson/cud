@@ -77,12 +77,10 @@ fn is_enoent(e: &io::Error) -> bool {
 }
 
 /// Opening the path failed for a reason that is the same for the command, which runs as the
-/// same user with fewer rights: permission, input/output or a file in the way of a directory.
+/// same user with fewer rights: permission, or a file in the way of a directory. Not `EIO`: on a
+/// network or FUSE file system it can be transient, and the command might read the path later.
 fn is_unreachable(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EACCES | libc::EIO | libc::ENOTDIR)
-    )
+    matches!(e.raw_os_error(), Some(libc::EACCES | libc::ENOTDIR))
 }
 
 /// A path split into names; `..`, `.` and prefixes have no place in a spec.
@@ -693,11 +691,13 @@ fn directory_cover(writable_for_now: bool) -> Result<OwnedFd> {
 /// `exposed` paths below a hidden directory are bound back in afterwards.
 ///
 /// A path that does not exist is skipped (nothing to hide). So is one that cannot be opened
-/// for want of permission or because of a damaged or mismatched file system (`EACCES`, `EIO`,
+/// for want of permission or because a file is in the way of a directory (`EACCES`,
 /// `ENOTDIR`), with a note: the command runs as the same user, with fewer rights than this
 /// process, so what this process cannot open it cannot reach either, and refusing to run
 /// would only turn a home directory with one unreadable entry into an unusable shell. Any
-/// other failure (`ELOOP`, `EXDEV`, `ESTALE` and whatever is unexpected) means the path is a
+/// other failure (`ELOOP`, `EXDEV`, `ESTALE`, and `EIO`, which on a network or FUSE file system
+/// may pass, so that a later read by the command could succeed where the hide was skipped; and
+/// whatever is unexpected) means the path is a
 /// link, was swapped or raced, or the kernel said something we do not understand: hiding is
 /// what keeps credentials and the sockets of host services from the command, so carrying on
 /// with the path possibly exposed would be the one outcome the user cannot be allowed to
@@ -912,6 +912,17 @@ mod tests {
 40 22 0:33 / /mnt/with\\040space ro,nosuid,nodev,noatime - tmpfs tmpfs ro
 41 22 0:34 / /mnt/back\\134slash rw - tmpfs tmpfs rw
 ";
+
+    #[test]
+    fn only_errors_the_command_would_share_are_skipped() {
+        let skipped = |errno| is_unreachable(&io::Error::from_raw_os_error(errno));
+        assert!(skipped(libc::EACCES));
+        assert!(skipped(libc::ENOTDIR));
+        // transient on network and FUSE file systems: the command could read it later
+        assert!(!skipped(libc::EIO));
+        assert!(!skipped(libc::ELOOP));
+        assert!(!skipped(libc::ESTALE));
+    }
 
     #[test]
     fn mountinfo_lines_give_mount_points_and_options() {

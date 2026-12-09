@@ -617,7 +617,8 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   link, or lies below one, is skipped, and a note says so (for `.git`:
   `[sandbox: .git is NOT protected: ...]`). A hidden path (built-in or from
   `sandbox_hide_paths`) that is a symbolic link, escapes its directory, or fails in a way
-  that suggests it was swapped or raced is an error and the command does not run, so a
+  that suggests it was swapped or raced, or with an I/O error (on a network or FUSE file
+  system that may pass, and the command could read the path later), is an error and the command does not run, so a
   credential is never left visible by accident; the message names the path and says to
   remove it from `sandbox_hide_paths` (or name the real path), or to use `sandbox =
   "landlock"` or `"off"`. A hidden path that does not exist is skipped, and so is one that
