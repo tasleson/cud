@@ -16,7 +16,7 @@ pub enum WebError {
     #[error("robots.txt of {origin} does not allow codeforme to fetch {url}")]
     RobotsDisallow { origin: String, url: String },
     #[error(
-        "robots.txt of {origin} could not be read ({reason}), so the site is treated as closed to crawlers"
+        "robots.txt of {origin} could not be read ({reason}), so the site is treated as closed to crawlers for now (it is tried again in a minute)"
     )]
     RobotsUnavailable { origin: String, reason: String },
     #[error("more than {0} redirects")]

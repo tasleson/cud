@@ -685,7 +685,8 @@ Where a fetch may go:
   target, with the user agent `codeforme/<version>` (the product and version, nothing about
   the user or the machine). A group for `codeforme` wins over `*`. A missing robots.txt
   (4xx) allows everything; one that cannot be read (5xx, network error) closes the site, as
-  RFC 9309 says. Crawl delays are not applied.
+  RFC 9309 says, but only for a minute, so one flaky request does not lock the origin for the
+  hour (the error says it will be tried again). Crawl delays are not applied.
 - A fetch has `timeout_secs` for everything (robots.txt, every hop, the body) and reads at most
   `max_body_kib` of a body, stopping the download there; a page longer than that is
   converted from its beginning and marked. Cancelling (Ctrl-C) stops it at once.
