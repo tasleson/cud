@@ -72,18 +72,58 @@ pub fn looks_binary(head: &[u8]) -> bool {
 /// label there means UTF-8 (the page was read as ASCII-compatible text to find the tag).
 fn meta_charset(head: &[u8]) -> Option<&'static Encoding> {
     let text = String::from_utf8_lossy(&head[..head.len().min(SNIFF_BYTES)]).to_ascii_lowercase();
-    text.match_indices("<meta").find_map(|(at, _)| {
-        let tag = &text[at..];
-        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-        let rest = &tag[tag.find("charset")? + "charset".len()..];
-        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-        let label: String = rest
-            .trim_start_matches(['"', '\''])
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-            .collect();
-        Encoding::for_label(label.as_bytes()).map(html_encoding)
-    })
+    let mut pos = 0;
+    while let Some(off) = text[pos..].find('<') {
+        let at = pos + off;
+        let rest = &text[at..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            // a comment hides any tags in it; one that is never closed hides the rest
+            pos = at + 4 + comment.find("-->")? + 3;
+        } else if is_meta_start(rest) {
+            let end = tag_end(rest);
+            if let Some(found) = charset_in(&rest[..end]) {
+                return Some(found);
+            }
+            pos = at + end;
+        } else {
+            pos = at + 1;
+        }
+    }
+    None
+}
+
+/// Whether `text` starts a `<meta` tag, not another element whose name begins with it.
+fn is_meta_start(text: &str) -> bool {
+    text.strip_prefix("<meta")
+        .and_then(|after| after.bytes().next())
+        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+}
+
+/// Where the tag at the start of `tag` ends: after the first `>` outside quotes, or the end
+/// of the text.
+fn tag_end(tag: &str) -> usize {
+    let mut quote = None;
+    for (i, b) in tag.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'>') => return i + 1,
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), b) if b == q => quote = None,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+/// The encoding a lower-cased `<meta ...>` tag names with `charset=`.
+fn charset_in(tag: &str) -> Option<&'static Encoding> {
+    let rest = &tag[tag.find("charset")? + "charset".len()..];
+    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+    let label: String = rest
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        .collect();
+    Encoding::for_label(label.as_bytes()).map(html_encoding)
 }
 
 /// The encoding to read HTML in when its header or meta tag names `encoding`: UTF-16
@@ -226,5 +266,32 @@ mod tests {
         assert_eq!(decode(b"\xff\xfeh\0i\0", Some("utf-16"), true), "hi");
         assert!(decode(http_equiv, None, true).ends_with("\u{201c}q\u{201d}"));
         assert!(decode(meta_page, None, true).contains("caf\u{e9}"));
+    }
+
+    #[test]
+    fn the_meta_prescan_reads_tags_as_a_browser_does() {
+        let latin1 = Some(encoding_rs::WINDOWS_1252);
+        let cases: &[(&[u8], bool)] = &[
+            (b"<meta charset=iso-8859-1>", true),
+            (b"<meta\tcharset=iso-8859-1>", true),
+            (b"<meta/charset=iso-8859-1>", true),
+            // another element that starts with `meta`
+            (b"<metadata charset=iso-8859-1>", false),
+            (b"<metadata><meta charset=iso-8859-1>", true),
+            // a commented-out tag does not count; a tag after the comment does
+            (b"<!-- <meta charset=iso-8859-1> -->", false),
+            (b"<!-- x --><meta charset=iso-8859-1>", true),
+            (b"<!-- never closed <meta charset=iso-8859-1>", false),
+            // a `>` inside quotes does not end the tag
+            (b"<meta name=\"a>b\" charset=iso-8859-1>", true),
+            (b"<meta content='>' charset=iso-8859-1>", true),
+            // and what follows a quoted `>` is not text outside the tag
+            (b"<meta name=\"a>\"><p charset=iso-8859-1>", false),
+        ];
+        for (html, want) in cases {
+            let got = meta_charset(html);
+            let want = want.then_some(latin1).flatten();
+            assert_eq!(got, want, "{}", String::from_utf8_lossy(html));
+        }
     }
 }
