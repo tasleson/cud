@@ -485,6 +485,35 @@ async fn an_open_file_that_stops_being_text_is_closed_not_kept_stale() {
 }
 
 #[tokio::test]
+async fn syncing_an_open_file_that_became_unsendable_closes_it() {
+    let mut f = fixture(Options::default());
+    limited(
+        &mut f,
+        SyncLimits {
+            max_file_bytes: 100,
+            ..SyncLimits::default()
+        },
+    );
+    let a = f.write("a.rs", "fn a() {}\n");
+    let server = f.manager.server_for(&a, &f.cancel).await.unwrap();
+    let cases: [(&str, Vec<u8>); 2] = [
+        ("over the 100 byte limit", vec![b'x'; 101]),
+        ("not valid UTF-8", vec![0xff, 0xfe, 0x00, 0x80, 0x81]),
+    ];
+    for (expect, content) in cases {
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        server.sync(&a).await.unwrap();
+        assert_eq!(server.open_files(), vec![a.clone()]);
+        std::fs::write(&a, content).unwrap();
+        let err = server.sync(&a).await.err().unwrap().to_string();
+        assert!(err.contains(expect), "{err}");
+        assert!(server.open_files().is_empty(), "{expect}");
+    }
+    f.wait_log(&format!("didClose {}", path_to_uri(&a).as_str()))
+        .await;
+}
+
+#[tokio::test]
 async fn a_timeout_cancels_the_request_at_the_server() {
     let timeouts = Timeouts {
         request: Duration::from_millis(300),

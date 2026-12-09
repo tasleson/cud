@@ -369,6 +369,8 @@ impl Server {
         if let Some((len, _)) = stamp
             && len > max
         {
+            // a copy sent earlier would go on answering for text that is no longer there
+            self.close(path);
             return Err(LspError::Io(format!(
                 "{} is {len} bytes, over the {max} byte limit for files sent to a language server",
                 path.display()
@@ -377,8 +379,13 @@ impl Server {
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| LspError::Io(format!("cannot read {}: {e}", path.display())))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| LspError::Io(format!("{} is not valid UTF-8 text", path.display())))?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            self.close(path);
+            return Err(LspError::Io(format!(
+                "{} is not valid UTF-8 text",
+                path.display()
+            )));
+        };
         // a byte order mark is not a character of the first line, for us or for the server
         let text = strip_bom(&text).to_string();
         let uri = path_to_uri(path);
