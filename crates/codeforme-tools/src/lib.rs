@@ -71,7 +71,7 @@ pub use lock::{LOCK_FILE, SessionLock};
 pub use lsp::{
     DEFAULT_INDEX_WAIT_SECS as LSP_DEFAULT_INDEX_WAIT_SECS,
     DEFAULT_TIMEOUT_SECS as LSP_DEFAULT_TIMEOUT_SECS, Lsp, LspConfig,
-    ServerEntry as LspServerEntry,
+    SandboxLauncher as LspSandboxLauncher, ServerEntry as LspServerEntry,
 };
 pub use outline::Outline;
 pub use path::resolve_in_workspace;

@@ -220,8 +220,7 @@ pub fn prepare(config: &SandboxConfig, workspace: &Path) -> Prepared {
     }
 }
 
-/// Landlock only (language servers, which stay out of the namespace in this pass; and the
-/// `landlock` mode). `Off` stays off.
+/// Landlock only: the `landlock` mode and the fallback of `auto`. `Off` stays off.
 pub fn prepare_landlock(config: &SandboxConfig, workspace: &Path) -> Prepared {
     if config.mode == SandboxMode::Off {
         return Prepared::Off;

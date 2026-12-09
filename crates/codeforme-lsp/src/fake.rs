@@ -459,6 +459,7 @@ impl Launcher for Arc<MemLauncher> {
             writer: Box::new(client_w) as BoxWrite,
             stderr: None,
             child: None,
+            guard: None,
         })
     }
 }

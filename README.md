@@ -532,7 +532,8 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   shell cannot write hooks or config (new top-level files and directories such as
   `target/` still work). Nothing in `.git` can be changed from the shell, so `git add`, `git commit`,
   `git checkout` and the like fail there with "Read-only file system" (the git tools only
-  read); commit from your own terminal. A command that fails that way gets
+  read); commit from your own terminal. A command that fails with a read-only error naming a
+  `.git` path (not `.gitignore` or `.github`) gets
   `[sandbox: .git is read-only in the sandbox; ask the user to run this git command, or set
   sandbox_git_writable = true]` appended to its output, so the model stops and asks you.
   `sandbox_git_writable = true` leaves `.git` writable (the `.git` watch and undo, below,
@@ -633,8 +634,10 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   streams that are terminals are replaced by `/dev/null`, and every descriptor above 2 is
   closed, so it cannot push input into your terminal (CVE-2017-5226).
 - Nothing is created at a predictable path on the host (CVE-2019-12439), and the request
-  (command, paths, flags) reaches the helper as data on its standard input, never as
-  arguments that could be parsed as options.
+  (command, paths, flags) reaches the helper as data, never as arguments that could be parsed
+  as options: on its standard input for the shell, and in a memory file on a descriptor of
+  its own for a language server (whose standard input is the server's), which the helper
+  closes before the command exists.
 
 Requirements and limits. It needs unprivileged user namespaces (`user.max_user_namespaces`
 above zero; on Ubuntu 24.04 and later an AppArmor profile may restrict them, see
@@ -668,9 +671,10 @@ visible secret directories and, if chosen, of the network; it is not a complete 
 - The workspace is shared with codeforme and your editor: files the command writes are real.
   The CVE list above covers set-up, not what is done with a workspace afterwards (a
   `Makefile` or a hook it wrote runs later, outside the sandbox, if you run it).
-- Language servers (`lsp_*`) are long-lived and still run under Landlock only; so does
-  everything in the `landlock` and fallback modes: `.git` writable, `/tmp` and the network
-  shared. The in-process tools (file tools, web, git) are not confined at all.
+- Everything in the `landlock` and fallback modes has `.git` writable and `/tmp` and the
+  network shared. The in-process tools (file tools, web, git) are not confined at all. Language
+  servers (`lsp_*`) run in the namespace like the shell, so they see no more of the host than
+  it does.
 - `tty` programs that need a pseudo-terminal (`script`, `ssh -t`, `python -c 'import pty'`)
   do not work.
 
@@ -794,23 +798,31 @@ A language server runs the project's own code, exactly like `lint`: cargo build 
 and proc macros, eslint and type checker plugins. So the tools are class `shell` (see
 Permissions): they ask by default, `--read-only` and a headless `review` without `--lint`
 refuse them, and the process is started through the same runner as `lint` and `bash`:
-under the Landlock sandbox only (writes only in the workspace, `/tmp` and `sandbox_write_paths`; they
-do not use the namespace backend yet, because they are long-lived and need the host's caches;
-a toolchain that caches elsewhere, such as `~/.cargo` for rust-analyzer or `~/.cache` for
-some servers, needs that setting), without a terminal, with provider keys, cloud and CI
-tokens and `CODEFORME_*` variables removed from its environment (a variable in the
-server's own `env` table is kept), in a process group of its own. When Landlock is not
-available every result starts with a line saying the server runs without write restrictions,
-and the permission prompt names the server's command (`rust-analyzer`). The sandbox is
-not a security boundary (see Shell sandbox), and servers write build output and caches
-inside the workspace (`target/`, `.cache/`), which undo does not track.
+in the shell sandbox (see Shell sandbox), which is the namespace backend where it works:
+the same read-only host, hidden credentials and sockets, private `/tmp`, `.git` read-only
+(unless `sandbox_git_writable`), `sandbox_network` and PID namespace as for `bash`, with the
+server's standard input and output as its pipes. Where namespaces are unavailable `auto`
+falls back to Landlock (writes only in the workspace, `/tmp` and `sandbox_write_paths`) and
+every result starts with a line saying so, and `sandbox = "namespace"` refuses to start a
+server. A toolchain that caches outside the workspace, such as `~/.cargo` for rust-analyzer or
+`~/.cache` for some servers, needs `sandbox_write_paths`. The server runs without a
+terminal, with provider keys, cloud and CI tokens and `CODEFORME_*` variables removed from its
+environment (a variable in the server's own `env` table is kept; `sandbox_keep_env` does not
+apply to servers), in a process group of its own. When no backend works at all every result
+starts with a line saying the server runs without write restrictions, and the permission prompt
+names the server's command (`rust-analyzer`). The sandbox is not a security boundary (see
+Shell sandbox), and servers write build output and caches inside the workspace (`target/`,
+`.cache/`), which undo does not track.
 
 Servers are shut down (`shutdown`, `exit`, then a kill after two seconds) when a `run` or
 review ends and when the TUI quits. If the session is dropped any other way the process
 group is killed; a second Ctrl-C-style signal that forces the TUI out kills them before
 exiting; and after a SIGKILL of codeforme itself on Linux the kernel kills the server
 (`PR_SET_PDEATHSIG`; it is tied to the thread that started the server, which is always a
-long-lived one) as well as a well-behaved server exiting when its input closes.
+long-lived one) as well as a well-behaved server exiting when its input closes. In the
+namespace backend the helper is the one that is killed that way, init dies with it, and the
+kernel then kills everything in the server's PID namespace, including processes that left its
+process group; a server that is shut down or dropped is ended through init's pidfd as well.
 
 Limits: there is no `documentSymbol`, rename or code action tool (use `outline`,
 `find_symbol` and `edit`); a file must be UTF-8 text; a definition outside the workspace
@@ -1139,8 +1151,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      whole PID namespace when a command ends, times out or is cancelled. `sandbox = "auto"`
      falls back to Landlock with a visible note, `"namespace"` refuses to run without it, and
      the active backend is logged and shown by `run --verbose`.
-   - Not started: language servers inside the namespace (they stay under Landlock; they are
-     long-lived and need host caches), and the in-process tools, which would need the whole
+   - Not started: the in-process tools (file tools, web, git), which would need the whole
      agent process confined.
    - Not started: the permission engine using the containment. With it active, shell
      commands with no network and no writes outside the workspace could become low-risk

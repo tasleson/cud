@@ -8,7 +8,7 @@ use crate::sandbox::{
 };
 use crate::scrub::{runtime_dir_hidden, scrubbed_vars_for_shell};
 use codeforme_core::{CancellationToken, ToolError};
-use codeforme_sandbox::launch::{StatusPipe, launch};
+use codeforme_sandbox::launch::{StatusPipe, launch, launch_streaming};
 use codeforme_sandbox::pidfd::PidFd;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -400,7 +400,8 @@ fn configure(cmd: &mut Command, spec: &Spec<'_>) {
 
 /// [`spawn`] with a choice of standard input (a language server talks over a pipe) and of
 /// whether the child must die with this process (see [`die_with_parent`]). Only the Landlock
-/// backends: the namespace backend has its own start-up (see [`spawn_namespace`]).
+/// backends: the namespace backend has its own start-up (see [`spawn_namespace_server`] for a
+/// long-lived child and `run` for a command).
 pub(crate) fn spawn_with_stdin(
     spec: &Spec<'_>,
     sandbox: Prepared,
@@ -451,12 +452,15 @@ fn hide_paths_for<'a>(plan: &'a NamespacePlan, workspace: &Path) -> Vec<&'a Path
 }
 
 /// Start the program through the namespace helper (a copy of codeforme's own binary): the
-/// command, the workspace and the paths travel to it as data over its standard input, and it
-/// reports on a pipe of its own.
+/// command, the workspace and the paths travel to it as data, and it reports on a pipe of its
+/// own. With `stdin` the child keeps that standard input for as long as it lives and the data
+/// travels on a descriptor of its own (see `launch_streaming`); without it, standard input
+/// is the pipe the data is written to and then closed.
 fn spawn_namespace(
     spec: &Spec<'_>,
     plan: &NamespacePlan,
     workspace: &Path,
+    stdin: Option<Stdio>,
 ) -> std::io::Result<(tokio::process::Child, StatusPipe)> {
     let mut request = codeforme_sandbox::Spec::new(spec.program, spec.args, spec.cwd, workspace);
     request.write_paths = plan
@@ -476,10 +480,18 @@ fn spawn_namespace(
     request.network = plan.network;
     request.git_writable = plan.git_writable;
     request.tmp_size = plan.tmp_size.clone();
-    let launched = launch(&plan.helper, &request)?;
+    let streaming = stdin.is_some();
+    let launched = if streaming {
+        launch_streaming(&plan.helper, &request)?
+    } else {
+        launch(&plan.helper, &request)?
+    };
     let status = launched.status;
     let mut cmd = Command::from(launched.command);
     configure(&mut cmd, spec);
+    if let Some(stdin) = stdin {
+        cmd.stdin(stdin);
+    }
     // If codeforme dies, the helper does, and init with it (see `PR_SET_PDEATHSIG` there).
     let parent = std::process::id() as libc::pid_t;
     // SAFETY: the closure only makes async-signal-safe syscalls; it runs after `setsid`.
@@ -490,7 +502,7 @@ fn spawn_namespace(
     // The command owns the writing end of the status pipe; it must close for the reader to
     // see the end.
     drop(cmd);
-    if let Some(mut stdin) = child.stdin.take() {
+    if !streaming && let Some(mut stdin) = child.stdin.take() {
         let bytes = launched.request;
         tokio::spawn(async move {
             // a helper that failed early has closed its end; its error reaches us otherwise
@@ -498,6 +510,96 @@ fn spawn_namespace(
         });
     }
     Ok((child, status))
+}
+
+/// How long a language server's sandbox gets to be set up before it is given up on. Set-up is
+/// a few milliseconds of mounts; this only bounds a helper that hangs.
+const SERVER_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the report of a starting server is looked at.
+const SERVER_START_POLL: Duration = Duration::from_millis(1);
+
+/// Ends a language server's PID namespace through init's pidfd when dropped, whichever way
+/// the server went away: init's death takes with it every process the server started, also
+/// those that left its process group.
+pub(crate) struct NamespaceGuard(NamespaceHandle);
+
+impl Drop for NamespaceGuard {
+    fn drop(&mut self) {
+        self.0.kill_init();
+    }
+}
+
+/// A language server (or any long-lived child) started in the namespace sandbox.
+pub(crate) struct NamespaceServer {
+    pub child: tokio::process::Child,
+    pub guard: NamespaceGuard,
+    /// What the sandbox could not do, for the user (already worded as `[sandbox: ...]`).
+    pub notes: Vec<String>,
+}
+
+/// Start `spec.program` in the namespace sandbox with a pipe for each of its standard
+/// streams, wait until the sandbox is set up and the program is about to run, and hand over
+/// the child with a [`NamespaceGuard`] on init. A set-up that fails is an error that says why.
+///
+/// Like every server, it dies with this process (see [`die_with_parent`]: start it from a
+/// thread that lives as long as the session) and is killed through init's pidfd when the
+/// guard is dropped.
+///
+/// A program that cannot be executed is only seen as the server's end of file: set-up is
+/// reported before the exec, and the report of a failed exec comes after it.
+pub(crate) fn spawn_namespace_server(
+    spec: &Spec<'_>,
+    plan: &NamespacePlan,
+    workspace: &Path,
+) -> std::io::Result<NamespaceServer> {
+    let (mut child, status) = spawn_namespace(spec, plan, workspace, Some(Stdio::piped()))?;
+    // from here a failure drops the guard, which ends whatever the helper started
+    let mut guard = NamespaceGuard(NamespaceHandle::new(status));
+    let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
+    loop {
+        guard.0.watch();
+        let report = guard.0.status.poll();
+        if let Some(why) = &report.error {
+            return Err(std::io::Error::other(setup_failure(why)));
+        }
+        if let Some((errno, _)) = report.exec_error {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        if report.exec && !guard.0.waiting_for_init() {
+            break;
+        }
+        if let Some(exit) = child.try_wait()? {
+            return Err(std::io::Error::other(setup_failure(&format!(
+                "the sandbox helper ended ({exit}) without starting the server"
+            ))));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::other(setup_failure(
+                "the sandbox helper did not answer in time",
+            )));
+        }
+        std::thread::sleep(SERVER_START_POLL);
+    }
+    let notes = guard
+        .0
+        .status
+        .poll()
+        .notes
+        .iter()
+        .map(|n| format!("[sandbox: {n}]"))
+        .collect();
+    Ok(NamespaceServer {
+        child,
+        guard,
+        notes,
+    })
+}
+
+/// The error for a sandbox that could not be set up, with the way out.
+fn setup_failure(why: &str) -> String {
+    format!(
+        "cannot start the sandbox: {why}; set sandbox = \"landlock\" or \"off\" to run without namespaces"
+    )
 }
 
 /// What a finished helper says about whether the command ran.
@@ -516,9 +618,7 @@ fn namespace_failure(status: &mut StatusPipe, exit: &ExitStatus) -> Option<RunEr
         Some(e) => e.clone(),
         None => format!("the sandbox helper ended ({exit}) without starting the command"),
     };
-    Some(RunError::Setup(format!(
-        "cannot start the sandbox: {why}; set sandbox = \"landlock\" or \"off\" to run without namespaces"
-    )))
+    Some(RunError::Setup(setup_failure(&why)))
 }
 
 /// Start the program under the sandbox and wait until it ends, `spec.timeout` passes or
@@ -547,7 +647,7 @@ pub(crate) async fn run(
         Prepared::Refused(msg) => return Err(RunError::Setup(msg)),
         Prepared::Namespace(plan) => {
             tracing::debug!("running {:?} in the namespace sandbox", spec.program);
-            let (child, status) = spawn_namespace(spec, &plan, workspace)
+            let (child, status) = spawn_namespace(spec, &plan, workspace, None)
                 .map_err(|source| RunError::Spawn { source, sandboxed })?;
             (child, Vec::new(), Some(status))
         }

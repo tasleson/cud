@@ -53,3 +53,10 @@ libc.workspace = true
 wiremock.workspace = true
 # The scripted server the LSP tool tests talk to.
 codeforme-lsp = { workspace = true, features = ["testing"] }
+
+# Starts itself as the sandbox helper and as the scripted language server, so it needs its
+# own `main`; see the file.
+[[test]]
+name = "lsp_namespace"
+path = "tests/lsp_namespace.rs"
+harness = false

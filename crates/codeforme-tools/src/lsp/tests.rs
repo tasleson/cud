@@ -736,7 +736,13 @@ mod real {
             index_wait_secs: Some(120),
             ..LspConfig::default()
         };
-        Lsp::new(ToolEnv::detached(), SandboxConfig::default(), config)
+        // Landlock: these tests have no namespace helper (the binary under test is not
+        // codeforme); `tests/lsp_namespace.rs` runs clangd under the namespace.
+        let sandbox = SandboxConfig {
+            mode: crate::sandbox::SandboxMode::Landlock,
+            ..SandboxConfig::default()
+        };
+        Lsp::new(ToolEnv::detached(), sandbox, config)
     }
 
     /// Asks for the definition, the references and the type of `add`, and for the

@@ -26,6 +26,10 @@ pub struct Transport {
     /// or is dropped the whole group is killed, so that what it started goes with it. A
     /// server served from memory has none.
     pub child: Option<tokio::process::Child>,
+    /// Something that ends what `child` started when it is dropped, which happens just
+    /// before the process group is killed: a server in a PID namespace is ended through its
+    /// init, which also ends processes that left the group. `None` if the group is enough.
+    pub guard: Option<Box<dyn Send>>,
 }
 
 pub trait Launcher: Send + Sync {
@@ -85,6 +89,7 @@ impl Launcher for ProcessLauncher {
             reader: Box::new(child.stdout.take().expect("piped")),
             stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
             child: Some(child),
+            guard: None,
         })
     }
 }

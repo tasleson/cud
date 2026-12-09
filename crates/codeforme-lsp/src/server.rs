@@ -142,6 +142,8 @@ fn kill_group(pgid: i32) {
 }
 
 /// Kill every language server started by this process. For exits that skip destructors.
+/// A server in a PID namespace dies with its process group's leader, the sandbox helper:
+/// init and with it the namespace follow (see `codeforme-sandbox`).
 pub fn kill_all_servers() {
     let groups: Vec<i32> = std::mem::take(&mut *LIVE.lock().unwrap())
         .into_iter()
@@ -154,20 +156,25 @@ pub fn kill_all_servers() {
 struct Process {
     child: tokio::process::Child,
     pgid: Option<i32>,
+    /// See `Transport::guard`.
+    guard: Option<Box<dyn Send>>,
 }
 
 impl Process {
-    fn new(child: tokio::process::Child) -> Process {
+    fn new(child: tokio::process::Child, guard: Option<Box<dyn Send>>) -> Process {
         let pgid = child.id().and_then(|p| i32::try_from(p).ok());
         if let Some(g) = pgid {
             LIVE.lock().unwrap().insert(g);
         }
-        Process { child, pgid }
+        Process { child, pgid, guard }
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // First: the guard ends a whole PID namespace through init, which reaches what left
+        // the process group too.
+        drop(self.guard.take());
         if let Some(g) = self.pgid {
             LIVE.lock().unwrap().remove(&g);
             kill_group(g);
@@ -203,7 +210,8 @@ impl Server {
         cancel: &CancellationToken,
     ) -> Result<Arc<Server>, LspError> {
         let name = spec.name.clone();
-        let process = transport.child.map(Process::new);
+        let guard = transport.guard;
+        let process = transport.child.map(|c| Process::new(c, guard));
         if let Some(stderr) = transport.stderr {
             let name = name.clone();
             tokio::spawn(async move {
