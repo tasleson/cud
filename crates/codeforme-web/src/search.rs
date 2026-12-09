@@ -186,6 +186,13 @@ fn key_header(key: &str) -> Result<HeaderValue, SearchError> {
     Ok(value)
 }
 
+/// Whether requests to `url` may go through the system's proxy settings. Not when the
+/// endpoint is on this machine: reqwest does not bypass proxies for loopback by itself, so
+/// the request, with its API key, would go to the proxy in clear instead.
+fn uses_system_proxy(url: &Url) -> bool {
+    !url.host().is_some_and(is_loopback)
+}
+
 /// Build the backend `config` describes, with the limits every request gets.
 pub fn build_backend(
     config: &BackendConfig,
@@ -195,29 +202,36 @@ pub fn build_backend(
     // No redirects: a key or query must not follow one to another host. System proxies are
     // honoured, unlike for page fetches: the endpoint is one the user chose (often on the
     // LAN, where a proxy setting may be needed to reach it), not something a page names.
-    let http = reqwest::Client::builder()
+    // Except for an endpoint on this machine, which is never sent through a proxy.
+    let endpoint_url = match config {
+        BackendConfig::SearxNg { url } => searxng_url(url)?,
+        BackendConfig::Brave { url, .. } => brave_endpoint(url.as_deref())?,
+    };
+    let mut builder = reqwest::Client::builder()
         .user_agent(crate::config::user_agent())
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .map_err(|e| {
-            SearchError::Config(format!(
-                "cannot set up the HTTP client: {}",
-                error_chain(&e)
-            ))
-        })?;
+        .timeout(timeout);
+    if !uses_system_proxy(&endpoint_url) {
+        builder = builder.no_proxy();
+    }
+    let http = builder.build().map_err(|e| {
+        SearchError::Config(format!(
+            "cannot set up the HTTP client: {}",
+            error_chain(&e)
+        ))
+    })?;
     Ok(match config {
-        BackendConfig::SearxNg { url } => {
-            let url = searxng_url(url)?;
+        BackendConfig::SearxNg { .. } => {
+            let url = endpoint_url;
             Arc::new(SearxNg {
                 http,
                 url,
                 max_body_bytes,
             })
         }
-        BackendConfig::Brave { url, key } => Arc::new(Brave {
+        BackendConfig::Brave { key, .. } => Arc::new(Brave {
             http,
-            url: brave_endpoint(url.as_deref())?,
+            url: endpoint_url,
             key: key.clone(),
             max_body_bytes,
         }),
@@ -467,6 +481,24 @@ mod tests {
             key: KeySource::Literal("k".into()),
         };
         assert!(build_backend(&config, Duration::from_secs(1), 1024).is_err());
+    }
+
+    #[test]
+    fn loopback_endpoints_skip_the_proxy() {
+        let cases = [
+            ("http://127.0.0.1:8080/res", false),
+            ("http://localhost/res", false),
+            ("http://[::1]:8080/res", false),
+            ("https://api.search.brave.com/res", true),
+            ("http://192.168.1.5/res", true),
+        ];
+        for (url, proxied) in cases {
+            assert_eq!(
+                uses_system_proxy(&Url::parse(url).unwrap()),
+                proxied,
+                "{url}"
+            );
+        }
     }
 
     #[test]
