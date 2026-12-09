@@ -428,7 +428,7 @@ async fn a_denied_host_is_refused_even_through_a_redirect() {
 }
 
 #[tokio::test]
-async fn the_user_agent_is_the_product_and_nothing_else() {
+async fn pages_are_fetched_with_the_browser_user_agent() {
     let server = page_server().await;
     let client = WebClient::new(config(None)).unwrap();
     get(&client, &format!("{}/post", server.uri()), false)
@@ -444,8 +444,9 @@ async fn the_user_agent_is_the_product_and_nothing_else() {
             .to_str()
             .unwrap()
             .to_string();
-        assert_eq!(agent, codeforme_web::user_agent());
-        assert!(agent.starts_with("codeforme/"), "{agent}");
+        assert_eq!(agent, codeforme_web::browser_user_agent());
+        assert!(agent.starts_with("Mozilla/5.0 ("), "{agent}");
+        assert!(!agent.contains("codeforme"), "{agent}");
     }
 }
 

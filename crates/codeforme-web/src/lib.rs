@@ -25,7 +25,7 @@ pub use client::{FetchRequest, Page, WebClient, host_key};
 pub use config::{
     CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_HOST_INTERVAL, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_TIMEOUT,
-    USER_AGENT_TOKEN, WebConfig, default_cache_dir, user_agent,
+    USER_AGENT_TOKEN, WebConfig, browser_user_agent, default_cache_dir, user_agent,
 };
 pub use error::WebError;
 pub use extract::Method;

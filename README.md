@@ -691,8 +691,10 @@ Where a fetch may go:
   metadata address, so allow only names you control; an address or CIDR entry is the narrower choice.
 - robots.txt is not consulted. `web_fetch` gets one URL the user approved (the user is asked
   before each site is contacted), as a browser does when a person clicks a link, and robots.txt
-  is for crawlers; requests are paced instead (below). The user agent is `codeforme/<version>`
-  (the product and version, nothing about the user or the machine).
+  is for crawlers; requests are paced instead (below). It sends the
+  `User-Agent` of current Firefox, or of Safari on macOS, so sites serve the page a person would
+  see (nothing about the user or the machine beyond the CPU architecture on Linux). The search
+  backends still identify as `codeforme/<version>`.
 - Requests are paced: those to one host (redirect hops included, a cached page sends none)
   start at least `host_interval_ms` apart (default 1000; 0 turns the spacing off; at most an hour), queuing
   when several fetches name the same host. A host that answers HTTP 429, or 503 with a

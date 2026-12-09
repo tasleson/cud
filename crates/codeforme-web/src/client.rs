@@ -3,7 +3,7 @@
 use crate::addr::AddressPolicy;
 use crate::body::read_capped;
 use crate::cache::{DiskCache, Entry};
-use crate::config::{WebConfig, default_cache_dir, user_agent};
+use crate::config::{WebConfig, browser_user_agent, default_cache_dir};
 use crate::content::{self, Kind};
 use crate::error::{WebError, error_chain};
 use crate::extract::{Method, convert};
@@ -79,7 +79,7 @@ impl WebClient {
         // No redirects (they are followed by hand so each hop is checked) and no proxy: a
         // proxy would do the name lookup itself and see past the address rules.
         let http = reqwest::Client::builder()
-            .user_agent(user_agent())
+            .user_agent(browser_user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(config.connect_timeout)
