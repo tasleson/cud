@@ -74,6 +74,18 @@ pub fn close_from(first: libc::c_uint) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuse `ptrace` and `/proc/<pid>/mem` access to this process from others of the same user.
+pub fn set_not_dumpable() -> Result<(), String> {
+    // SAFETY: prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {
+        return Err(format!(
+            "cannot make the process non-dumpable: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 /// Give up every privilege this process has, for good.
 ///
 /// Bounding set, ambient set, then permitted/effective/inheritable, then `no_new_privs`
@@ -113,15 +125,10 @@ pub fn drop_privileges() -> Result<(), String> {
         return Err(err("cannot drop the capabilities"));
     }
     // SAFETY: prctl with integer arguments.
-    unsafe {
-        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-            return Err(err("cannot set no_new_privs"));
-        }
-        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) < 0 {
-            return Err(err("cannot make the process non-dumpable"));
-        }
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
+        return Err(err("cannot set no_new_privs"));
     }
-    Ok(())
+    set_not_dumpable()
 }
 
 /// Exit status in the shell's convention: the code, or 128 plus the signal.

@@ -8,6 +8,7 @@ use crate::init;
 use crate::spec::Spec;
 use crate::status::{Message, Status};
 use crate::sys;
+use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::thread::{UnshareFlags, unshare_unsafe};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -145,6 +146,16 @@ fn run(status: &Status) -> Result<i32, String> {
     write_map("gid_map", &format!("{gid} {gid} 1\n"))?;
     write_map("uid_map", &format!("{uid} {uid} 1\n"))?;
 
+    // Not dumpable from here on, init inherits it: the command's own processes (same user)
+    // cannot attach to the helper with ptrace. The capabilities of the new user namespace
+    // are still needed by init for the mounts, which is why they are dropped in the helper
+    // only after the fork (the child keeps its own copy).
+    sys::set_not_dumpable()?;
+
+    // The helper holds the writing end for as long as it lives; init sees end-of-file on
+    // the reading end once the helper is gone (see `init::run`).
+    let (alive_read, alive_write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
+        .map_err(|e| format!("cannot make a pipe: {e}"))?;
     // The signals wait until init's pid is known, so none is lost.
     sys::block_forwarded();
     sys::install_forwarder(forward);
@@ -155,11 +166,19 @@ fn run(status: &Status) -> Result<i32, String> {
             "cannot start init: {}",
             std::io::Error::last_os_error()
         )),
-        0 => init::run(&spec, status),
+        0 => {
+            drop(alive_write);
+            init::run(&spec, status, alive_read)
+        }
         pid => {
+            drop(alive_read);
             INIT_PID.store(pid, Ordering::Relaxed);
             sys::unblock_forwarded();
             status.send(&Message::Pid(pid as u32));
+            // Nothing this process does from here needs a capability, and its stay in the
+            // user namespace would otherwise give the command a privileged target.
+            sys::drop_privileges()?;
+            let _keep_open = alive_write;
             match sys::wait_any(pid) {
                 Ok((_, st)) => Ok(sys::shell_status(st)),
                 Err(e) => Err(format!("cannot wait for init: {e}")),

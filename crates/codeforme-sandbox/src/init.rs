@@ -11,6 +11,7 @@ use crate::mounts;
 use crate::spec::Spec;
 use crate::status::{Message, Status};
 use crate::sys;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,8 +36,10 @@ extern "C" fn forward(sig: libc::c_int) {
 
 /// Run as init and never return: the exit status is the command's (or 125 for a set-up
 /// failure, which is also reported).
-pub(crate) fn run(spec: &Spec, status: &Status) -> ! {
-    let code = match init_main(spec, status) {
+///
+/// `helper_alive` is the reading end of a pipe whose writing end only the helper holds.
+pub(crate) fn run(spec: &Spec, status: &Status, helper_alive: OwnedFd) -> ! {
+    let code = match init_main(spec, status, helper_alive) {
         Ok(code) => code,
         Err(msg) => {
             status.send(&Message::Error(msg));
@@ -47,7 +50,7 @@ pub(crate) fn run(spec: &Spec, status: &Status) -> ! {
     unsafe { libc::_exit(code) }
 }
 
-fn init_main(spec: &Spec, status: &Status) -> Result<i32, String> {
+fn init_main(spec: &Spec, status: &Status, helper_alive: OwnedFd) -> Result<i32, String> {
     // SAFETY: plain queries and a prctl with integer arguments.
     unsafe {
         if libc::getpid() != 1 {
@@ -62,6 +65,10 @@ fn init_main(spec: &Spec, status: &Status) -> Result<i32, String> {
             0,
         );
     }
+    // The signal above only covers a helper that dies from now on. One that died before
+    // the prctl left no signal and no way to ask for its pid (the parent of init is outside
+    // this PID namespace and reads as 0), but its pipe end closed: end-of-file.
+    ensure_helper_alive(helper_alive)?;
     if spec.probe {
         mounts::probe()?;
         return Ok(0);
@@ -75,6 +82,17 @@ fn init_main(spec: &Spec, status: &Status) -> Result<i32, String> {
     // Flatpak CVE-2021-41133 lesson), so nothing may keep that.
     sys::drop_privileges()?;
     supervise(spec, status)
+}
+
+/// Fail if the helper has already ended: a read on its liveness pipe then reports end-of-file
+/// instead of "would block".
+fn ensure_helper_alive(pipe: OwnedFd) -> Result<(), String> {
+    let mut byte = [0u8; 1];
+    match rustix::io::read(&pipe, &mut byte) {
+        Ok(0) => Err("the sandbox helper ended while init was starting".into()),
+        Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(()),
+        Err(e) => Err(format!("cannot tell whether the helper is alive: {e}")),
+    }
 }
 
 /// Loopback of a fresh network namespace is down; `curl localhost` and test servers need it.
@@ -191,4 +209,21 @@ fn exec_command(
     ));
     // SAFETY: as above.
     unsafe { libc::_exit(EXIT_EXEC_FAILED) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::pipe::{PipeFlags, pipe_with};
+
+    #[test]
+    fn init_gives_up_when_the_helper_is_already_gone() {
+        let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+        assert_eq!(ensure_helper_alive(read), Ok(()), "the writer is open");
+        drop(write);
+        let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+        drop(write);
+        let err = ensure_helper_alive(read).unwrap_err();
+        assert!(err.contains("helper ended"), "{err}");
+    }
 }

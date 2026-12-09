@@ -16,6 +16,7 @@ mod helper;
 mod init;
 pub mod launch;
 mod mounts;
+pub mod pidfd;
 pub mod spec;
 pub mod status;
 mod sys;

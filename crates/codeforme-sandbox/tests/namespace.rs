@@ -852,3 +852,50 @@ fn a_malformed_request_is_reported() {
     let err = status.poll().error.clone().unwrap();
     assert!(err.contains("malformed"), "{err}");
 }
+
+#[test]
+fn the_helper_keeps_no_capabilities_and_cannot_be_inspected() {
+    require_namespaces!();
+    let w = World::new();
+    let mut r = start(&w.spec("sleep 98791"), &[], None);
+    let helper = r.child.id();
+    r.init_pid();
+    // the helper drops its privileges right after sending init's pid
+    let mut caps = String::new();
+    for _ in 0..500 {
+        let status = std::fs::read_to_string(format!("/proc/{helper}/status")).unwrap();
+        caps = status
+            .lines()
+            .filter(|l| l.starts_with("CapEff:") || l.starts_with("CapPrm:"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if caps.matches("0000000000000000").count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(caps.matches("0000000000000000").count(), 2, "{caps}");
+    // a process that is not dumpable has its /proc files owned by root, not by its user
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(format!("/proc/{helper}/environ")).unwrap().uid();
+    assert_ne!(owner, unsafe { libc::getuid() }, "the helper is dumpable");
+    // SAFETY: a plain kill of the helper we started.
+    unsafe { libc::kill(helper as i32, libc::SIGKILL) };
+    r.finish();
+}
+
+#[test]
+fn a_pidfd_kills_init_and_the_namespace_goes_with_it() {
+    require_namespaces!();
+    let w = World::new();
+    let mut r = start(&w.spec("sleep 98792 & wait"), &[], None);
+    let init = r.init_pid();
+    let fd = codeforme_sandbox::pidfd::PidFd::open(init).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    fd.kill().unwrap();
+    let o = r.finish();
+    assert!(o.elapsed < Duration::from_secs(20), "took {:?}", o.elapsed);
+    assert!(!host_has_process_with("sleep\098792"));
+    // the process is gone: signalling the handle fails instead of hitting a successor
+    assert!(fd.kill().is_err());
+}
