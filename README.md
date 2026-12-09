@@ -1161,8 +1161,8 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
 7. **Containment and smarter permissions.** Confine the agent so a mistake can
    only damage the workspace, then let the permission engine rely on that
    instead of on pattern matching shell commands.
-   - Done: an unprivileged namespace backend for `bash` and `lint` (`codeforme-sandbox`; see
-     Shell sandbox): user, mount, PID and optionally network namespaces, the host
+   - Completed: an unprivileged namespace backend for `bash`, `lint` and the language servers
+     (`codeforme-sandbox`; see Shell sandbox): user, mount, PID and optionally network namespaces, the host
      mounted read-only, the workspace read-write, `.git` read-only on top, a private `/tmp`,
      secret directories hidden, Landlock layered inside, no capabilities, a kill of the
      whole PID namespace when a command ends, times out or is cancelled. `sandbox = "auto"`
