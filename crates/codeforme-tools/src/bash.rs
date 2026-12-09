@@ -40,6 +40,19 @@ impl Bash {
     }
 }
 
+/// What a failure of a git command that wanted to write to the read-only `.git` looks like.
+const READ_ONLY_ERROR: &str = "Read-only file system";
+const GIT_READ_ONLY_HINT: &str = "[sandbox: .git is read-only in the sandbox; ask the user to run this git command, or set sandbox_git_writable = true]";
+
+/// Whether a command that failed in the namespace sandbox most likely failed because `.git`
+/// is read-only there: the output says the file system is read-only, and either mentions
+/// `.git` or the command is a git one.
+fn git_was_read_only(command: &str, code: Option<i32>, output: &str) -> bool {
+    code != Some(0)
+        && output.contains(READ_ONLY_ERROR)
+        && (output.contains(".git") || command.split_whitespace().any(|w| w == "git"))
+}
+
 #[async_trait]
 impl Tool for Bash {
     fn name(&self) -> &str {
@@ -53,8 +66,9 @@ impl Tool for Bash {
          times out or is cancelled its process group is killed; a process that starts its own session (setsid) \
          escapes that and may keep running. The command has no terminal: /dev/tty cannot be opened, and git and \
          ssh do not prompt for credentials (GIT_TERMINAL_PROMPT=0, no askpass). Long output keeps its start and end. Writes are restricted to the \
-         workspace, /tmp and a few other places where the OS supports it, but that includes the workspace's \
-         .git directory (changes there are reported in the output). While a sandbox is active, provider and cloud credentials are \
+         workspace, /tmp and a few other places where the OS supports it. In the namespace sandbox the workspace's .git is \
+         read-only (git commit, checkout, add and the like fail with \"Read-only file system\": tell the user, who can run them); \
+         with Landlock alone it is writable and changes there are reported in the output. While a sandbox is active, provider and cloud credentials are \
          removed from the environment. Other file changes made by the shell cannot be undone."
     }
 
@@ -150,6 +164,7 @@ impl Tool for Bash {
             stderr: err,
             pipes_open,
             sandbox_note,
+            namespace,
         } = finished;
 
         let mut text = String::new();
@@ -192,6 +207,14 @@ impl Tool for Bash {
             if !e.ends_with('\n') {
                 text.push('\n');
             }
+        }
+        if namespace
+            && !self.sandbox.tuning.git_writable
+            && let Ended::Exited(st) = &ended
+            && git_was_read_only(&command, st.code(), &text)
+        {
+            text.push_str(GIT_READ_ONLY_HINT);
+            text.push('\n');
         }
         // The sandbox cannot keep the shell out of `.git`; say so when it got in.
         let git_changes = git_before.changes();
@@ -596,6 +619,29 @@ mod tests {
         assert!(out.contains("secret=gone kept=gone path=set"), "{out}");
         let out = f.run(&with(SandboxMode::Off, &[]), cmd).await.unwrap();
         assert!(out.contains("secret=s3cret kept=kept"), "{out}");
+    }
+
+    #[test]
+    fn a_read_only_dot_git_is_recognized_in_a_failed_command() {
+        let git_err = "fatal: Unable to create '/w/.git/index.lock': Read-only file system";
+        let other_err = "touch: cannot touch '/usr/x': Read-only file system";
+        for (command, code, output, want) in [
+            ("git commit -m x", Some(128), git_err, true),
+            // the output names .git although the command is a script
+            ("./release.sh", Some(1), git_err, true),
+            // a git command failing for a read-only place that is not .git: still worth saying
+            ("git status && touch /usr/x", Some(1), other_err, true),
+            ("touch /usr/x", Some(1), other_err, false),
+            ("git commit -m x", Some(0), git_err, false),
+            ("git log", Some(128), "fatal: not a git repository", false),
+            ("git commit", None, git_err, true),
+        ] {
+            assert_eq!(
+                git_was_read_only(command, code, output),
+                want,
+                "{command} {code:?} {output}"
+            );
+        }
     }
 
     #[tokio::test]

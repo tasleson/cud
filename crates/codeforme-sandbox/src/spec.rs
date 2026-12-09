@@ -92,6 +92,9 @@ pub struct Spec {
     pub network: bool,
     /// Apply a Landlock ruleset (if the kernel has one) on top of the mounts.
     pub landlock: bool,
+    /// Leave the workspace's `.git` writable instead of binding it read-only.
+    #[serde(default)]
+    pub git_writable: bool,
     /// Size of the private `/tmp` (see [`parse_tmp_size`]).
     #[serde(default = "default_tmp_size")]
     pub tmp_size: String,
@@ -112,6 +115,7 @@ impl Spec {
             expose_paths: Vec::new(),
             network: true,
             landlock: true,
+            git_writable: false,
             tmp_size: default_tmp_size(),
             probe: false,
         }

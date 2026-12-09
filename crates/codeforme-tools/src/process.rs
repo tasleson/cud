@@ -332,6 +332,8 @@ pub(crate) struct Finished {
     pub pipes_open: bool,
     /// Set when the sandbox could not be applied.
     pub sandbox_note: Option<String>,
+    /// The command ran in the namespace sandbox.
+    pub namespace: bool,
 }
 
 pub(crate) enum RunError {
@@ -452,6 +454,7 @@ fn spawn_namespace(
         .map(|p| p.as_path().into())
         .collect();
     request.network = plan.network;
+    request.git_writable = plan.git_writable;
     request.tmp_size = plan.tmp_size.clone();
     let launched = launch(&plan.helper, &request)?;
     let status = launched.status;
@@ -614,6 +617,7 @@ pub(crate) async fn run(
         stderr: take(&err, spec.stderr),
         pipes_open,
         sandbox_note: (!sandbox_notes.is_empty()).then(|| sandbox_notes.join("\n")),
+        namespace: guard.namespace.is_some(),
     })
 }
 
@@ -635,6 +639,7 @@ mod tests {
             network: true,
             expose_paths: vec![],
             tmp_size: "1G".into(),
+            git_writable: false,
         };
         let ws = Path::new("/home/u/.config/proj");
         assert_eq!(hide_paths_for(&plan, ws), [Path::new("/home/u/.ssh")]);

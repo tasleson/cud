@@ -278,6 +278,25 @@ fn configured_hidden_paths_are_hidden_too() {
 }
 
 #[test]
+fn a_write_to_dot_git_fails_with_a_hint_unless_the_config_makes_it_writable() {
+    require_namespaces!();
+    const HINT: &str = "[sandbox: .git is read-only in the sandbox; ask the user to run this git command, or set sandbox_git_writable = true]";
+    for (config, writable) in [("", false), ("sandbox_git_writable = true", true)] {
+        let rig = Rig::new(config);
+        let (out, _) = rig.run(&[("echo x > .git/new", None)], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let results = rig.tool_results();
+        assert_eq!(results.contains(HINT), !writable, "{config}: {results}");
+        assert_eq!(
+            results.contains("Read-only file system"),
+            !writable,
+            "{config}: {results}"
+        );
+        assert_eq!(rig.ws.join(".git/new").exists(), writable, "{config}");
+    }
+}
+
+#[test]
 fn session_credentials_leave_the_environment_unless_kept() {
     require_namespaces!();
     let probe = "echo \"gh=${GH_TOKEN-gone} aws=${AWS_ACCESS_KEY_ID-gone} ssh=${SSH_AUTH_SOCK-gone} \

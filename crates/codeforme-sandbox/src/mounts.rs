@@ -3,7 +3,7 @@
 //! The new root is a recursive, read-only clone of the host's mount tree. On top of it:
 //! a private `/tmp`, a fresh `/proc` for the new PID namespace, a minimal `/dev`, the
 //! workspace and the configured extra paths read-write, the workspace's `.git` read-only
-//! again, and the hidden paths covered with something empty.
+//! again (unless the spec leaves it writable), and the hidden paths covered with something empty.
 //!
 //! The rules that keep this safe against a workspace the model controls (bubblewrap's
 //! CVE-2026-87766 followed a symbolic link out of the new root and created files on the
@@ -463,40 +463,44 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
     })?;
     let workspace = ctx("cannot clone the workspace", clone_tree(ws.as_fd(), true))?;
 
-    let git = match openat2(
-        &ws,
-        ".git",
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    ) {
-        Ok(fd)
-            if fstat(&fd)
-                .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory) =>
-        {
-            let clone = ctx("cannot clone .git", clone_tree(fd.as_fd(), true))?;
-            match sys::set_readonly(clone.as_fd(), true) {
-                Ok(()) => Some(clone),
-                Err(e) => {
-                    notes.push(format!(".git is NOT protected: it cannot be made read-only ({e}; this needs Linux 5.12)"));
-                    None
+    let git = if spec.git_writable {
+        None
+    } else {
+        match openat2(
+            &ws,
+            ".git",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Ok(fd)
+                if fstat(&fd)
+                    .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory) =>
+            {
+                let clone = ctx("cannot clone .git", clone_tree(fd.as_fd(), true))?;
+                match sys::set_readonly(clone.as_fd(), true) {
+                    Ok(()) => Some(clone),
+                    Err(e) => {
+                        notes.push(format!(".git is NOT protected: it cannot be made read-only ({e}; this needs Linux 5.12)"));
+                        None
+                    }
                 }
             }
-        }
-        Ok(_) => {
-            notes.push(
+            Ok(_) => {
+                notes.push(
                 ".git is NOT protected: it is a file, not a directory (a worktree or a submodule)"
                     .into(),
             );
-            None
-        }
-        Err(e) if e == rustix::io::Errno::NOENT => None,
-        Err(e) => {
-            notes.push(format!(
-                ".git is NOT protected: {}",
-                resolve_reason(e.into())
-            ));
-            None
+                None
+            }
+            Err(e) if e == rustix::io::Errno::NOENT => None,
+            Err(e) => {
+                notes.push(format!(
+                    ".git is NOT protected: {}",
+                    resolve_reason(e.into())
+                ));
+                None
+            }
         }
     };
 

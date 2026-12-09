@@ -82,6 +82,10 @@ pub struct Config {
     /// secret directories (see [`BUILTIN_HIDDEN_IN_HOME`]). `~/` is the home directory.
     #[serde(default)]
     pub sandbox_hide_paths: Vec<PathBuf>,
+    /// Leave the workspace's `.git` writable in the namespace sandbox (default false: it is
+    /// read-only there, so commands that write to it, such as `git commit`, fail and the
+    /// model is told to ask the user to run them).
+    pub sandbox_git_writable: Option<bool>,
     /// Size of the sandbox's private `/tmp`, a tmpfs size such as `"512m"` or `"2G"`
     /// (default 1G). It counts against memory as it fills; there is no other memory limit.
     pub sandbox_tmp_size: Option<String>,
@@ -193,6 +197,7 @@ impl Config {
                 .map(|p| expand_home(p, home.as_deref()))
                 .collect(),
             keep_env: self.sandbox_keep_env.clone(),
+            git_writable: self.sandbox_git_writable.unwrap_or(false),
             ..SandboxTuning::default()
         };
         if let Some(size) = &self.sandbox_tmp_size {
@@ -606,6 +611,14 @@ cache_read = 0.0
                 PathBuf::from("/run/user/1000/podman/podman.sock")
             ]
         );
+    }
+
+    #[test]
+    fn git_is_read_only_in_the_sandbox_unless_the_config_says_otherwise() {
+        assert!(!Config::default().sandbox_tuning().unwrap().git_writable);
+        let c = Config::parse("sandbox_git_writable = true").unwrap();
+        assert!(c.sandbox_tuning().unwrap().git_writable);
+        assert!(Config::parse("sandbox_git_writable = \"yes\"").is_err());
     }
 
     #[test]

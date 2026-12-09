@@ -45,6 +45,9 @@ pub struct SandboxTuning {
     /// Environment variables the sandboxed shell keeps although they would be removed as
     /// secrets (for example `GH_TOKEN`, for `gh`).
     pub keep_env: Vec<String>,
+    /// Leave the workspace's `.git` writable in the namespace sandbox (the sandbox keeps it
+    /// read-only by default, so the shell cannot plant hooks or rewrite the history).
+    pub git_writable: bool,
 }
 
 impl Default for SandboxTuning {
@@ -53,6 +56,7 @@ impl Default for SandboxTuning {
             tmp_size: codeforme_sandbox::spec::DEFAULT_TMP_SIZE.to_string(),
             expose_paths: Vec::new(),
             keep_env: Vec::new(),
+            git_writable: false,
         }
     }
 }
@@ -103,6 +107,7 @@ pub struct NamespacePlan {
     pub expose_paths: Vec<PathBuf>,
     pub network: bool,
     pub tmp_size: String,
+    pub git_writable: bool,
 }
 
 /// Turn the wanted paths into the ones that exist now. A symbolic link is replaced by what
@@ -175,6 +180,7 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         expose_paths,
         network: config.network,
         tmp_size: config.tuning.tmp_size.clone(),
+        git_writable: config.tuning.git_writable,
     })
 }
 
@@ -265,7 +271,12 @@ pub fn backend_report(config: &SandboxConfig, workspace: &Path) -> BackendReport
         },
         Prepared::Namespace(_) => BackendReport {
             summary: format!(
-                "namespace (user, mount, PID; read-only host, .git read-only, private /tmp; {net})"
+                "namespace (user, mount, PID; read-only host, {git}, private /tmp; {net})",
+                git = if config.tuning.git_writable {
+                    ".git writable"
+                } else {
+                    ".git read-only"
+                }
             ),
             warning: None,
         },

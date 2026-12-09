@@ -1054,3 +1054,15 @@ fn abstract_unix_sockets_of_the_host_are_unreachable_where_landlock_can_scope_th
         "scoping is Landlock's"
     );
 }
+
+#[test]
+fn dot_git_stays_writable_when_the_spec_says_so() {
+    require_namespaces!();
+    let w = World::new();
+    let mut spec =
+        w.spec("echo x >> .git/config && echo wrote; touch .git/hooks/pre-commit && echo hooked");
+    spec.git_writable = true;
+    let o = run(&spec);
+    assert_eq!(o.stdout, "wrote\nhooked\n", "{} {:?}", o.stderr, o.report);
+    assert!(w.ws.join(".git/hooks/pre-commit").exists());
+}
