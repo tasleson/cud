@@ -41,7 +41,13 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "git_blame",
 ];
 const WRITE_TOOLS: &[&str] = &["edit", "multi_edit", "write", "apply_patch"];
-const NETWORK_TOOLS: &[&str] = &["audit_dependencies"];
+const NETWORK_TOOLS: &[&str] = &["audit_dependencies", WEB_FETCH_TOOL, WEB_SEARCH_TOOL];
+/// Reads a page from a site the model names. Permission rules see the URL's host as its path.
+const WEB_FETCH_TOOL: &str = "web_fetch";
+const WEB_SEARCH_TOOL: &str = "web_search";
+/// How much of a URL or query the prompt shows. The user is deciding whether this leaves the
+/// machine, so it is shown nearly whole.
+const WEB_SHOWN_CHARS: usize = 300;
 const SHELL_TOOL: &str = "bash";
 /// Runs project-controlled code (build scripts, linter plugins) under the shell sandbox, so
 /// it is classed with the shell although it has no command line of its own.
@@ -334,6 +340,34 @@ fn lsp_summary(
 /// Names the program of the language server that would handle a file, when known.
 pub type LspCommandFor<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// Whether `tool` is `web_fetch`, whose requests carry a host.
+pub fn is_web_fetch(tool: &str) -> bool {
+    tool == WEB_FETCH_TOOL
+}
+
+/// The host a rule can name for a fetch of `url`: lower case, no trailing dot, IPv6 literals
+/// in brackets. `None` when `url` is not a URL with a host. (The fetcher keys its own host
+/// checks the same way, so a `deny` rule and the redirect checks agree.)
+pub fn web_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url.trim()).ok()?;
+    url.host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// The prompt line for `web_fetch`: the whole URL, since it is what leaves the machine.
+fn web_fetch_summary(url: Option<&str>, host: Option<&str>) -> String {
+    let shown = escape_control(
+        &codeforme_core::clip(url.unwrap_or("?"), WEB_SHOWN_CHARS),
+        false,
+    );
+    match host {
+        Some(_) => format!(
+            "web_fetch {shown}: sends a request to that site (robots.txt is honoured; private and loopback addresses are refused) and shows the model what it answers"
+        ),
+        None => format!("web_fetch {shown}: not a URL with a host"),
+    }
+}
+
 /// Build the [`Request`] for a call. Never fails: malformed input yields a request with
 /// what could be extracted (the tool itself will reject the input afterwards).
 pub fn describe(tool: &str, input: &Value, root: &Path) -> Request {
@@ -357,6 +391,7 @@ pub fn describe_with(
         }
     }
     let mut preview_lines = Vec::new();
+    let mut web_hosts: Option<Vec<String>> = None;
     let mut command = None;
     let mut full_preview = None;
     let summary = match tool {
@@ -424,6 +459,18 @@ pub fn describe_with(
                 }
             }
         }
+        WEB_FETCH_TOOL => {
+            let host = str_field("url").and_then(web_host);
+            web_hosts = Some(host.iter().cloned().collect());
+            web_fetch_summary(str_field("url"), host.as_deref())
+        }
+        WEB_SEARCH_TOOL => format!(
+            "web_search \"{}\": sends the query to the configured search service",
+            escape_control(
+                &codeforme_core::clip(str_field("query").unwrap_or("?"), WEB_SHOWN_CHARS),
+                false
+            )
+        ),
         LINT_TOOL => lint_summary(input, root),
         t if is_lsp_tool(t) => lsp_summary(t, input, root, &shown, lsp_command),
         "audit_dependencies" => {
@@ -443,14 +490,22 @@ pub fn describe_with(
         },
     };
     let canon_root = canonicalize_lossy(root);
+    // a host is not a file path: it is matched as it is, with no link to resolve
+    let (paths, canonical_paths) = match web_hosts {
+        Some(hosts) => (hosts.clone(), hosts),
+        None => (
+            raw_paths.iter().map(|p| relativize(root, p)).collect(),
+            raw_paths
+                .iter()
+                .map(|p| canonical_relative(&canon_root, root, p))
+                .collect(),
+        ),
+    };
     Request {
         tool: tool.to_string(),
         class: classify(tool),
-        paths: raw_paths.iter().map(|p| relativize(root, p)).collect(),
-        canonical_paths: raw_paths
-            .iter()
-            .map(|p| canonical_relative(&canon_root, root, p))
-            .collect(),
+        paths,
+        canonical_paths,
         command,
         summary,
         preview: full_preview.or_else(|| finish_preview(preview_lines)),
@@ -633,6 +688,66 @@ mod tests {
     }
 
     #[test]
+    fn web_requests_carry_the_host_and_show_the_url() {
+        let root = Path::new("/ws");
+        // (url, host rules see)
+        let cases = [
+            ("https://docs.rs/serde?q=1#top", Some("docs.rs")),
+            ("HTTP://Docs.RS:8080/x", Some("docs.rs")),
+            ("https://docs.rs./x", Some("docs.rs")),
+            ("  https://docs.rs/x  ", Some("docs.rs")),
+            ("https://docs.rs@evil.example/", Some("evil.example")),
+            ("http://[::1]:3000/", Some("[::1]")),
+            ("http://127.0.0.1/", Some("127.0.0.1")),
+            (
+                "https://b\u{fc}cher.example/",
+                Some("xn--bcher-kva.example"),
+            ),
+            ("file:///etc/passwd", None),
+            ("mailto:a@b.example", None),
+            ("not a url", None),
+        ];
+        for (url, host) in cases {
+            let r = describe("web_fetch", &json!({ "url": url }), root);
+            assert_eq!(r.class, ToolClass::Network);
+            let want: Vec<String> = host.iter().map(|h| h.to_string()).collect();
+            assert_eq!((&r.paths, &r.canonical_paths), (&want, &want), "{url}");
+            assert!(r.summary.starts_with("web_fetch "), "{}", r.summary);
+        }
+        let r = describe("web_fetch", &json!({"url": "https://docs.rs/serde"}), root);
+        assert!(
+            r.summary
+                .starts_with("web_fetch https://docs.rs/serde: sends a request to that site"),
+            "{}",
+            r.summary
+        );
+        // control characters from the model cannot rewrite the prompt
+        let r = describe(
+            "web_fetch",
+            &json!({"url": "https://a.example/\u{1b}[2J"}),
+            root,
+        );
+        assert!(!r.summary.contains('\u{1b}'), "{:?}", r.summary);
+        let r = describe(
+            "web_search",
+            &json!({"query": "rust\nasync \u{1b}[0m"}),
+            root,
+        );
+        assert_eq!(r.class, ToolClass::Network);
+        assert!(r.paths.is_empty());
+        assert!(
+            r.summary
+                .starts_with("web_search \"rust\\x0aasync \\x1b[0m\""),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.summary
+                .ends_with("sends the query to the configured search service")
+        );
+    }
+
+    #[test]
     fn lsp_summary_names_the_file_and_the_risk() {
         let root = Path::new("/ws");
         let r = describe(
@@ -753,7 +868,9 @@ mod tests {
             ("lsp_hover", ToolClass::Shell),
             ("lsp_diagnostics", ToolClass::Shell),
             ("audit_dependencies", ToolClass::Network),
-            ("web_fetch", ToolClass::Other),
+            ("web_fetch", ToolClass::Network),
+            ("web_search", ToolClass::Network),
+            ("web_fetcher", ToolClass::Other),
         ] {
             assert_eq!(classify(t), c, "{t}");
         }

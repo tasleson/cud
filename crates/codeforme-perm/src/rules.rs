@@ -1,7 +1,7 @@
 //! Rules, defaults and the decision procedure.
 
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
-use crate::request::{Request, ToolClass, is_lsp_tool, runs_project_code};
+use crate::request::{Request, ToolClass, is_lsp_tool, is_web_fetch, runs_project_code};
 use crate::shell;
 use codeforme_core::{AllowAllPaths, PathFilter};
 use globset::{GlobBuilder, GlobMatcher};
@@ -93,6 +93,8 @@ enum Grant {
     /// A file tool on files under `dir`; `""` is the workspace root itself, which
     /// covers the files directly in it but not its subdirectories.
     Dir { tool: String, dir: String },
+    /// A web tool on one host (its `paths` are the host, not file paths).
+    Host { tool: String, host: String },
     /// A tool with no paths or command to scope by.
     Tool(String),
 }
@@ -433,6 +435,15 @@ fn grants_for(req: &Request) -> Vec<Grant> {
                 }]
             }
         }
+        // a host is not a directory: "always" covers that host and no other
+        ToolClass::Network if is_web_fetch(&req.tool) => req
+            .paths
+            .iter()
+            .map(|host| Grant::Host {
+                tool: req.tool.clone(),
+                host: host.clone(),
+            })
+            .collect(),
         _ if !req.paths.is_empty() => {
             let mut dirs: Vec<String> = req.paths.iter().map(|p| parent_dir(p)).collect();
             dirs.sort();
@@ -477,6 +488,7 @@ fn describe_grants(grants: &[Grant]) -> String {
                 format!("`{tool}` on files directly in the workspace root")
             }
             Grant::Dir { tool, dir } => format!("`{tool}` on files under `{dir}/`"),
+            Grant::Host { tool, host } => format!("`{tool}` on the host `{host}` (every page of it)"),
             Grant::Tool(t) => format!("every `{t}` call"),
         })
         .collect();
@@ -508,6 +520,11 @@ impl Grant {
                 .and_then(shell::simple_words)
                 .is_some_and(|w| w.join(" ") == *command),
             Grant::Tool(t) => req.tool == *t,
+            Grant::Host { tool, host } => {
+                req.tool == *tool
+                    && !req.paths.is_empty()
+                    && req.paths.iter().chain(&req.canonical_paths).all(|p| p == host)
+            }
             // handled collectively: every path may be covered by a different directory
             Grant::Dir { tool, .. } => {
                 req.tool == *tool
@@ -563,7 +580,7 @@ impl Policy {
         if access.is_some() && !review_allows(req) {
             return Decision::Deny(
                 "this is a review turn: files cannot be changed and the shell is off. Inspect with the \
-                 read-only tools and audit_dependencies, and report findings instead of fixing them"
+                 read-only tools and the network tools (audit_dependencies, web_fetch, web_search), and report findings instead of fixing them"
                     .into(),
             );
         }
@@ -1064,6 +1081,186 @@ mod tests {
             p.decide(&req("bash", json!({"command": "ls"}))),
             Decision::Deny(_)
         ));
+    }
+
+    fn fetch(url: &str) -> Request {
+        req("web_fetch", json!({ "url": url }))
+    }
+
+    #[test]
+    fn web_tools_are_network_class_and_ask_by_default() {
+        let search = req("web_search", json!({"query": "rust"}));
+        for r in [fetch("https://docs.rs/serde"), search.clone()] {
+            assert_eq!(r.class, ToolClass::Network, "{}", r.summary);
+            for default in [Action::Ask, Action::Allow] {
+                let p = Policy::new(cfg(&[], default), Mode::Normal).unwrap();
+                assert_eq!(p.decide(&r), Decision::Ask, "{} {default:?}", r.tool);
+            }
+            let p = Policy::new(cfg(&[], Action::Deny), Mode::Normal).unwrap();
+            assert!(matches!(p.decide(&r), Decision::Deny(_)));
+            // read-only mode leaves them to the prompt, as for the other network tools
+            let p = Policy::new(PermissionsConfig::default(), Mode::ReadOnly).unwrap();
+            assert_eq!(p.decide(&r), Decision::Ask);
+            let p = Policy::new(PermissionsConfig::default(), Mode::AutoYes).unwrap();
+            assert_eq!(p.decide(&r), Decision::Allow);
+            // a review keeps the usual rules: it can ask, and it cannot be told to run `--yes`-less
+            let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+            p.review_lock().set(Some(LintAccess::Denied));
+            assert_eq!(p.decide(&r), Decision::Ask, "{}", r.tool);
+        }
+    }
+
+    #[test]
+    fn host_rules_for_web_fetch() {
+        // (rules, url, decision)
+        let allow = |pattern: &str| [("web_fetch", Some(pattern.to_string()), Action::Allow)];
+        let deny = |pattern: &str| [("web_fetch", Some(pattern.to_string()), Action::Deny)];
+        let run = |rules: &[(&str, Option<String>, Action)], url: &str, default| {
+            let rules: Vec<_> = rules
+                .iter()
+                .map(|(t, p, a)| (*t, p.as_deref(), *a))
+                .collect();
+            Policy::new(cfg(&rules, default), Mode::Normal)
+                .unwrap()
+                .decide(&fetch(url))
+        };
+        let denied = |d: &Decision| matches!(d, Decision::Deny(_));
+        // allow: exactly the host, or the subdomains the pattern names
+        assert_eq!(
+            run(&allow("docs.rs"), "https://docs.rs/serde", Action::Ask),
+            Decision::Allow
+        );
+        assert_eq!(
+            run(&allow("docs.rs"), "https://DOCS.RS./x", Action::Ask),
+            Decision::Allow
+        );
+        assert_eq!(
+            run(
+                &allow("docs.rs"),
+                "https://docs.rs:8443/x?q=1#f",
+                Action::Ask
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            run(
+                &allow("*.rust-lang.org"),
+                "https://doc.rust-lang.org/std",
+                Action::Ask
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            run(
+                &allow("docs.rs"),
+                "https://evil.example/docs.rs",
+                Action::Ask
+            ),
+            Decision::Ask
+        );
+        assert_eq!(
+            run(&allow("docs.rs"), "https://notdocs.rs/", Action::Ask),
+            Decision::Ask
+        );
+        // the user in a URL is not the host
+        assert_eq!(
+            run(
+                &allow("docs.rs"),
+                "https://docs.rs@evil.example/",
+                Action::Ask
+            ),
+            Decision::Ask
+        );
+        assert_eq!(
+            run(
+                &allow("docs.rs"),
+                "https://evil.example\\@docs.rs/",
+                Action::Ask
+            ),
+            Decision::Ask
+        );
+        // an allow rule needs a host to match, so it never covers an unparseable URL or another tool
+        assert_eq!(run(&allow("*"), "not a url", Action::Ask), Decision::Ask);
+        let search = req("web_search", json!({"query": "x"}));
+        let p = Policy::new(
+            cfg(&[("web_fetch", Some("*"), Action::Allow)], Action::Ask),
+            Mode::Normal,
+        )
+        .unwrap();
+        assert_eq!(p.decide(&search), Decision::Ask);
+        // deny wins over allow and "always"
+        assert!(denied(&run(
+            &deny("*.evil.example"),
+            "https://a.evil.example/x",
+            Action::Allow
+        )));
+        assert!(denied(&run(
+            &deny("evil.example"),
+            "http://EVIL.example/x",
+            Action::Allow
+        )));
+        assert_eq!(
+            run(
+                &deny("evil.example"),
+                "https://good.example/",
+                Action::Allow
+            ),
+            Decision::Ask
+        );
+        // a rule without a pattern covers the whole tool
+        let p = Policy::new(
+            cfg(&[("web_fetch", None, Action::Allow)], Action::Ask),
+            Mode::Normal,
+        )
+        .unwrap();
+        assert_eq!(
+            p.decide(&fetch("https://anywhere.example/")),
+            Decision::Allow
+        );
+        assert_eq!(
+            p.decide(&req("web_search", json!({"query": "x"}))),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn always_for_web_fetch_covers_one_host() {
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        let a = fetch("https://docs.rs/serde");
+        assert_eq!(
+            p.always_scope(&a).as_deref(),
+            Some("`web_fetch` on the host `docs.rs` (every page of it)")
+        );
+        p.allow_always(&a);
+        assert_eq!(
+            p.decide(&fetch("https://docs.rs/tokio?x=1")),
+            Decision::Allow
+        );
+        assert_eq!(p.decide(&fetch("https://crates.io/")), Decision::Ask);
+        assert_eq!(p.decide(&fetch("https://sub.docs.rs/")), Decision::Ask);
+        assert_eq!(
+            p.decide(&req("web_search", json!({"query": "x"}))),
+            Decision::Ask
+        );
+        // a deny rule still beats the grant
+        let rules = [("web_fetch", Some("docs.rs"), Action::Deny)];
+        let p = Policy::new(cfg(&rules, Action::Ask), Mode::Normal).unwrap();
+        p.allow_always(&a);
+        assert!(matches!(p.decide(&a), Decision::Deny(_)));
+        // web_search has nothing to scope by, so "always" is the tool
+        let s = req("web_search", json!({"query": "x"}));
+        let p = Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap();
+        assert_eq!(
+            p.always_scope(&s).as_deref(),
+            Some("every `web_search` call")
+        );
+        p.allow_always(&s);
+        assert_eq!(
+            p.decide(&req("web_search", json!({"query": "y"}))),
+            Decision::Allow
+        );
+        // a URL with no host offers no grant
+        assert_eq!(p.always_scope(&fetch("not a url")), None);
     }
 
     #[test]
