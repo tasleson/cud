@@ -566,8 +566,12 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   and the usual `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the like), `SSH_AUTH_SOCK`,
   `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` and the
   common cloud, registry and CI tokens (`AWS_*`, `GH_TOKEN`, `GITHUB_TOKEN`,
-  `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `HF_TOKEN`, ...) removed, and every
-  `CODEFORME_*` variable. The same holds for `sandbox = "landlock"`. With `sandbox = "off"`
+  `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `HF_TOKEN`, `PGPASSWORD`,
+  `KRB5CCNAME`, ...) removed, and every `CODEFORME_*` variable. So is any variable whose
+  name ends in `_API_KEY`, `_TOKEN`, `_SECRET`, `_SECRET_KEY`, `_PASSWORD`, `_PASSWD`,
+  `_ACCESS_KEY` or `_CREDENTIALS`, in any case (`STRIPE_API_KEY`, `db_password`); the exact
+  names, the suffixes and the prefixes are listed in `crates/codeforme-tools/src/scrub.rs`.
+  The same holds for `sandbox = "landlock"`. With `sandbox = "off"`
   (or when no backend works) the environment is left as it is. `sandbox_keep_env =
   ["GH_TOKEN"]` names variables the shell keeps anyway, for `gh` and the like;
 - with `sandbox_network = false` the command is in an empty network namespace where only

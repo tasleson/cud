@@ -57,21 +57,40 @@ const SECRET_ENV: &[&str] = &[
     "SSH_AGENT_PID",
     "GPG_AGENT_INFO",
     "DBUS_SESSION_BUS_ADDRESS",
+    "PGPASSWORD",
+    "KRB5CCNAME",
+];
+/// Variables whose names end like this hold a credential whatever the service (`STRIPE_API_KEY`,
+/// `MY_APP_SECRET`), so they go too, without being listed one by one. Compared without regard
+/// to case. A false positive is cheap: `sandbox_keep_env` keeps a variable in the shell.
+const SECRET_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_PASSWORD",
+    "_PASSWD",
+    "_ACCESS_KEY",
+    "_CREDENTIALS",
 ];
 /// The user's runtime directory, which holds the sockets of the session. Removed from the
 /// environment only where the sandbox hides it (see [`runtime_dir_hidden`]).
 const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 /// Every variable with one of these prefixes is removed too.
 const SECRET_ENV_PREFIXES: &[&str] = &["CODEFORME_", "POETRY_PYPI_TOKEN_"];
-/// `CARGO_REGISTRIES_<NAME>_TOKEN`
-const CARGO_REGISTRIES_PREFIX: &str = "CARGO_REGISTRIES_";
-const TOKEN_SUFFIX: &str = "_TOKEN";
+
+fn has_secret_suffix(name: &str) -> bool {
+    SECRET_ENV_SUFFIXES.iter().any(|suffix| {
+        name.len() >= suffix.len()
+            && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    })
+}
 
 pub(crate) fn is_secret_name(name: &str, configured: &[String]) -> bool {
     SECRET_ENV.contains(&name)
         || configured.iter().any(|c| c == name)
         || SECRET_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-        || (name.starts_with(CARGO_REGISTRIES_PREFIX) && name.ends_with(TOKEN_SUFFIX))
+        || has_secret_suffix(name)
 }
 
 /// The variables of `environment` that a child running project code must not inherit.
@@ -142,6 +161,23 @@ mod tests {
             ("CODEFORME_ANYTHING", true),
             ("CARGO_REGISTRIES_PRIVATE_TOKEN", true),
             ("CARGO_REGISTRIES_PRIVATE_INDEX", false),
+            ("PGPASSWORD", true),
+            ("KRB5CCNAME", true),
+            // the suffix rule: any service, any case
+            ("STRIPE_API_KEY", true),
+            ("my_app_token", true),
+            ("DB_PASSWORD", true),
+            ("DB_PASSWD", true),
+            ("WEBHOOK_SECRET", true),
+            ("S3_SECRET_KEY", true),
+            ("MINIO_ACCESS_KEY", true),
+            ("SERVICE_CREDENTIALS", true),
+            // the suffix needs its underscore, and `_KEY` alone is not enough
+            ("TOKEN", false),
+            ("PASSWORD", false),
+            ("SORT_KEY", false),
+            ("KEYBOARD_TOKENIZER", false),
+            ("SECRETARY", false),
             ("PATH", false),
             ("HOME", false),
             ("CARGO_HOME", false),
@@ -178,6 +214,19 @@ mod tests {
         assert!(has(&shell, SECRET) && !has(&shell, KEPT));
         // linters and language servers have no use for what the shell keeps
         assert!(has(&scrubbed_vars(&sandbox), KEPT));
+    }
+
+    #[test]
+    fn a_variable_removed_by_its_suffix_can_still_be_kept() {
+        const NAME: &str = "CFM_SCRUB_TEST_SERVICE_TOKEN";
+        // SAFETY: a name unique to this test; no other test reads or writes it.
+        unsafe { std::env::set_var(NAME, "x") };
+        let mut sandbox = SandboxConfig::default();
+        let has =
+            |sandbox: &SandboxConfig| scrubbed_vars_for_shell(sandbox).iter().any(|v| v == NAME);
+        assert!(has(&sandbox));
+        sandbox.tuning.keep_env = vec![NAME.into()];
+        assert!(!has(&sandbox));
     }
 
     #[test]
