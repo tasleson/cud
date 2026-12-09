@@ -145,6 +145,28 @@ fn brave_endpoint(raw: Option<&str>) -> Result<Url, SearchError> {
     Ok(url)
 }
 
+/// The URL a SearXNG instance at `raw` is searched at.
+fn searxng_url(raw: &str) -> Result<Url, SearchError> {
+    let mut base = endpoint(raw)?;
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    base.join("search")
+        .map_err(|e| SearchError::Config(format!("search `url` `{raw}` is not valid: {e}")))
+}
+
+impl BackendConfig {
+    /// Check the settings (the URL, and for Brave the transport) without building a client,
+    /// so a bad config is refused when it is loaded.
+    pub fn validate(&self) -> Result<(), SearchError> {
+        match self {
+            BackendConfig::SearxNg { url } => searxng_url(url).map(drop),
+            BackendConfig::Brave { url, .. } => brave_endpoint(url.as_deref()).map(drop),
+        }
+    }
+}
+
 /// The key as a request header, marked sensitive so it is kept out of debug output.
 fn key_header(key: &str) -> Result<HeaderValue, SearchError> {
     let mut value = HeaderValue::from_str(key).map_err(|_| {
@@ -178,14 +200,7 @@ pub fn build_backend(
         })?;
     Ok(match config {
         BackendConfig::SearxNg { url } => {
-            let mut base = endpoint(url)?;
-            if !base.path().ends_with('/') {
-                let path = format!("{}/", base.path());
-                base.set_path(&path);
-            }
-            let url = base.join("search").map_err(|e| {
-                SearchError::Config(format!("search `url` `{url}` is not valid: {e}"))
-            })?;
+            let url = searxng_url(url)?;
             Arc::new(SearxNg {
                 http,
                 url,

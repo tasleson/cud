@@ -1,7 +1,7 @@
 //! The `[web]` and `[web.search]` tables of the config file.
 
 use anyhow::{Result, bail};
-use codeforme_tools::{BackendConfig, CacheConfig, KeySource, Web, WebConfig, WebSettings};
+use codeforme_tools::{BackendConfig, CacheConfig, KeySource, WebConfig, WebSettings};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -143,8 +143,9 @@ impl WebSection {
             .map(SearchSection::backend_config)
             .transpose()?;
         let settings = WebSettings { fetch, search };
-        // build it once now, so a bad allowlist or URL is refused when the config loads
-        Web::new(settings.clone()).map_err(anyhow::Error::msg)?;
+        // a bad allowlist or URL is refused when the config loads; the clients are built
+        // once, where the tools are wired
+        settings.validate().map_err(anyhow::Error::msg)?;
         Ok(settings)
     }
 }
@@ -258,6 +259,10 @@ mod tests {
                 "http or https",
             ),
             ("[web.search]\nurl = \"http://x\"", "backend"),
+            (
+                "[web.search]\nbackend = \"brave\"\napi_key = \"k\"\nurl = \"http://search.example/\"",
+                "clear text",
+            ),
         ] {
             let err = format!("{:#}", web(text).unwrap_err());
             assert!(err.contains(want), "{text}: {err}");

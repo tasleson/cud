@@ -69,3 +69,12 @@ impl Default for WebConfig {
         }
     }
 }
+
+impl WebConfig {
+    /// Check the settings without building a client: the `allow` list must parse.
+    pub fn validate(&self) -> Result<(), String> {
+        crate::addr::AddressPolicy::new(&self.allow)
+            .map(drop)
+            .map_err(|e| format!("invalid `allow` list in the [web] config: {e}"))
+    }
+}

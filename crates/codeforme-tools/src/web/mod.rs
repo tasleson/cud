@@ -30,6 +30,17 @@ pub struct Web {
     search: Option<Arc<dyn SearchBackend>>,
 }
 
+impl WebSettings {
+    /// Check the settings without building anything, for a config loader that wants to
+    /// refuse a bad one up front.
+    pub fn validate(&self) -> Result<(), String> {
+        self.fetch.validate()?;
+        self.search
+            .as_ref()
+            .map_or(Ok(()), |c| c.validate().map_err(|e| e.to_string()))
+    }
+}
+
 impl Web {
     pub fn new(settings: WebSettings) -> Result<Web, String> {
         // search requests get the time and size limits of page fetches
