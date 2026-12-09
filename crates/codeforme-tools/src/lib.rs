@@ -39,6 +39,7 @@ mod syntax;
 mod testutil;
 mod textfile;
 mod walk;
+mod web;
 mod write;
 
 pub use apply_patch::ApplyPatch;
@@ -81,6 +82,7 @@ pub use session::{
     UndoPlan, UndoReport,
 };
 pub use spell_check::SpellCheck;
+pub use web::{Web, WebFetch, WebSearch, WebSettings};
 pub use write::Write;
 
 use codeforme_core::ToolRegistry;
@@ -95,14 +97,19 @@ pub fn builtin_registry() -> ToolRegistry {
 /// default language servers.
 pub fn registry_with_env(env: Arc<ToolEnv>, sandbox: SandboxConfig) -> ToolRegistry {
     let lsp = Lsp::new(env.clone(), sandbox.clone(), LspConfig::default());
-    registry_with_lsp(env, sandbox, &lsp)
+    registry_with_lsp(env, sandbox, &lsp, &Web::default())
 }
 
 /// [`registry_with_env`] with the language server tools on `lsp`, which the caller keeps
-/// to shut the servers down when the session ends.
-pub fn registry_with_lsp(env: Arc<ToolEnv>, sandbox: SandboxConfig, lsp: &Lsp) -> ToolRegistry {
+/// to shut the servers down when the session ends, and the web tools on `web`.
+pub fn registry_with_lsp(
+    env: Arc<ToolEnv>,
+    sandbox: SandboxConfig,
+    lsp: &Lsp,
+    web: &Web,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    register_builtin(&mut registry, &env, sandbox, lsp);
+    register_builtin(&mut registry, &env, sandbox, lsp, web);
     registry
 }
 
@@ -111,8 +118,10 @@ pub fn register_builtin(
     env: &Arc<ToolEnv>,
     sandbox: SandboxConfig,
     lsp: &Lsp,
+    web: &Web,
 ) {
     lsp.register(registry);
+    web.register(registry);
     registry
         .register(ReadFile::new(env.clone()))
         .register(ListDir)
@@ -181,6 +190,7 @@ mod tests {
                 "read_file",
                 "scan_secrets",
                 "spell_check",
+                "web_fetch",
                 "write"
             ]
         );

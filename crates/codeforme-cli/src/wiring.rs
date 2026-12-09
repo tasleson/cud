@@ -8,7 +8,7 @@ use codeforme_perm::{
 };
 use codeforme_tools::{
     Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig, SandboxMode,
-    SessionLock, SessionMeta, ToolEnv, registry_with_lsp,
+    SessionLock, SessionMeta, ToolEnv, Web, registry_with_lsp,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -110,7 +110,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         scrub_env: opts.scrub_env,
     };
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
-    let registry = registry_with_lsp(env, sandbox, &lsp);
+    let registry = registry_with_lsp(env, sandbox, &lsp, &Web::default());
     let policy = Policy::new(opts.permissions, opts.mode)?;
     let permissions = PermissionGate::new(policy, opts.prompter).with_lsp_command(Arc::new({
         let lsp = lsp.clone();

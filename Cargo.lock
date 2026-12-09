@@ -470,6 +470,7 @@ dependencies = [
  "codeforme-core",
  "codeforme-lint",
  "codeforme-lsp",
+ "codeforme-web",
  "diffy",
  "directories",
  "duplihere",
@@ -504,6 +505,7 @@ dependencies = [
  "typos",
  "typos-dict",
  "unicase",
+ "wiremock",
 ]
 
 [[package]]

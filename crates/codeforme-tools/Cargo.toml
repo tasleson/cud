@@ -10,6 +10,7 @@ license.workspace = true
 codeforme-core.workspace = true
 codeforme-lint.workspace = true
 codeforme-lsp.workspace = true
+codeforme-web.workspace = true
 async-trait.workspace = true
 diffy.workspace = true
 directories.workspace = true
@@ -47,5 +48,6 @@ landlock.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+wiremock.workspace = true
 # The scripted server the LSP tool tests talk to.
 codeforme-lsp = { workspace = true, features = ["testing"] }
