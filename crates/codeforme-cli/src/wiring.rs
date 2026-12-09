@@ -8,7 +8,7 @@ use codeforme_perm::{
 };
 use codeforme_tools::{
     Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig, SandboxMode,
-    SessionLock, SessionMeta, ToolEnv, Web, registry_with_lsp,
+    SessionLock, SessionMeta, ToolEnv, Web, WebSettings, registry_with_lsp,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -46,6 +46,7 @@ pub struct WiringOptions<'a> {
     /// Secret environment variables `lint` keeps from the linters it starts.
     pub scrub_env: Vec<String>,
     pub lsp: LspConfig,
+    pub web: WebSettings,
     pub prompter: Arc<dyn Prompter>,
     /// Where warnings for the user go (stderr when `None`).
     pub notices: Option<NoticeSink>,
@@ -110,7 +111,8 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         scrub_env: opts.scrub_env,
     };
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
-    let registry = registry_with_lsp(env, sandbox, &lsp, &Web::default());
+    let web = Web::new(opts.web).map_err(anyhow::Error::msg)?;
+    let registry = registry_with_lsp(env, sandbox, &lsp, &web);
     let policy = Policy::new(opts.permissions, opts.mode)?;
     let permissions = PermissionGate::new(policy, opts.prompter).with_lsp_command(Arc::new({
         let lsp = lsp.clone();
@@ -364,6 +366,7 @@ mod tests {
             sandbox_write_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
+            web: Default::default(),
             prompter: Arc::new(Switch(AtomicBool::new(false))),
             notices: None,
         })
@@ -472,6 +475,7 @@ mod tests {
             sandbox_write_paths: vec![],
             scrub_env: vec![],
             lsp: Default::default(),
+            web: Default::default(),
             prompter: switch.clone(),
             notices: None,
         })

@@ -47,6 +47,7 @@ pub use audit_dependencies::AuditDependencies;
 pub use bash::Bash;
 pub use code_metrics::CodeMetrics;
 pub use codeforme_lsp::kill_all_servers as kill_language_servers;
+pub use codeforme_web::{BackendConfig, CacheConfig, KeySource, WebConfig};
 pub use conversation::{
     CONVERSATION_FILE, ConversationStats, ConversationWriter, LoadedConversation, UndoNote,
     user_turn,

@@ -190,6 +190,23 @@ fn language_server_tools_need_the_lint_flag_even_with_yes() {
 }
 
 #[test]
+fn web_tools_ask_in_a_review_so_without_a_terminal_they_are_refused() {
+    let rig = Rig::new(&[("a.txt", "x\n")]);
+    let call = serde_json::json!({"tools": [
+        ["t1", "web_fetch", r#"{"url":"https://example.com/"}"#]
+    ]});
+    let script = rig.script(&[call, review_text(r#"{"blocker":0,"important":0,"nit":0}"#)]);
+    // no --yes and no terminal: nobody can approve the request
+    let out = rig.review(Some(&script), &["--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("needs the user's approval but no terminal is available"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn lint_needs_the_lint_flag_even_with_yes() {
     let rig = Rig::new(&[("a.txt", "x\n")]);
     let call = serde_json::json!({"tools": [["t1", "lint", "{}"]]});

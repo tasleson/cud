@@ -12,6 +12,7 @@ mod setup;
 mod terminal;
 mod tui_log;
 mod usage_cmd;
+mod webconf;
 mod wiring;
 
 use anyhow::Result;

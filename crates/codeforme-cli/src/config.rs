@@ -1,11 +1,12 @@
 //! `$XDG_CONFIG_HOME/codeforme/config.toml`.
 
+use crate::webconf::WebSection;
 use anyhow::{Context, Result, bail};
 use codeforme_core::{CompactionConfig, DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_KEEP_TURNS};
 use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
-use codeforme_tools::{LspConfig, LspServerEntry, SandboxMode};
+use codeforme_tools::{LspConfig, LspServerEntry, SandboxMode, WebSettings};
 use codeforme_usage::{ModelPrice, PricingTable};
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -80,6 +81,9 @@ pub struct Config {
     pub lsp_timeout_secs: Option<u64>,
     /// How long a language server query waits for indexing to finish, in seconds (default 15).
     pub lsp_index_wait_secs: Option<u64>,
+    /// `[web]` and `[web.search]`: the `web_fetch` and `web_search` tools.
+    #[serde(default)]
+    pub web: WebSection,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
     /// Price overrides, USD per MTok, keyed by model id.
@@ -100,6 +104,7 @@ impl Config {
         self.providers
             .values()
             .filter_map(|p| p.api_key_env.clone())
+            .chain(self.web.secret_env_name())
             .collect()
     }
 
@@ -126,6 +131,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config> {
         let config: Config = toml::from_str(text)?;
         config.lsp_config()?;
+        config.web_settings()?;
         Ok(config)
     }
 
@@ -146,6 +152,11 @@ impl Config {
         };
         config.specs().map_err(anyhow::Error::msg)?;
         Ok(config)
+    }
+
+    /// The web tool settings, checked.
+    pub fn web_settings(&self) -> Result<WebSettings> {
+        self.web.settings()
     }
 
     /// The built-in prices and context windows with this config's overrides applied.
