@@ -558,9 +558,13 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `/run/.heim_org.h5l.kcm-socket`) and all of `/run/systemd` (the manager's private socket,
   from which `systemd-run` starts units outside the sandbox, and the `io.systemd.*` varlink
   services) except `/run/systemd/resolve`, which holds the resolver's `resolv.conf` that
-  `/etc/resolv.conf` usually links to, and `/run/systemd/journal`, which programs log
-  through. The system bus is hidden because polkit, systemd and NetworkManager are all
-  reached through it, and name resolution does not use it. A path that is needed stays visible when
+  `/etc/resolv.conf` usually links to, `/run/systemd/journal`, which programs log
+  through, and `/run/systemd/system`, whose existence is how `sd_booted()` knows it is on a
+  systemd machine. The system bus is hidden because polkit, systemd and NetworkManager are
+  all reached through it, and name resolution does not use it. `/run/systemd/userdb` is
+  hidden with the rest, so users that only systemd knows (systemd-homed, `DynamicUser=`
+  accounts) are not found by name lookups inside the sandbox; users from the usual files
+  and from services reached over the network are. A path that is needed stays visible when
   `sandbox_expose_paths` lists it, for example
   `sandbox_expose_paths = ["/run/user/1000/podman/podman.sock"]`: it is bound back from the
   host into the empty directory (by descriptor, with the same symbolic link rules as

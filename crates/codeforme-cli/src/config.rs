@@ -178,8 +178,14 @@ pub const BUILTIN_HIDDEN_RUNTIME: &[&str] = &[
 
 /// What is kept visible inside [`BUILTIN_HIDDEN_RUNTIME`]: the resolver's files (`/etc/resolv.conf`
 /// is usually a link to `/run/systemd/resolve/stub-resolv.conf`, and without it no name
-/// resolves) and the journal's sockets (programs log through them).
-pub const BUILTIN_EXPOSED_RUNTIME: &[&str] = &["/run/systemd/resolve", "/run/systemd/journal"];
+/// resolves), the journal's sockets (programs log through them) and `/run/systemd/system`,
+/// the directory whose existence is how `sd_booted()` tells a systemd system (without it
+/// libsystemd users take the machine for a non-systemd one).
+pub const BUILTIN_EXPOSED_RUNTIME: &[&str] = &[
+    "/run/systemd/resolve",
+    "/run/systemd/journal",
+    "/run/systemd/system",
+];
 
 /// Where the Kerberos credential broker puts its sockets, and how the files are named.
 const GSSPROXY_DIR: &str = "/run";
@@ -651,7 +657,7 @@ cache_read = 0.0
         // nothing is resolved here: that happens for every command
         assert!(paths.contains(&PathBuf::from("/home/u/.gnupg")));
         let tuning = with_home(home, || c.sandbox_tuning().unwrap());
-        // the configured ones, then the resolver and the journal inside /run/systemd
+        // the configured ones, then what stays visible inside /run/systemd
         assert_eq!(
             tuning.expose_paths,
             [
@@ -659,6 +665,7 @@ cache_read = 0.0
                 PathBuf::from("/run/user/1000/podman/podman.sock"),
                 PathBuf::from("/run/systemd/resolve"),
                 PathBuf::from("/run/systemd/journal"),
+                PathBuf::from("/run/systemd/system"),
             ]
         );
     }

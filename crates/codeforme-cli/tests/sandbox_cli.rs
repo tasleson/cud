@@ -380,9 +380,9 @@ fn the_runtime_directory_is_hidden_and_an_exposed_socket_inside_it_is_not() {
 }
 
 #[test]
-fn systemd_runtime_is_hidden_but_the_resolver_and_the_journal_stay() {
+fn systemd_runtime_is_hidden_but_the_resolver_the_journal_and_the_boot_marker_stay() {
     require_namespaces!();
-    let kept: Vec<&str> = ["journal", "resolve"]
+    let kept: Vec<&str> = ["journal", "resolve", "system"]
         .into_iter()
         .filter(|n| Path::new("/run/systemd").join(n).exists())
         .collect();
