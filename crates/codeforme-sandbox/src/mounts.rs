@@ -15,8 +15,10 @@
 //!   RESOLVE_NO_MAGICLINKS`, then mounted by file descriptor (`open_tree`, `move_mount`),
 //!   so a symbolic link swapped in later is not followed. A write path or exposed path
 //!   that contains one is skipped with a note, and so is `.git` (the note says the
-//!   protection is missing). A hidden path that exists but cannot be resolved safely is
-//!   an error and nothing runs: a credential must not stay visible by accident.
+//!   protection is missing). A hidden path that is a link, escapes or fails unexpectedly is
+//!   an error and nothing runs: a credential must not stay visible by accident. One that
+//!   cannot be opened for lack of permission (or is below a file) is skipped with a note,
+//!   as the command cannot open it either.
 //! * The old root is detached after `pivot_root`, and nothing refers to it any more.
 
 use crate::spec::Spec;
@@ -72,6 +74,15 @@ fn resolve_reason(e: io::Error) -> String {
 
 fn is_enoent(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ENOENT)
+}
+
+/// Opening the path failed for a reason that is the same for the command, which runs as the
+/// same user with fewer rights: permission, input/output or a file in the way of a directory.
+fn is_unreachable(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EACCES | libc::EIO | libc::ENOTDIR)
+    )
 }
 
 /// A path split into names; `..`, `.` and prefixes have no place in a spec.
@@ -681,19 +692,32 @@ fn directory_cover(writable_for_now: bool) -> Result<OwnedFd> {
 /// Cover `path`: an empty read-only directory, or an empty file (`/dev/null`). The
 /// `exposed` paths below a hidden directory are bound back in afterwards.
 ///
-/// A path that does not exist is skipped (nothing to hide). One that exists but cannot be
-/// resolved safely (a symbolic link, a permission error, ...) is an error and nothing runs:
-/// hiding is what keeps credentials and the sockets of host services from the command, so
-/// carrying on with the path exposed would be the one outcome the user cannot be allowed to
-/// miss. This holds for the built-in paths and for `sandbox_hide_paths` alike; the message
-/// says how to get out.
+/// A path that does not exist is skipped (nothing to hide). So is one that cannot be opened
+/// for want of permission or because of a damaged or mismatched file system (`EACCES`, `EIO`,
+/// `ENOTDIR`), with a note: the command runs as the same user, with fewer rights than this
+/// process, so what this process cannot open it cannot reach either, and refusing to run
+/// would only turn a home directory with one unreadable entry into an unusable shell. Any
+/// other failure (`ELOOP`, `EXDEV`, `ESTALE` and whatever is unexpected) means the path is a
+/// link, was swapped or raced, or the kernel said something we do not understand: hiding is
+/// what keeps credentials and the sockets of host services from the command, so carrying on
+/// with the path possibly exposed would be the one outcome the user cannot be allowed to
+/// miss, and nothing runs. This holds for the built-in paths and for `sandbox_hide_paths`
+/// alike; the message says how to get out.
 fn hide(root: &Root<'_>, path: &Path, exposed: &[&Exposed]) -> Result<()> {
     let target = match root.resolve(path, false) {
         Ok(fd) => fd,
         Err(e) if is_enoent(&e) => return Ok(()),
+        Err(e) if is_unreachable(&e) => {
+            root.status.note(format!(
+                "{} is not hidden: it cannot be opened ({}), and the command, running as the same user, cannot open it either",
+                path.display(),
+                resolve_reason(e)
+            ));
+            return Ok(());
+        }
         Err(e) => {
             return Err(format!(
-                "cannot hide {} ({}); the sandbox does not run with it exposed: remove it from sandbox_hide_paths if you configured it, or set sandbox = \"landlock\" or \"off\" to run without hiding anything",
+                "cannot hide {} ({}); the sandbox does not run with it exposed: if you listed it in sandbox_hide_paths, remove it from there (or name the real path), otherwise set sandbox = \"landlock\" or \"off\" to run without hiding anything",
                 path.display(),
                 resolve_reason(e)
             ));

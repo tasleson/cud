@@ -791,6 +791,38 @@ fn a_hidden_path_that_cannot_be_resolved_safely_stops_the_command() {
 }
 
 #[test]
+fn a_hidden_path_nobody_can_open_is_skipped_with_a_note() {
+    require_namespaces!();
+    let w = World::new();
+    // below a regular file: not a directory
+    let mut unreachable = vec![w.ws.join("file.txt").join("secret")];
+    // below a directory of another user that this one may not enter (the set-up has no more
+    // rights than the user over files whose owner is not mapped)
+    let foreign = Path::new("/root/.secret");
+    if std::fs::metadata(foreign).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        unreachable.push(foreign.to_path_buf());
+    } else {
+        eprintln!("note: /root is readable here; only the not-a-directory case is checked");
+    }
+    let mut spec = w.spec("echo ran");
+    spec.hide_paths
+        .extend(unreachable.iter().map(|p| p.as_path().into()));
+    let o = run(&spec);
+    assert!(o.ok(), "{:?} {:?}", o.report.error, o.stdout);
+    for path in unreachable {
+        let shown = path.display().to_string();
+        assert!(
+            o.report
+                .notes
+                .iter()
+                .any(|n| n.contains(&shown) && n.contains("is not hidden")),
+            "{shown}: {:?}",
+            o.report.notes
+        );
+    }
+}
+
+#[test]
 fn a_workspace_below_tmp_works_too() {
     require_namespaces!();
     // /tmp is replaced by a tmpfs, and the workspace is mounted into directories made there

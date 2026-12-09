@@ -614,9 +614,14 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   onto the host (bubblewrap CVE-2026-87766). A `.git` or write path that is a symbolic
   link, or lies below one, is skipped, and a note says so (for `.git`:
   `[sandbox: .git is NOT protected: ...]`). A hidden path (built-in or from
-  `sandbox_hide_paths`) that exists but cannot be resolved safely is an error and the
-  command does not run, so a credential is never left visible by accident; a hidden path that
-  does not exist is skipped. A workspace path with a symbolic link in it is refused with an
+  `sandbox_hide_paths`) that is a symbolic link, escapes its directory, or fails in a way
+  that suggests it was swapped or raced is an error and the command does not run, so a
+  credential is never left visible by accident; the message names the path and says to
+  remove it from `sandbox_hide_paths` (or name the real path), or to use `sandbox =
+  "landlock"` or `"off"`. A hidden path that does not exist is skipped, and so is one that
+  cannot be opened for lack of permission or because a file is in the way of a directory,
+  with a `[sandbox: ... is not hidden ...]` note: the command runs with fewer rights than
+  the set-up, so it cannot open that path either. A workspace path with a symbolic link in it is refused with an
   error too.
 - The helper refuses to run setuid, with file capabilities or with real and effective ids
   that differ, and it must be single-threaded; init drops all capabilities (effective,
