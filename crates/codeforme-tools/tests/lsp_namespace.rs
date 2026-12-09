@@ -26,6 +26,20 @@ const OWNER_ARG: &str = "__owner";
 const READY: &str = "ready";
 /// Not a name any other process of the host has in its command line.
 const ESCAPER_SECONDS: &str = "48151";
+/// How long one test may take before it is failed (clangd's cold start is the slowest part).
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tests that run, and mean something, where namespaces are unavailable (the fallback one is
+/// about their absence).
+const NO_NAMESPACE_TESTS: [&str; 2] = ["landlock_fallback", "libtest_flags"];
+/// Flags of the libtest command line that take their value as the next argument.
+const FLAGS_WITH_VALUE: [&str; 6] = [
+    "--test-threads",
+    "--skip",
+    "--format",
+    "--color",
+    "--logfile",
+    "-Z",
+];
 
 fn main() {
     // the helper must be the very first thing in the process: no threads yet
@@ -45,8 +59,8 @@ fn main() {
             runtime.block_on(owner(&ws));
         }
         _ => {
-            let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-            let failed = runtime.block_on(run_all(filter.as_deref()));
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let failed = runtime.block_on(run_all(name_filter(&args)));
             std::process::exit(i32::from(failed > 0));
         }
     }
@@ -435,6 +449,22 @@ async fn the_landlock_fallback_and_the_refusal_are_visible(_: Helper) {
     );
 }
 
+async fn libtest_flags_are_not_test_names(_: Helper) {
+    let filter = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        name_filter(&args).map(str::to_string)
+    };
+    assert_eq!(filter(&[]), None);
+    assert_eq!(filter(&["--nocapture"]), None);
+    assert_eq!(filter(&["--test-threads", "1", "--nocapture"]), None);
+    assert_eq!(filter(&["--test-threads=1"]), None);
+    assert_eq!(filter(&["--skip", "clangd", "--nocapture"]), None);
+    assert_eq!(
+        filter(&["--nocapture", "clangd"]).as_deref(),
+        Some("clangd")
+    );
+}
+
 // ---- the runner ----
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -444,6 +474,21 @@ macro_rules! test_list {
     ($($name:ident),* $(,)?) => {
         vec![$((stringify!($name), (|h: Helper| Box::pin($name(h)) as BoxFuture) as TestFn)),*]
     };
+}
+
+/// The test name filter on the command line: the first argument that is neither a flag nor
+/// the value of one. The libtest flags (`--nocapture`, `--test-threads 1`, ...) mean nothing
+/// to this runner and must not be mistaken for a name.
+fn name_filter(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if FLAGS_WITH_VALUE.contains(&arg.as_str()) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return Some(arg);
+        }
+    }
+    None
 }
 
 async fn run_all(filter: Option<&str>) -> usize {
@@ -457,6 +502,7 @@ async fn run_all(filter: Option<&str>) -> usize {
         a_server_and_what_it_left_behind_die_when_it_is_dropped,
         a_server_dies_when_codeforme_dies,
         the_landlock_fallback_and_the_refusal_are_visible,
+        libtest_flags_are_not_test_names,
     ];
     let namespaces = match codeforme_sandbox::launch::probe(&helper) {
         Ok(()) => true,
@@ -471,13 +517,22 @@ async fn run_all(filter: Option<&str>) -> usize {
         if filter.is_some_and(|f| !name.contains(f)) {
             continue;
         }
-        // the fallback test is about the absence of the namespace backend
-        if !namespaces && !name.contains("landlock_fallback") {
+        if !namespaces && !NO_NAMESPACE_TESTS.iter().any(|t| name.contains(t)) {
             continue;
         }
         ran += 1;
         let start = Instant::now();
-        match tokio::spawn(test(helper.clone())).await {
+        let mut handle = tokio::spawn(test(helper.clone()));
+        let outcome = match tokio::time::timeout(TEST_TIMEOUT, &mut handle).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                handle.abort();
+                failed += 1;
+                println!("test {name} ... FAILED\ntimed out after {TEST_TIMEOUT:?}");
+                continue;
+            }
+        };
+        match outcome {
             Ok(()) => println!("test {name} ... ok ({:?})", start.elapsed()),
             Err(e) => {
                 failed += 1;
@@ -494,5 +549,9 @@ async fn run_all(filter: Option<&str>) -> usize {
         }
     }
     println!("\ntests run: {ran}, failed: {failed}");
+    if ran == 0 && namespaces {
+        println!("FAILED: no test matches {filter:?}");
+        failed += 1;
+    }
     failed
 }
