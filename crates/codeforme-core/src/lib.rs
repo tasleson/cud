@@ -9,6 +9,7 @@ mod patch;
 mod provider;
 mod text;
 mod tool;
+mod untrusted;
 
 pub use agent::{
     Agent, AgentConfig, AgentError, AgentEvent, CHARS_PER_TOKEN, CompactError, CompactionSink,
@@ -34,3 +35,4 @@ pub use tool::{
     AllowAllGate, AllowAllPaths, PathFilter, Tool, ToolContext, ToolError, ToolGate, ToolOutput,
     ToolRegistry,
 };
+pub use untrusted::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, fence_untrusted, neutralise_close};
