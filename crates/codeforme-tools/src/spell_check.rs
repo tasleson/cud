@@ -101,7 +101,8 @@ fn load_config(root: &Path, vis: &Visibility) -> (Option<&'static str>, Config, 
         {
             continue;
         }
-        if vis.hide_rel(name) {
+        // the link's name and the file it leads to must both be readable
+        if vis.hide_rel(name) || vis.hide(&real) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&real) else {
@@ -559,6 +560,23 @@ mod tests {
         f.deny(&["typos.toml"]);
         let out = run(&f, json!({})).await.unwrap();
         assert!(out.contains("1 misspelling found"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_config_link_to_a_denied_file_is_not_read() {
+        let r = recieve();
+        let mut f = Fixture::new(&[
+            ("a.txt", &format!("{r}\n")),
+            (
+                "secret/real.toml",
+                "[default]\nextend-ignore-words-re = [\".*\"]\n",
+            ),
+        ]);
+        f.symlink("secret/real.toml", "typos.toml");
+        f.deny(&["secret/**"]);
+        let out = run(&f, json!({})).await.unwrap();
+        assert!(out.contains("1 misspelling found"), "{out}");
+        assert!(!out.contains("config:"), "{out}");
     }
 
     #[test]
