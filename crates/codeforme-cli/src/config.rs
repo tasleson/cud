@@ -85,6 +85,12 @@ pub struct Config {
     /// Size of the sandbox's private `/tmp`, a tmpfs size such as `"512m"` or `"2G"`
     /// (default 1G). It counts against memory as it fills; there is no other memory limit.
     pub sandbox_tmp_size: Option<String>,
+    /// Paths to keep visible to the sandboxed shell although they are, or lie inside, one of
+    /// the hidden paths (for example a podman socket a build needs:
+    /// `"/run/user/1000/podman/podman.sock"`). `~/` is the home directory. Whatever is
+    /// exposed is reachable from the shell, so expose only what it must use.
+    #[serde(default)]
+    pub sandbox_expose_paths: Vec<PathBuf>,
     /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
     /// pylsp, typescript-language-server, gopls, clangd) and new ones.
     #[serde(default)]
@@ -124,6 +130,29 @@ pub const BUILTIN_HIDDEN_IN_HOME: &[&str] = &[
     ".password-store",
 ];
 
+/// Host services reachable through unix sockets that the namespace sandbox hides: the
+/// container engines and libvirt (each can start a privileged container or VM that mounts
+/// anything), the manager of systemd (`systemd-run` starts units outside the sandbox) and the
+/// system D-Bus (polkit, systemd, NetworkManager and the like are all reached through it).
+/// The user's runtime directory, which holds the session bus and the agents' sockets, is
+/// hidden too (see [`runtime_dir`]).
+pub const BUILTIN_HIDDEN_RUNTIME: &[&str] = &[
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman",
+    "/run/libvirt",
+    "/run/systemd/private",
+    "/run/dbus/system_bus_socket",
+];
+
+/// The user's runtime directory: `$XDG_RUNTIME_DIR` if it is set to an absolute path, else
+/// the place systemd makes it, `/run/user/<uid>`.
+fn runtime_dir(env: Option<std::ffi::OsString>, uid: u32) -> PathBuf {
+    env.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
+}
+
 /// `~` and `~/x` are the home directory; anything else is returned as it is.
 fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
     match (path.strip_prefix("~"), home) {
@@ -140,7 +169,15 @@ impl Config {
 
     /// The settings of the namespace backend, checked.
     pub fn sandbox_tuning(&self) -> Result<SandboxTuning> {
-        let mut tuning = SandboxTuning::default();
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let mut tuning = SandboxTuning {
+            expose_paths: self
+                .sandbox_expose_paths
+                .iter()
+                .map(|p| expand_home(p, home.as_deref()))
+                .collect(),
+            ..SandboxTuning::default()
+        };
         if let Some(size) = &self.sandbox_tmp_size {
             tuning.tmp_size = parse_tmp_size(size)
                 .map_err(anyhow::Error::msg)
@@ -149,11 +186,12 @@ impl Config {
         Ok(tuning)
     }
 
-    /// Every path the namespace sandbox hides, resolved now (at start-up, before the model
-    /// can change anything): the built-in credential directories of the home directory,
-    /// the configured ones, and the directories of codeforme itself that hold its settings
-    /// and sessions. A path that does not exist is left out; one that is a symbolic link is
-    /// replaced by what it points to, so the real directory is the one hidden.
+    /// Every path the namespace sandbox is to hide: the built-in credential directories of
+    /// the home directory, the host sockets of [`BUILTIN_HIDDEN_RUNTIME`], the user's
+    /// runtime directory (taken from the environment now, at start-up, before the model can
+    /// change anything), the configured ones, and the directories of codeforme itself that
+    /// hold its settings and sessions. Which of them exist is decided for every command
+    /// (see `SandboxConfig::hide_paths`).
     pub fn sandbox_hide_paths(&self) -> Vec<PathBuf> {
         let dirs = ProjectDirs::from("", "", "codeforme");
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
@@ -161,6 +199,10 @@ impl Config {
             .iter()
             .flat_map(|h| BUILTIN_HIDDEN_IN_HOME.iter().map(|p| h.join(p)))
             .collect();
+        wanted.extend(BUILTIN_HIDDEN_RUNTIME.iter().map(PathBuf::from));
+        // SAFETY: getuid has no failure mode and no arguments.
+        let uid = unsafe { libc::getuid() };
+        wanted.push(runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"), uid));
         wanted.extend(
             self.sandbox_hide_paths
                 .iter()
@@ -170,15 +212,7 @@ impl Config {
             wanted.extend([d.config_dir().to_path_buf(), d.data_dir().to_path_buf()]);
             wanted.extend(d.state_dir().map(Path::to_path_buf));
         }
-        let mut out: Vec<PathBuf> = Vec::new();
-        for p in wanted {
-            if let Ok(real) = p.canonicalize()
-                && !out.contains(&real)
-            {
-                out.push(real);
-            }
-        }
-        out
+        wanted
     }
 
     /// The environment variables the configured providers read their API keys from.
@@ -504,42 +538,58 @@ cache_read = 0.0
 
     #[test]
     fn hidden_paths_are_the_builtin_ones_plus_the_configured_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
-        std::fs::write(home.join(".netrc"), "x").unwrap();
-        std::fs::create_dir_all(home.join("extra/secrets")).unwrap();
-        let real = home.join("real-aws");
-        std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, home.join(".aws")).unwrap();
-        let c = Config::parse(&format!(
-            "sandbox_hide_paths = [\"~/extra/secrets\", \"{}\", \"~/missing\"]",
-            home.join(".ssh").display()
-        ))
+        let home = Path::new("/home/u");
+        let c = Config::parse(
+            "sandbox_hide_paths = [\"~/extra/secrets\", \"/srv/x\"]\n\
+             sandbox_expose_paths = [\"~/.config/gh/hosts.yml\", \"/run/user/1000/podman/podman.sock\"]",
+        )
         .unwrap();
-        let paths = with_home(&home, || c.sandbox_hide_paths());
+        let paths = with_home(home, || c.sandbox_hide_paths());
         for want in [
-            home.join(".ssh"),
-            home.join(".config/gcloud"),
-            home.join(".netrc"),
-            home.join("extra/secrets"),
-            // a link is replaced by what it points to
-            real.clone(),
+            "/home/u/.ssh",
+            "/home/u/.config/gcloud",
+            "/home/u/.netrc",
+            "/home/u/extra/secrets",
+            "/srv/x",
+            "/run/docker.sock",
+            "/var/run/docker.sock",
+            "/run/podman",
+            "/run/libvirt",
+            "/run/systemd/private",
+            "/run/dbus/system_bus_socket",
         ] {
             assert!(
-                paths.contains(&want),
-                "{} missing from {paths:?}",
-                want.display()
+                paths.contains(&PathBuf::from(want)),
+                "{want} missing from {paths:?}"
             );
         }
-        // missing paths are skipped, and a path named twice is hidden once
-        assert!(
-            !paths
-                .iter()
-                .any(|p| p.ends_with("missing") || p.ends_with(".gnupg"))
+        // nothing is resolved here: that happens for every command
+        assert!(paths.contains(&PathBuf::from("/home/u/.gnupg")));
+        let tuning = with_home(home, || c.sandbox_tuning().unwrap());
+        assert_eq!(
+            tuning.expose_paths,
+            [
+                PathBuf::from("/home/u/.config/gh/hosts.yml"),
+                PathBuf::from("/run/user/1000/podman/podman.sock")
+            ]
         );
-        assert_eq!(paths.iter().filter(|p| **p == home.join(".ssh")).count(), 1);
+    }
+
+    #[test]
+    fn the_runtime_directory_comes_from_the_environment_or_the_uid() {
+        use std::ffi::OsString;
+        assert_eq!(
+            runtime_dir(Some(OsString::from("/run/user/7")), 1000),
+            Path::new("/run/user/7")
+        );
+        for unusable in [None, Some(OsString::new()), Some(OsString::from("rel/dir"))] {
+            assert_eq!(runtime_dir(unusable, 1000), Path::new("/run/user/1000"));
+        }
+        // the one of this process is among the hidden paths
+        let want = runtime_dir(std::env::var_os("XDG_RUNTIME_DIR"), unsafe {
+            libc::getuid()
+        });
+        assert!(Config::default().sandbox_hide_paths().contains(&want));
     }
 
     /// Run `f` with `$HOME` pointing at `home`.

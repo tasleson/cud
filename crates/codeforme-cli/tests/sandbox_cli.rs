@@ -62,6 +62,7 @@ impl Rig {
         // they must exist to be made writable for a run inside a sandbox
         std::fs::create_dir_all(home.join("data")).unwrap();
         std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::create_dir_all(home.join("run")).unwrap();
         Rig {
             _dir: dir,
             home,
@@ -103,6 +104,8 @@ impl Rig {
             cmd.env(var, self.home.join(sub));
         }
         cmd.env("HOME", &self.home);
+        // the session bus, agents and the like live here on a real system
+        cmd.env("XDG_RUNTIME_DIR", self.home.join("run"));
     }
 
     fn run(&self, commands: &[(&str, Option<u64>)], extra: &[&str]) -> (Output, Duration) {
@@ -266,6 +269,48 @@ fn configured_hidden_paths_are_hidden_too() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let results = rig.tool_results();
     assert!(results.contains("stdout:\n0\nno-key\n"), "{results}");
+}
+
+#[test]
+fn the_runtime_directory_is_hidden_and_an_exposed_socket_inside_it_is_not() {
+    require_namespaces!();
+    if !std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("python3").exists()))
+    {
+        eprintln!("SKIP: python3 is not installed");
+        return;
+    }
+    let rig = Rig::new("");
+    let run = rig.home.join("run");
+    std::fs::write(
+        rig.home.join("config/codeforme/config.toml"),
+        format!(
+            "sandbox_expose_paths = [\"{}\"]",
+            run.join("agent.sock").display()
+        ),
+    )
+    .unwrap();
+    let _bus = std::os::unix::net::UnixListener::bind(run.join("bus")).unwrap();
+    let _agent = std::os::unix::net::UnixListener::bind(run.join("agent.sock")).unwrap();
+    let connect = |name: &str| {
+        format!(
+            "python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' {} 2>/dev/null && echo {name}-connected || echo {name}-refused",
+            run.join(name).display()
+        )
+    };
+    let script = format!(
+        "{}; {}; ls -A {}",
+        connect("bus"),
+        connect("agent.sock"),
+        run.display()
+    );
+    let (out, _) = rig.run(&[(&script, None)], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let results = rig.tool_results();
+    assert!(
+        results.contains("stdout:\nbus-refused\nagent.sock-connected\nagent.sock\n"),
+        "{results}"
+    );
 }
 
 /// Run `codeforme` itself inside the sandbox with Landlock on: there a nested user namespace

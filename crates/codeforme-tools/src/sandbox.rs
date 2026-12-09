@@ -39,12 +39,16 @@ pub struct SandboxTuning {
     /// Size of the private `/tmp` (a tmpfs size such as `1G`); see
     /// [`codeforme_sandbox::spec::parse_tmp_size`].
     pub tmp_size: String,
+    /// Paths to keep visible although they are, or lie below, a hidden path (for example a
+    /// podman socket a build needs). Unresolved: they are resolved for every command.
+    pub expose_paths: Vec<PathBuf>,
 }
 
 impl Default for SandboxTuning {
     fn default() -> SandboxTuning {
         SandboxTuning {
             tmp_size: codeforme_sandbox::spec::DEFAULT_TMP_SIZE.to_string(),
+            expose_paths: Vec::new(),
         }
     }
 }
@@ -64,7 +68,9 @@ pub struct SandboxConfig {
     /// False gives commands an empty network namespace with only loopback.
     pub network: bool,
     /// Paths the namespace backend hides, on top of nothing: the caller supplies the whole
-    /// list (the built-in secret directories and the configured ones).
+    /// list (the built-in secret directories and the configured ones). Not resolved: which
+    /// of them exist, and where a symbolic link leads, is decided for every command, so a
+    /// directory made later in the session is hidden from then on.
     pub hide_paths: Vec<PathBuf>,
     pub tuning: SandboxTuning,
 }
@@ -88,9 +94,38 @@ impl Default for SandboxConfig {
 pub struct NamespacePlan {
     pub helper: Helper,
     pub write_paths: Vec<PathBuf>,
+    /// Resolved for this command, see [`resolve_hide_and_expose`].
     pub hide_paths: Vec<PathBuf>,
+    pub expose_paths: Vec<PathBuf>,
     pub network: bool,
     pub tmp_size: String,
+}
+
+/// Turn the wanted paths into the ones that exist now. A symbolic link is replaced by what
+/// it points to, so the real path is the one that is hidden (the sandbox never follows a
+/// link). A path that is exposed is not hidden, and neither is anything below an exposed
+/// directory; an exposed path inside a hidden one is left for the sandbox to bind back.
+pub(crate) fn resolve_hide_and_expose(
+    hide: &[PathBuf],
+    expose: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn existing(wanted: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in wanted {
+            if let Ok(real) = p.canonicalize()
+                && !out.contains(&real)
+            {
+                out.push(real);
+            }
+        }
+        out
+    }
+    let expose = existing(expose);
+    let hide = existing(hide)
+        .into_iter()
+        .filter(|h| !expose.iter().any(|e| h.starts_with(e)))
+        .collect();
+    (hide, expose)
 }
 
 /// A sandbox ready to be applied to a child process.
@@ -127,10 +162,13 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         "this build has no helper to start the namespace sandbox with".to_string()
     })?;
     namespace_probe(helper)?;
+    let (hide_paths, expose_paths) =
+        resolve_hide_and_expose(&config.hide_paths, &config.tuning.expose_paths);
     Ok(NamespacePlan {
         helper: helper.clone(),
         write_paths: config.extra_write_paths.clone(),
-        hide_paths: config.hide_paths.clone(),
+        hide_paths,
+        expose_paths,
         network: config.network,
         tmp_size: config.tuning.tmp_size.clone(),
     })
@@ -258,6 +296,47 @@ mod tests {
 
     /// A program that exists but is not a helper: it ends with status 1.
     const NOT_A_HELPER: &str = "/bin/false";
+
+    #[test]
+    fn hidden_paths_are_resolved_when_asked_and_exposed_ones_stay_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (a, b, run, sock) = (
+            root.join("a"),
+            root.join("b"),
+            root.join("run"),
+            root.join("run/s.sock"),
+        );
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(&sock, "").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let hide = vec![
+            a.clone(),
+            link.clone(), // the same directory by another name
+            b.clone(),    // does not exist yet
+            run.clone(),
+            sock.clone(),
+        ];
+        let (hidden, exposed) = resolve_hide_and_expose(&hide, &[]);
+        assert_eq!(hidden, [a.clone(), run.clone(), sock.clone()]);
+        assert!(exposed.is_empty());
+        // made later in the session: hidden from then on
+        std::fs::create_dir(&b).unwrap();
+        let (hidden, _) = resolve_hide_and_expose(&hide, &[]);
+        assert_eq!(hidden, [a.clone(), b.clone(), run.clone(), sock.clone()]);
+        // an exposed socket inside a hidden directory is kept for the sandbox to bind back;
+        // an exposed path that is itself hidden, or holds hidden ones, is not hidden
+        let (hidden, exposed) = resolve_hide_and_expose(&hide, &[sock.clone(), root.join("nope")]);
+        assert_eq!(exposed, std::slice::from_ref(&sock));
+        assert!(
+            hidden.contains(&run) && !hidden.contains(&sock),
+            "{hidden:?}"
+        );
+        let (hidden, _) = resolve_hide_and_expose(&hide, std::slice::from_ref(&run));
+        assert_eq!(hidden, [a, root.join("b")]);
+    }
 
     #[test]
     fn modes_are_parsed_from_their_config_names() {

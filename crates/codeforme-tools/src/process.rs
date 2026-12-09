@@ -441,6 +441,11 @@ fn spawn_namespace(
         .into_iter()
         .map(|p| p.into())
         .collect();
+    request.expose_paths = plan
+        .expose_paths
+        .iter()
+        .map(|p| p.as_path().into())
+        .collect();
     request.network = plan.network;
     request.tmp_size = plan.tmp_size.clone();
     let launched = launch(&plan.helper, &request)?;
@@ -612,6 +617,7 @@ mod tests {
                 "/home/u".into(),
             ],
             network: true,
+            expose_paths: vec![],
             tmp_size: "1G".into(),
         };
         let ws = Path::new("/home/u/.config/proj");
