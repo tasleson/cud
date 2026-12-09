@@ -8,8 +8,9 @@
 //! `/tmp` and the network, and a kernel without it runs commands unsandboxed.
 //!
 //! Neither is a defence against a determined attacker who can also use what is allowed:
-//! the workspace itself, the network (unless switched off), unix sockets reachable from the
-//! read-only host view (an ssh-agent, the session bus) and `sandbox_write_paths`.
+//! the workspace itself, the network (unless switched off), the unix sockets of the host
+//! that are not hidden (the session bus and agents are, other services are not) and
+//! `sandbox_write_paths`.
 
 use codeforme_sandbox::confine;
 use codeforme_sandbox::launch::Helper;
