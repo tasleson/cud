@@ -352,6 +352,7 @@ dependencies = [
  "codeforme-core",
  "codeforme-perm",
  "codeforme-providers",
+ "codeforme-sandbox",
  "codeforme-tools",
  "codeforme-tui",
  "codeforme-usage",

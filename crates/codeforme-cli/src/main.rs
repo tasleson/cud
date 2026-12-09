@@ -252,8 +252,23 @@ fn effective_command(command: Option<Command>) -> Result<Command, ExitCode> {
     }
 }
 
+/// The shell sandbox starts a copy of this binary as its helper (see `codeforme-sandbox`).
+/// The helper must be single-threaded when it creates its namespaces, so this check comes
+/// before clap and before the multi-threaded runtime is built.
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|a| a == codeforme_sandbox::HELPER_ARG)
+    {
+        let code = codeforme_sandbox::helper_main();
+        return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     let command = match effective_command(cli.command) {
         Ok(c) => c,

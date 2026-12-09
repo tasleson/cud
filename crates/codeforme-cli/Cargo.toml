@@ -19,6 +19,7 @@ test-support = []
 codeforme-core.workspace = true
 codeforme-perm.workspace = true
 codeforme-providers.workspace = true
+codeforme-sandbox.workspace = true
 codeforme-tools.workspace = true
 codeforme-tui.workspace = true
 codeforme-usage.workspace = true
