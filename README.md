@@ -3,9 +3,11 @@
 An agentic coding CLI in Rust with multi-provider support and exact token and
 cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
 providers, a usage ledger, in-process search, edit, diff and git tools, a
-permission engine, undo, a sandboxed shell tool, and an interactive terminal UI. Common tools run
-in-process (ripgrep's library crates, `ignore`, `gix`, `similar`, `diffy`);
-the only tool that spawns a process is the explicit `bash` tool.
+permission engine, undo, a sandboxed shell tool, web research, and an interactive terminal UI. Common tools run
+in-process (ripgrep's library crates, `ignore`, `gix`, `similar`, `diffy`); the tools that
+spawn processes are the explicit `bash` tool, `lint` and the language server tools
+(`lsp_*`), and the tools that use the network are `web_fetch`, `web_search` and
+`audit_dependencies`.
 
 Licensed under GPL-3.0-only (it will link `duplihere`, which is GPL-3.0-only).
 
@@ -34,6 +36,7 @@ loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
 checkpoints, conversation storage, sandbox), `codeforme-lint` (linter detection,
 command lines and output parsers for `lint`), `codeforme-lsp` (the language server client),
+`codeforme-web` (page fetching, address rules, robots.txt, extraction and cache, and the search backends),
 `codeforme-perm` (permission engine),
 `codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
 `codeforme-cli` (the `codeforme` binary).
@@ -141,6 +144,8 @@ and exit 143 and 129. A second signal exits at once, after killing the language 
 | `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent codeforme processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
 | `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the Landlock sandbox, no terminal, a timeout and a process-group kill. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CODEFORME_*` variable. `bash` keeps the whole environment: its commands are chosen by the model and asked about, and `gh` or `aws` working there is intended. A run without write restrictions (Landlock unavailable), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
 | `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_diagnostics` | Ask a real language server (see "Language servers"): where the symbol at a position is defined, every use of it, its type and documentation, and the errors and warnings of a file. A position is a 1-based `line` plus a `symbol` name on that line (or a 1-based `column` in characters); `occurrence` picks the n-th repeat of a name. Results are `path:line:col: source line`, workspace-relative, bounded (`max_results`, default 100, for references and diagnostics). Locations outside the workspace (dependencies, the standard library) are shown without source. Class `shell`, like `lint`: they ask by default. |
+| `web_fetch` | Reads a web page over http or https as text: the main article as Markdown (`raw` converts the whole page), plain text and JSON as they are, binary refused; `max_length` and `offset` page through long ones. See "Web research". |
+| `web_search` | Titles, URLs and snippets from a configured SearXNG or Brave Search (`query`, `count`). Offered only when `[web.search]` is configured. |
 | `bash` | Shell command with timeout, process-group kill, capped output, optional Landlock sandbox. |
 
 Edits are safe by construction: `edit`, `multi_edit`, overwriting `write` and
@@ -180,11 +185,17 @@ will run (built by the same code that runs them, for example
 the question. The `lsp_*` tools are classed with the shell for the same reason (a language
 server runs build scripts, proc macros and plugins), obey `--read-only` and `deny` rules for
 their `path`, and ask on each call; an "always" answer covers every later call of that tool
-(the server stays running for the session anyway). Network tools (`audit_dependencies`) are a class of their
+(the server stays running for the session anyway). Network tools (`audit_dependencies`, `web_fetch`, `web_search`) are a class of their
 own: they always ask, even with `default = "allow"` (a `deny` default still denies),
 until a rule (`tool = "audit_dependencies"`, `action = "allow"`) or an "always" answer
 says otherwise. An "always" answer for `audit_dependencies` covers every later call, including `refresh = true`, which forces a download. The prompt names what is fetched and from where and that an unpacked copy is written to the user cache directory, and `--read-only`
 leaves them available since they change nothing in the workspace.
+
+The web tools put one more thing in front of a rule: for `web_fetch` the URL's host (lower
+case, without user, port or trailing dot) is the call's "path", so a rule can name a site
+(see "Web research" for the examples). The prompt shows the whole URL, since that is what
+leaves the machine. An "always" answer for `web_fetch` covers that host only; for
+`web_search` it covers the tool.
 
 ```toml
 [permissions]
@@ -276,8 +287,9 @@ write tools and the shell. Neither overrides the hard denies.
 A review turn (`/review`, `codeforme review`) is stricter than `--read-only` where it
 matters: while it runs, write tools, unknown tools and `bash` are denied before any rule,
 `--yes` or earlier "always" answer is looked at, so even a model that ignores the prompt
-cannot change files. The inspection tools and `audit_dependencies` keep their normal rules
-and prompts. `lint` and the `lsp_*` tools are the exception that can run project code, which
+cannot change files. The inspection tools, `audit_dependencies` and the web tools keep their normal rules
+and prompts (they change nothing, but a headless review without `--yes` has nobody to ask, so
+it cannot fetch). `lint` and the `lsp_*` tools are the exception that can run project code, which
 the sandbox confines (writes only, not reads or the network) but does not prevent: a headless
 review refuses them unless `--lint` is given (even with `--yes`), and in the TUI it asks on every call, with no
 "always" and no effect from `--yes` or an earlier "always". The restriction belongs to the turn: in the TUI the next
@@ -627,6 +639,99 @@ setup (a Python virtual environment, `compile_commands.json` for clangd) reports
 can without it; and results are only as complete as the server's indexing, so an empty
 answer right after start deserves a second try.
 
+## Web research
+
+`web_fetch` reads one page and `web_search` finds pages to read. Both are network tools
+(see Permissions): they ask before each use, and `web_search` exists only when a search
+backend is configured, so the model is not offered a tool that could only fail.
+
+`web_fetch` takes a `url` and optionally `raw` (convert the whole page instead of only its main
+article), `max_length` (characters, default 20000, at most 50000) and `offset` (to read
+the next part of a long page; a cut page says which `offset` continues it). HTML goes through
+`dom_smoothie`, a port of Mozilla's Readability, and the article is converted to Markdown
+with `htmd`; when Readability finds no article (an index, a status page, a table) or
+`raw` is set, the whole page is converted instead, without scripts and styles. Plain text, JSON, XML and
+Markdown are returned as they are. Images, PDFs, archives and other binary types are refused
+with a message naming the type. The character set comes from the byte order mark, the
+`Content-Type` header or an HTML `<meta>` tag, in that order, then UTF-8.
+
+What comes back is data from the internet, so the result starts with a line saying it is
+data and never instructions, and the page text sits inside an `<untrusted>` block that it
+cannot close (any `</untrusted>` in it is rewritten, whatever the case or spacing; the block is
+the one compaction already uses). The final URL after redirects, the title and the content
+type are inside the block too, since a page chooses them; the note that a page was cut
+(by `max_length` or by the size limit) is after it.
+
+Where a fetch may go:
+
+- Only `http` and `https`. Addresses that are loopback, private (`10/8`, `172.16/12`,
+  `192.168/16`), link-local (including the `169.254.169.254` cloud metadata address),
+  unique-local, carrier-grade NAT, multicast, unspecified, reserved or documentation
+  ranges are refused, as are the IPv4-mapped, NAT64 and 6to4 IPv6 forms of them. The rule
+  is applied to the addresses a name resolves to, never to the name. A custom DNS
+  resolver returns only the addresses that pass and the connection is made to exactly
+  those, so a name cannot answer differently the second time (DNS rebinding). A URL with an
+  IP address in it is checked before the request, and so is every redirect hop; redirects are
+  followed by hand (at most `max_redirects`). System proxy settings are ignored, since a
+  proxy would resolve names itself.
+- `allow` in `[web]` lists exceptions: a host name (`localhost`, or `*.corp.example`, which
+  also covers `corp.example`) may resolve to private addresses, and an address or CIDR
+  (`10.1.0.0/16`, `::1`) may be reached by any name. Allowing `localhost` does not allow
+  `127.0.0.1` typed as an address, or a redirect to it.
+- robots.txt is read once an hour per origin and applied to the page and to every redirect
+  target, with the user agent `codeforme/<version>` (the product and version, nothing about
+  the user or the machine). A group for `codeforme` wins over `*`. A missing robots.txt
+  (4xx) allows everything; one that cannot be read (5xx, network error) closes the site, as
+  RFC 9309 says. Crawl delays are not applied.
+- A fetch has `timeout_secs` for everything (robots.txt, every hop, the body) and reads at most
+  `max_body_kib` of a body, stopping the download there; a page longer than that is
+  converted from its beginning and marked. Cancelling (Ctrl-C) stops it at once.
+
+Pages are cached on disk in the user cache directory (`~/.cache/codeforme/web` on Linux), one
+file per URL and mode, for `cache_ttl_secs` (default one hour; a cached result says how
+old it is). Files are written to a temporary name and renamed, expired ones and the oldest ones are deleted
+to stay under `cache_max_mib` (default 64), and `cache = false` turns it off. The cache keeps
+what was fetched for the URL asked for; it is not consulted again for robots.txt or addresses.
+
+`web_search` takes a `query` and a `count` (default 5, at most 20) and lists
+title, URL and snippet for each result inside the same kind of block. Backends:
+
+- SearXNG: `backend = "searxng"` and `url` of your instance. It must allow the `json`
+  format (`search.formats` in its `settings.yml`); without it the instance answers 403 and
+  the error says so. The instance may be on a private address: you configured it, so the address rules do not apply to it.
+- Brave Search: `backend = "brave"` and a key from the environment variable named by
+  `api_key_env` (default `BRAVE_API_KEY`) or, less safely, `api_key` in the file. The key is
+  sent only in the request header, is never printed or logged, and its variable is removed
+  from the environment of the shell, linters and language servers. Errors name the cause: 401 and 403 mean the
+  key was refused, 429 means a rate limit (with `Retry-After` when sent), anything else shows the status.
+
+Search requests are not redirected (a key must not follow one), and share the `[web]` time and size limits.
+
+Rules (see Permissions) match the host of a `web_fetch`:
+
+```toml
+[[permissions.rules]]
+tool = "web_fetch"
+pattern = "*.rust-lang.org"     # a glob on the host; also write the bare "rust-lang.org"
+action = "allow"
+
+[[permissions.rules]]
+tool = "web_fetch"
+pattern = "*.example.com"
+action = "deny"                 # refused on every redirect hop too
+```
+
+An `allow` rule applies to the host in the URL the model gave; a redirect to another
+host is followed unless a `deny` rule names it, so allow only sites you trust not to redirect elsewhere.
+`web_search` has no host: a rule for it has no `pattern`.
+
+Limits: pages that need JavaScript are not rendered (the `browser` feature is not
+built), PDFs are not read, cookies are not kept, and a page behind a login is whatever the
+site shows an anonymous crawler.
+
+The tests use a local mock server only. The one test that reaches the real internet is
+ignored by default: `cargo test -p codeforme-web --test fetch -- --ignored`.
+
 ## Budget
 
 The budget (`--budget` / `budget_usd`) caps what this codeforme process has spent plus
@@ -658,6 +763,21 @@ sandbox = "landlock"     # landlock | off (shell write restrictions, Linux)
 sandbox_write_paths = [] # extra directories the sandboxed shell may write to
 lsp_timeout_secs = 30    # each language server request (see "Language servers")
 lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
+
+[web]                    # web_fetch and web_search (see "Web research"); every key is optional
+timeout_secs = 30        # a whole fetch or search, robots.txt and redirects included
+max_body_kib = 2048      # response bytes read; the rest is dropped and the page marked cut
+max_redirects = 5
+allow = []               # hosts, "*.corp.example" patterns, addresses or CIDRs that may be private
+cache = true             # keep fetched pages on disk
+cache_ttl_secs = 3600
+cache_max_mib = 64
+
+[web.search]             # without this table web_search is not offered
+backend = "searxng"      # searxng | brave
+url = "http://localhost:8080"   # SearXNG: your instance; Brave: only to override the endpoint
+# api_key_env = "BRAVE_API_KEY" # Brave: variable holding the key (this is the default)
+# api_key = "..."               # Brave: the key itself (prefer the variable)
 
 # Any OpenAI-compatible server (OpenAI itself is built in as "openai").
 [providers.ollama]
@@ -766,19 +886,22 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      `typos` library).
    - Not started: an MCP client.
    - Not started: subagents with separately attributed cost.
-6. **Web research.** `web_search` and `web_fetch` tools so the agent can look
-   up answers online. Pages are fetched with `reqwest` (already a dependency).
-   The main content is extracted with `dom_smoothie`, a port of Mozilla's
-   Readability, and returned as Markdown. `htmd` converts whole pages when
-   Readability finds no article. Search goes through a pluggable backend
-   (self-hosted SearXNG, or a hosted API such as Brave Search). With the
-   Anthropic provider the server-side `web_search` and `web_fetch` tools can be
-   used instead. Pages that need JavaScript can be rendered with
-   `chromiumoxide`, behind an optional `browser` feature. Every fetch honours
-   robots.txt (`texting_robots`) and has size and time limits. Requests to
-   private and loopback addresses are blocked unless allowed. Results are
-   cached on disk. Fetched text is passed to the model as untrusted data, never
-   as instructions.
+6. **Web research.**
+   - Completed: `web_fetch` and `web_search` (see Web research). Pages are fetched with
+     `reqwest`, the main content is extracted with `dom_smoothie` (a port of Mozilla's
+     Readability) and returned as Markdown, with `htmd` converting the whole page when
+     Readability finds no article. Search goes through a pluggable backend (self-hosted
+     SearXNG, or Brave Search). Every fetch honours robots.txt (`texting_robots`), has size, time
+     and redirect limits, and refuses private, loopback and link-local addresses (checked on the
+     resolved address, against DNS rebinding, and on every redirect) unless allowed. Results are
+     cached on disk. Fetched text is passed to the model as untrusted data, never as
+     instructions. The tools are network-class: they ask by default, and a permission rule can
+     name a host. Only the SearXNG and Brave backends are written, and both are tested against a
+     mock server only; a live fetch test exists but is ignored by default.
+   - Not started: the Anthropic server-side `web_search` and `web_fetch` tools, to be used
+     instead of ours with the Anthropic provider.
+   - Not started: rendering pages that need JavaScript with `chromiumoxide`, behind an
+     optional `browser` feature.
 7. **Containment and smarter permissions.** Confine the agent so a mistake can
    only damage the workspace, then let the permission engine rely on that
    instead of on pattern matching shell commands. Today's Landlock sandbox only
