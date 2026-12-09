@@ -3,6 +3,7 @@
 //! tried again for a while.
 
 use crate::LspError;
+use crate::fork_thread::ForkThread;
 use crate::launcher::{LaunchRequest, Launcher, Transport};
 use crate::server::{Server, SyncLimits, Timeouts};
 use crate::spec::{ServerSpec, find_root};
@@ -28,6 +29,9 @@ struct Slot {
     failed: Option<(Instant, LspError)>,
 }
 
+/// The name of the thread that starts the servers.
+const LAUNCHER_THREAD: &str = "codeforme-lsp-launcher";
+
 type Key = (String, PathBuf);
 
 /// A failed start's error as it is told again while the server is left alone.
@@ -42,11 +46,17 @@ fn remembered(error: &LspError, left: Duration) -> LspError {
     }
 }
 
+/// The servers it starts die with it: they are forked, with `PR_SET_PDEATHSIG`, by a thread
+/// of its own that lives exactly as long as the `Manager` does, and the kernel kills them
+/// when that thread ends. A server is only to be used while the `Manager` is alive.
 pub struct Manager {
     specs: Vec<Arc<ServerSpec>>,
     workspace: PathBuf,
     timeouts: Timeouts,
     launcher: Arc<dyn Launcher>,
+    /// Where every server is forked (see `Manager`): never a runtime worker, which the
+    /// runtime may retire while a server it started is still wanted.
+    forker: ForkThread,
     start_cooldown: Duration,
     limits: SyncLimits,
     slots: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Slot>>>>,
@@ -65,6 +75,7 @@ impl Manager {
             workspace,
             timeouts,
             launcher,
+            forker: ForkThread::new(LAUNCHER_THREAD),
             start_cooldown: START_RETRY_COOLDOWN,
             limits: SyncLimits::default(),
             slots: Mutex::default(),
@@ -190,17 +201,18 @@ impl Manager {
         }
     }
 
-    /// Launching may wait for a sandbox to be set up. It runs on this worker thread, which
-    /// the runtime replaces meanwhile, rather than on a `spawn_blocking` thread: a server
-    /// dies with the thread that started it (`PR_SET_PDEATHSIG`), and the runtime lets an
-    /// idle blocking thread go after a few seconds. A current-thread runtime has no other
-    /// worker to replace this one, and blocks.
-    fn launch_blocking(&self, request: &LaunchRequest<'_>) -> std::io::Result<Transport> {
-        let launch = || self.launcher.launch(request);
-        match tokio::runtime::Handle::current().runtime_flavor() {
-            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(launch),
-            _ => launch(),
-        }
+    /// Fork the server on the launcher thread and wait, on the runtime, until it is ready to
+    /// run. Nothing here blocks a runtime thread, so launches do not wait for one another
+    /// and a current-thread runtime keeps running.
+    async fn launch(
+        &self,
+        request: LaunchRequest,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<Transport> {
+        let launcher = self.launcher.clone();
+        let mut transport = self.forker.run(move || launcher.launch(&request)).await??;
+        transport.wait_ready(cancel).await?;
+        Ok(transport)
     }
 
     async fn start(
@@ -219,14 +231,13 @@ impl Manager {
             .locate(&spec.command, root)
             .unwrap_or_else(|| PathBuf::from(&spec.command));
         let request = LaunchRequest {
-            server: &spec.name,
-            program: &program,
-            args: &spec.args,
-            cwd: root,
-            env: &env,
-            cancel,
+            server: spec.name.clone(),
+            program,
+            args: spec.args.clone(),
+            cwd: root.to_path_buf(),
+            env,
         };
-        let launched = self.launch_blocking(&request);
+        let launched = self.launch(request, cancel).await;
         if cancel.is_cancelled() && launched.is_err() {
             return Err(LspError::Cancelled);
         }

@@ -11,7 +11,8 @@
 
 use codeforme_core::CancellationToken;
 use codeforme_lsp::fake::Options;
-use codeforme_lsp::{LaunchRequest, Launcher, Manager, Position, ServerEntry, Timeouts, Transport};
+use codeforme_lsp::{ForkThread, LaunchRequest, Launcher, Manager, Position, ServerEntry};
+use codeforme_lsp::{Timeouts, Transport};
 use codeforme_lsp::{merge_specs, path_to_uri};
 use codeforme_sandbox::launch::Helper;
 use codeforme_tools::{LspSandboxLauncher, SandboxConfig, SandboxMode};
@@ -126,30 +127,33 @@ impl World {
     }
 }
 
-fn request<'a>(
-    program: &'a Path,
-    args: &'a [String],
-    cwd: &'a Path,
-    env: &'a [(String, String)],
-) -> LaunchRequest<'a> {
-    // never fired here; leaked so the request can borrow it like the others
-    let cancel: &'static CancellationToken = Box::leak(Box::new(CancellationToken::new()));
+/// A request to run `/bin/sh` with `args`.
+fn request(args: &[String], cwd: &Path, env: &[(String, String)]) -> LaunchRequest {
     LaunchRequest {
-        server: "test",
-        program,
-        args,
-        cwd,
-        env,
-        cancel,
+        server: "test".into(),
+        program: "/bin/sh".into(),
+        args: args.to_vec(),
+        cwd: cwd.to_path_buf(),
+        env: env.to_vec(),
     }
+}
+
+/// Start the server and wait until it is ready to run, as the `Manager` does.
+async fn start(
+    launcher: &LspSandboxLauncher,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+) -> std::io::Result<Transport> {
+    let mut t = launcher.launch(&request(args, cwd, env))?;
+    t.wait_ready(&CancellationToken::new()).await?;
+    Ok(t)
 }
 
 /// Start `sh -c script` as a language server and read what it prints until it ends.
 async fn print(launcher: &LspSandboxLauncher, ws: &Path, script: &str) -> String {
     let args = ["-c".to_string(), script.to_string()];
-    let mut t = launcher
-        .launch(&request(Path::new("/bin/sh"), &args, ws, &[]))
-        .unwrap();
+    let mut t = start(launcher, &args, ws, &[]).await.unwrap();
     let mut out = String::new();
     t.reader.read_to_string(&mut out).await.unwrap();
     t.child.take().unwrap().wait().await.unwrap();
@@ -207,9 +211,7 @@ async fn a_server_sees_the_sandbox_a_command_would(helper: Helper) {
     // the server's own `env` may carry a credential; the process's does not reach it
     let env = [("OTHER_API_KEY".to_string(), "given".to_string())];
     let args = ["-c".to_string(), probe.clone()];
-    let mut t = launcher
-        .launch(&request(Path::new("/bin/sh"), &args, &w.ws, &env))
-        .unwrap();
+    let mut t = start(&launcher, &args, &w.ws, &env).await.unwrap();
     let mut out = String::new();
     t.reader.read_to_string(&mut out).await.unwrap();
     t.child.take().unwrap().wait().await.unwrap();
@@ -242,9 +244,7 @@ async fn a_server_keeps_its_stdin_and_stdout(helper: Helper) {
         "-c".to_string(),
         "while read -r line; do echo \"got $line\"; done".to_string(),
     ];
-    let mut t: Transport = launcher
-        .launch(&request(Path::new("/bin/sh"), &args, &w.ws, &[]))
-        .unwrap();
+    let mut t = start(&launcher, &args, &w.ws, &[]).await.unwrap();
     let mut lines = BufReader::new(t.reader).lines();
     for word in ["one", "two", "three"] {
         t.writer
@@ -267,8 +267,8 @@ async fn a_failed_set_up_is_an_error_that_says_why(helper: Helper) {
     std::os::unix::fs::symlink(&w.ws, &link).unwrap();
     let launcher = LspSandboxLauncher::new(namespace_config(&helper, vec![]), link.clone());
     let args = ["-c".to_string(), "echo ran".to_string()];
-    let err = launcher
-        .launch(&request(Path::new("/bin/sh"), &args, &link, &[]))
+    let err = start(&launcher, &args, &link, &[])
+        .await
         .err()
         .expect("the set-up must fail");
     let msg = err.to_string();
@@ -306,6 +306,116 @@ async fn the_fake_language_server_answers_through_the_namespace(helper: Helper) 
     assert_eq!(defs.len(), 1, "{defs:?}");
     assert_eq!(synced.uri, path_to_uri(&file));
     manager.shutdown(Duration::from_secs(2)).await;
+}
+
+/// Idle runtime threads are retired after this long (the default is ten seconds).
+const SHORT_KEEP_ALIVE: Duration = Duration::from_millis(100);
+/// How long what is started has to outlive the first retirements of runtime threads.
+const CHURN_FOR: Duration = Duration::from_millis(1500);
+
+/// Run `f` on a runtime that retires idle threads quickly, from a thread of its own, while
+/// tasks make the runtime hand cores over and spawn and retire threads in turn: what a
+/// ten-second keep-alive does too, in ten seconds. The churn is `block_in_place` and
+/// `spawn_blocking` work on both workers, as a tool or a dependency might do at any time.
+async fn on_churning_runtime<F>(f: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_keep_alive(SHORT_KEEP_ALIVE)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let churn = tokio::spawn(async {
+                let until = Instant::now() + CHURN_FOR;
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..6 {
+                    tasks.spawn(async move {
+                        while Instant::now() < until {
+                            tokio::task::block_in_place(|| {
+                                std::thread::sleep(Duration::from_millis(15))
+                            });
+                            tokio::task::spawn_blocking(|| {
+                                std::thread::sleep(Duration::from_millis(15))
+                            })
+                            .await
+                            .unwrap();
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
+            });
+            let result = tokio::spawn(f).await;
+            churn.await.unwrap();
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+    });
+    rx.await
+        .expect("the churning runtime ended")
+        .expect("the test body panicked");
+}
+
+async fn a_server_outlives_the_runtime_threads_that_came_and_went(helper: Helper) {
+    let w = World::new();
+    let file = w.ws.join("a.rs");
+    std::fs::write(&file, "fn foo() {}\nfoo();\n").unwrap();
+    let launcher = LspSandboxLauncher::new(namespace_config(&helper, vec![]), w.ws.clone());
+    let entry = ServerEntry {
+        command: Some(this_exe().to_string_lossy().into_owned()),
+        args: Some(vec![FAKE_SERVER_ARG.into()]),
+        extensions: Some(vec!["rs".into()]),
+        ..ServerEntry::default()
+    };
+    let specs = merge_specs(&BTreeMap::from([("fake".to_string(), entry)])).unwrap();
+    let manager = Manager::new(specs, w.ws.clone(), Timeouts::default(), Arc::new(launcher));
+    on_churning_runtime(async move {
+        let cancel = CancellationToken::new();
+        // let the churn get going first, so the start lands on a thread that has seen it
+        tokio::time::sleep(SHORT_KEEP_ALIVE).await;
+        let server = manager.server_for(&file, &cancel).await.unwrap();
+        // outlast the keep-alive many times over, with the threads changing all the while
+        tokio::time::sleep(CHURN_FOR + 4 * SHORT_KEEP_ALIVE).await;
+        assert!(server.is_alive(), "the server died with a runtime thread");
+        let synced = server.sync(&file).await.unwrap();
+        let defs = server
+            .definition(&synced.uri, Position::new(1, 1), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(defs.len(), 1, "{defs:?}");
+        manager.shutdown(Duration::from_secs(2)).await;
+    })
+    .await;
+}
+
+async fn a_command_outlives_the_runtime_threads_that_came_and_went(helper: Helper) {
+    use codeforme_core::{Tool, ToolContext};
+    let w = World::new();
+    let bash = codeforme_tools::Bash::new(
+        codeforme_tools::ToolEnv::detached(),
+        namespace_config(&helper, vec![]),
+    );
+    let ws = w.ws.clone();
+    on_churning_runtime(async move {
+        let script = format!("sleep {}; echo finished", CHURN_FOR.as_secs_f32() + 0.5);
+        let out = bash
+            .call(
+                serde_json::json!({"command": script}),
+                &ToolContext::new(ws),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("finished"),
+            "the command was killed: {}",
+            out.content
+        );
+    })
+    .await;
 }
 
 /// Start the program as the only server of a manager and return what the failure says.
@@ -422,9 +532,7 @@ async fn a_server_and_what_it_left_behind_die_when_it_is_dropped(helper: Helper)
     let t = {
         let script = escaper_script("exec cat");
         let args = ["-c".to_string(), script];
-        launcher
-            .launch(&request(Path::new("/bin/sh"), &args, &w.ws, &[]))
-            .unwrap()
+        start(&launcher, &args, &w.ws, &[]).await.unwrap()
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(host_has_process_with(&escaper_marker()), "it is running");
@@ -472,21 +580,16 @@ async fn owner(ws: &Path) {
     let helper = Helper::current_exe().unwrap();
     let launcher = LspSandboxLauncher::new(namespace_config(&helper, vec![]), ws.to_path_buf());
     let args = ["-c".to_string(), escaper_script("exec cat")];
-    // from a worker thread that lives as long as the process, as codeforme does
-    let started = tokio::spawn(async move {
-        let t = launcher
-            .launch(&request(
-                Path::new("/bin/sh"),
-                &args,
-                &PathBuf::from("/"),
-                &[],
-            ))
-            .unwrap();
-        // keep the pipes (and with them the server's stdin) open
-        std::mem::forget(t);
-    })
-    .await;
-    started.unwrap();
+    // from a thread that lives as long as the process, as the `Manager` does
+    static FORK: ForkThread = ForkThread::new("test-launcher");
+    let mut t = FORK
+        .run(move || launcher.launch(&request(&args, Path::new("/"), &[])))
+        .await
+        .unwrap()
+        .unwrap();
+    t.wait_ready(&CancellationToken::new()).await.unwrap();
+    // keep the pipes (and with them the server's stdin) open
+    std::mem::forget(t);
     tokio::time::sleep(Duration::from_millis(300)).await;
     println!("{READY}");
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -515,8 +618,8 @@ async fn the_landlock_fallback_and_the_refusal_are_visible(_: Helper) {
     };
     let launcher = LspSandboxLauncher::new(strict, w.ws.clone());
     let args = ["-c".to_string(), "echo ran".to_string()];
-    let err = launcher
-        .launch(&request(Path::new("/bin/sh"), &args, &w.ws, &[]))
+    let err = start(&launcher, &args, &w.ws, &[])
+        .await
         .err()
         .expect("must refuse");
     assert!(
@@ -597,6 +700,8 @@ async fn run_all(filter: Option<&str>) -> usize {
         a_server_keeps_its_stdin_and_stdout,
         a_failed_set_up_is_an_error_that_says_why,
         the_fake_language_server_answers_through_the_namespace,
+        a_server_outlives_the_runtime_threads_that_came_and_went,
+        a_command_outlives_the_runtime_threads_that_came_and_went,
         a_server_that_cannot_be_executed_says_so_and_where_to_look,
         a_cancelled_start_gives_up_instead_of_waiting_for_the_sandbox,
         clangd_answers_through_the_namespace,

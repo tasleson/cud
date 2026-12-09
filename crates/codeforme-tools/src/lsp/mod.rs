@@ -106,20 +106,20 @@ impl SandboxLauncher {
     pub fn notes(&self) -> Vec<String> {
         self.notes.lock().unwrap().clone()
     }
+}
 
-    /// Remember `new` for every tool result, unless a note of this kind is there already.
-    fn add_notes(&self, new: impl IntoIterator<Item = String>) {
-        let mut notes = self.notes.lock().unwrap();
-        for n in new {
-            if !notes.contains(&n) {
-                notes.push(n);
-            }
+/// Remember `new` for every tool result, unless a note of this kind is there already.
+fn add_notes(notes: &Mutex<Vec<String>>, new: impl IntoIterator<Item = String>) {
+    let mut notes = notes.lock().unwrap();
+    for n in new {
+        if !notes.contains(&n) {
+            notes.push(n);
         }
     }
 }
 
 impl Launcher for SandboxLauncher {
-    fn launch(&self, req: &LaunchRequest<'_>) -> std::io::Result<Transport> {
+    fn launch(&self, req: &LaunchRequest) -> std::io::Result<Transport> {
         let args: Vec<OsString> = req.args.iter().map(OsString::from).collect();
         let env: Vec<(&str, &str)> = req
             .env
@@ -136,7 +136,7 @@ impl Launcher for SandboxLauncher {
         let spec = Spec {
             program: req.program.as_os_str(),
             args: &args,
-            cwd: req.cwd,
+            cwd: &req.cwd,
             env: &env,
             env_remove: &remove,
             scrub_secrets: false,
@@ -148,9 +148,10 @@ impl Launcher for SandboxLauncher {
             Prepared::Refused(msg) => Err(std::io::Error::other(msg)),
             Prepared::Namespace(plan) => {
                 tracing::debug!("starting {:?} in the namespace sandbox", spec.program);
-                let server = spawn_namespace_server(&spec, &plan, &self.workspace, req.cancel)?;
+                let server = spawn_namespace_server(&spec, &plan, &self.workspace)?;
                 let why_it_ended = server.why_it_ended();
-                self.add_notes(server.notes);
+                let notes = self.notes.clone();
+                let ready = server.ready(move |new| add_notes(&notes, new));
                 let mut child = server.child;
                 Ok(Transport {
                     writer: Box::new(child.stdin.take().expect("piped")),
@@ -158,6 +159,7 @@ impl Launcher for SandboxLauncher {
                     stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
                     child: Some(child),
                     guard: Some(Box::new(server.guard)),
+                    ready: Some(ready),
                     why_it_ended: Some(why_it_ended),
                 })
             }
@@ -185,13 +187,14 @@ impl SandboxLauncher {
                 e
             }
         })?;
-        self.add_notes(note);
+        add_notes(&self.notes, note);
         Ok(Transport {
             writer: Box::new(child.stdin.take().expect("piped")),
             reader: Box::new(child.stdout.take().expect("piped")),
             stderr: child.stderr.take().map(|s| Box::new(s) as BoxRead),
             child: Some(child),
             guard: None,
+            ready: None,
             why_it_ended: None,
         })
     }

@@ -830,11 +830,16 @@ Servers are shut down (`shutdown`, `exit`, then a kill after two seconds) when a
 review ends and when the TUI quits. If the session is dropped any other way the process
 group is killed; a second Ctrl-C-style signal that forces the TUI out kills them before
 exiting; and after a SIGKILL of codeforme itself on Linux the kernel kills the server
-(`PR_SET_PDEATHSIG`; it is tied to the thread that started the server, which is always a
-long-lived one) as well as a well-behaved server exiting when its input closes. In the
+(`PR_SET_PDEATHSIG`, which the kernel ties to the *thread* that forked the server, not the
+process: no runtime thread will do, since tokio retires idle ones, so every server is forked
+by a thread of its own, `codeforme-lsp-launcher`, that lives as long as the language server
+manager) as well as a well-behaved server exiting when its input closes. In the
 namespace backend the helper is the one that is killed that way, init dies with it, and the
 kernel then kills everything in the server's PID namespace, including processes that left its
 process group; a server that is shut down or dropped is ended through init's pidfd as well.
+The helper of a shell command in the namespace sandbox dies with codeforme the same way, and is
+forked by a thread (`codeforme-forker`) that lives as long as the process, so a command that
+runs for minutes is safe from the runtime retiring the thread that started it.
 
 Limits: there is no `documentSymbol`, rename or code action tool (use `outline`,
 `find_symbol` and `edit`); a file must be UTF-8 text; a definition outside the workspace

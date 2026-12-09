@@ -2,7 +2,6 @@ use super::tools::Shower;
 use super::*;
 use crate::testutil::Fixture;
 use crate::walk::Visibility;
-use codeforme_core::CancellationToken;
 use codeforme_lsp::Position;
 use codeforme_lsp::fake::{MemLauncher, Options};
 use codeforme_lsp::position::Encoding;
@@ -615,6 +614,16 @@ mod launcher {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    fn sh_request(args: &[String], cwd: &Path, env: &[(String, String)]) -> LaunchRequest {
+        LaunchRequest {
+            server: "t".into(),
+            program: "/bin/sh".into(),
+            args: args.to_vec(),
+            cwd: cwd.to_path_buf(),
+            env: env.to_vec(),
+        }
+    }
+
     /// What `sh -c script` prints, started the way a language server is.
     async fn print(scrub: &[&str], env: &[(&str, &str)], script: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
@@ -633,14 +642,7 @@ mod launcher {
             .collect();
         let args = ["-c".to_string(), script.to_string()];
         let mut t = launcher
-            .launch(&LaunchRequest {
-                server: "t",
-                program: Path::new("/bin/sh"),
-                args: &args,
-                cwd: &workspace,
-                env: &env,
-                cancel: &CancellationToken::new(),
-            })
+            .launch(&sh_request(&args, &workspace, &env))
             .unwrap();
         let mut out = String::new();
         t.reader.read_to_string(&mut out).await.unwrap();
@@ -663,14 +665,7 @@ mod launcher {
             "read line; echo \"got $line\"".to_string(),
         ];
         let mut t = launcher
-            .launch(&LaunchRequest {
-                server: "t",
-                program: Path::new("/bin/sh"),
-                args: &args,
-                cwd: &workspace,
-                env: &[],
-                cancel: &CancellationToken::new(),
-            })
+            .launch(&sh_request(&args, &workspace, &[]))
             .unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut t.writer, b"hello\n")
             .await

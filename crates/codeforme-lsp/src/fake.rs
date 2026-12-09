@@ -443,7 +443,7 @@ impl Launcher for Arc<MemLauncher> {
         Some(PathBuf::from(program))
     }
 
-    fn launch(&self, req: &LaunchRequest<'_>) -> std::io::Result<Transport> {
+    fn launch(&self, req: &LaunchRequest) -> std::io::Result<Transport> {
         let n = self.launches.fetch_add(1, Ordering::SeqCst);
         self.roots.lock().unwrap().push(req.cwd.to_path_buf());
         let opts = self.options[n.min(self.options.len() - 1)].clone();
@@ -460,6 +460,7 @@ impl Launcher for Arc<MemLauncher> {
             stderr: None,
             child: None,
             guard: None,
+            ready: None,
             why_it_ended: None,
         })
     }
