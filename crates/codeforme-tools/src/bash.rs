@@ -128,6 +128,7 @@ impl Tool for Bash {
                 Err(RunError::Spawn { source, sandboxed }) => {
                     return Err(spawn_failure(SHELL_WHAT, &source, sandboxed));
                 }
+                Err(RunError::Setup(msg)) => return Err(ToolError::Failed(msg)),
                 Err(RunError::Wait(e)) => {
                     return Err(ToolError::Failed(format!(
                         "waiting for the command failed: {e}"
@@ -230,6 +231,7 @@ mod tests {
                 mode,
                 extra_write_paths: Vec::new(),
                 scrub_env: Vec::new(),
+                ..SandboxConfig::default()
             },
         )
     }
@@ -511,6 +513,45 @@ mod tests {
     /// Landlock cannot subtract a subdirectory, so the shell can change `.git`; this pins
     /// the behaviour the README and tool description state.
     #[tokio::test]
+    async fn a_fallback_from_namespaces_is_visible_in_the_tool_output() {
+        if !supported() {
+            return;
+        }
+        let f = Fixture::new(&[]);
+        let tool = Bash::new(ToolEnv::detached(), SandboxConfig::default());
+        let out = f.run(&tool, json!({"command": "echo hi"})).await.unwrap();
+        assert!(
+            out.starts_with("[sandbox: namespaces are unavailable (")
+                && out.contains("using Landlock")
+                && out.contains("stdout:\nhi"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_namespace_mode_refuses_to_run_without_a_backend() {
+        let f = Fixture::new(&[]);
+        let tool = Bash::new(
+            ToolEnv::detached(),
+            SandboxConfig {
+                mode: SandboxMode::Namespace,
+                ..SandboxConfig::default()
+            },
+        );
+        let err = f
+            .run(&tool, json!({"command": "touch ran"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("namespace sandbox is not available")
+                && err.contains("sandbox = \"landlock\""),
+            "{err}"
+        );
+        assert!(!f.exists("ran"));
+    }
+
+    #[tokio::test]
     async fn sandboxed_shell_can_write_dot_git_and_the_docs_say_so() {
         if !supported() {
             eprintln!("skipping: Landlock is not supported here");
@@ -548,6 +589,7 @@ mod tests {
                 mode: SandboxMode::Off,
                 extra_write_paths: Vec::new(),
                 scrub_env: Vec::new(),
+                ..SandboxConfig::default()
             },
         );
         let out = f

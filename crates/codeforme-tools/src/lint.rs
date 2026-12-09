@@ -236,6 +236,7 @@ impl Lint {
                 Err(RunError::Spawn { source, sandboxed }) => {
                     return Err(spawn_failure(run.linter.id, &source, sandboxed));
                 }
+                Err(RunError::Setup(msg)) => return Err(ToolError::Failed(msg)),
                 Err(RunError::Wait(e)) => {
                     return Err(ToolError::Failed(format!(
                         "waiting for a linter failed: {e}"
@@ -449,6 +450,7 @@ mod tests {
             mode,
             extra_write_paths: Vec::new(),
             scrub_env: Vec::new(),
+            ..SandboxConfig::default()
         }
     }
 
@@ -520,6 +522,7 @@ exit 1
                 mode: SandboxMode::Off,
                 extra_write_paths: Vec::new(),
                 scrub_env: scrub,
+                ..SandboxConfig::default()
             })
             .with_program("ruff", "sh", &[&path])
         };

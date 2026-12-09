@@ -11,7 +11,7 @@ mod tools;
 
 use crate::env::ToolEnv;
 use crate::process::{Limits, Spec, spawn_with_stdin};
-use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, prepare};
+use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, prepare_landlock};
 use crate::scrub::scrubbed_vars;
 use crate::walk::MAX_SCAN_FILE_BYTES;
 use codeforme_core::{ToolError, ToolRegistry};
@@ -100,8 +100,9 @@ impl Launcher for SandboxLauncher {
             stdout: Limits::default(),
             stderr: Limits::default(),
         };
-        let prepared = prepare(&self.sandbox, &self.workspace);
-        let sandboxed = matches!(prepared, Prepared::Enforced(_));
+        // Language servers are long-lived and stay under Landlock alone in this pass.
+        let prepared = prepare_landlock(&self.sandbox, &self.workspace);
+        let sandboxed = matches!(prepared, Prepared::Enforced(..));
         let reason = match &prepared {
             Prepared::Unavailable(why) => why.clone(),
             _ => String::new(),

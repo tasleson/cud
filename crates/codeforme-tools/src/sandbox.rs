@@ -1,33 +1,38 @@
-//! Best-effort Linux sandbox for the shell tool, built on Landlock.
+//! Linux sandbox for the shell tool: a namespace backend where it works, Landlock where it
+//! does not, and the choice between them.
 //!
-//! The sandboxed command may read the whole file system but may only write inside the
-//! workspace, `/tmp` and the device nodes in `/dev` (plus any configured extra paths).
-//! The workspace's `.git` directory is inside the workspace, so it is writable too:
-//! Landlock rights are inherited by everything beneath a directory and cannot be taken
-//! away for a subdirectory, and granting each top-level entry except `.git` instead would
-//! stop the command from creating new top-level files and directories (`target/`).
+//! The namespace backend (see `codeforme-sandbox`) gives the command a read-only view of
+//! the host with the workspace writable, `.git` read-only, a private `/tmp`, hidden secret
+//! directories, its own PID namespace (nothing outlives the command) and optionally no
+//! network. Landlock alone only restricts file writes: it cannot protect `.git`, shares
+//! `/tmp` and the network, and a kernel without it runs commands unsandboxed.
 //!
-//! This is NOT a security boundary. It stops accidents (a stray `> ~/.bashrc`, a build
-//! script scribbling outside the project), not an adversary: the network is not
-//! restricted, reads are unrestricted, `/tmp` is shared with other processes, and a
-//! kernel without Landlock (or with it disabled) runs commands unsandboxed. Do not rely
-//! on it against a hostile model.
+//! Neither is a defence against a determined attacker who can also use what is allowed:
+//! the workspace itself, the network (unless switched off), unix sockets reachable from the
+//! read-only host view (an ssh-agent, the session bus) and `sandbox_write_paths`.
 
 use codeforme_sandbox::confine;
 use landlock::RulesetCreated;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+/// Which backend `bash` and `lint` run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
-    /// Restrict writes with Landlock where the kernel supports it.
+    /// Namespaces if they work here, else Landlock, else nothing (and say so).
     #[default]
+    Auto,
+    /// Namespaces or no command at all.
+    Namespace,
+    /// Restrict writes with Landlock where the kernel supports it.
     Landlock,
     Off,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SandboxConfig {
     pub mode: SandboxMode,
     /// Extra writable directories (e.g. a cargo home).
@@ -36,19 +41,114 @@ pub struct SandboxConfig {
     /// `api_key_env` of each provider), which `lint` removes from the environment of the
     /// linters it starts, on top of its built-in list.
     pub scrub_env: Vec<String>,
+    /// The program that acts as the namespace helper when started with the hidden argument:
+    /// codeforme's own executable. Without it the namespace backend is unavailable.
+    pub helper: Option<PathBuf>,
+    /// False gives commands an empty network namespace with only loopback.
+    pub network: bool,
+    /// Paths the namespace backend hides, on top of nothing: the caller supplies the whole
+    /// list (the built-in secret directories and the configured ones).
+    pub hide_paths: Vec<PathBuf>,
 }
 
-/// A sandbox ready to be applied in a child process.
+impl Default for SandboxConfig {
+    fn default() -> SandboxConfig {
+        SandboxConfig {
+            mode: SandboxMode::default(),
+            extra_write_paths: Vec::new(),
+            scrub_env: Vec::new(),
+            helper: None,
+            network: true,
+            hide_paths: Vec::new(),
+        }
+    }
+}
+
+/// What the namespace helper is to do, apart from the command.
+#[derive(Debug, Clone)]
+pub struct NamespacePlan {
+    pub helper: PathBuf,
+    pub write_paths: Vec<PathBuf>,
+    pub hide_paths: Vec<PathBuf>,
+    pub network: bool,
+}
+
+/// A sandbox ready to be applied to a child process.
 pub enum Prepared {
     Off,
-    /// Landlock is unavailable; the reason is shown to the model.
+    /// No backend works; the reason is shown to the model.
     Unavailable(String),
-    Enforced(Box<RulesetCreated>),
+    /// Landlock, with a note to show when it is a fallback from the namespace backend.
+    Enforced(Box<RulesetCreated>, Option<String>),
+    Namespace(NamespacePlan),
+    /// `sandbox = "namespace"` and it does not work: the command must not run.
+    Refused(String),
 }
 
-/// Build the ruleset in the parent, where allocation and error handling are safe. Only
-/// [`apply_in_child`] runs after `fork`.
-pub fn prepare(config: &SandboxConfig, workspace: &std::path::Path) -> Prepared {
+/// Whether the namespace backend works with this helper; asked once per helper and process
+/// (the answer is the same until the system changes), by running it on a request that does
+/// nothing but set the namespaces up.
+fn namespace_probe(helper: &Path) -> Result<(), String> {
+    static CACHE: Mutex<Option<HashMap<PathBuf, Result<(), String>>>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get_or_insert_with(HashMap::new)
+        .entry(helper.to_path_buf())
+        .or_insert_with(|| codeforme_sandbox::launch::probe(helper))
+        .clone()
+}
+
+fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
+    let helper = config.helper.as_ref().ok_or_else(|| {
+        "this build has no helper to start the namespace sandbox with".to_string()
+    })?;
+    namespace_probe(helper)?;
+    Ok(NamespacePlan {
+        helper: helper.clone(),
+        write_paths: config.extra_write_paths.clone(),
+        hide_paths: config.hide_paths.clone(),
+        network: config.network,
+    })
+}
+
+/// The refusal for `sandbox = "namespace"` where the backend does not work.
+fn refusal(why: &str) -> String {
+    format!(
+        "the namespace sandbox is not available ({why}); set sandbox = \"landlock\" to restrict file writes only, or sandbox = \"off\" to run commands unsandboxed"
+    )
+}
+
+/// Choose and prepare the backend for a command in `workspace`. Allocation and error
+/// handling happen here, in the parent; only [`apply_in_child`] runs after `fork`.
+pub fn prepare(config: &SandboxConfig, workspace: &Path) -> Prepared {
+    match config.mode {
+        SandboxMode::Off => Prepared::Off,
+        SandboxMode::Landlock => prepare_landlock(config, workspace),
+        SandboxMode::Namespace => match namespace_plan(config) {
+            Ok(plan) => Prepared::Namespace(plan),
+            Err(why) => Prepared::Refused(refusal(&why)),
+        },
+        SandboxMode::Auto => match namespace_plan(config) {
+            Ok(plan) => Prepared::Namespace(plan),
+            Err(why) => match prepare_landlock(config, workspace) {
+                Prepared::Enforced(r, _) => Prepared::Enforced(
+                    r,
+                    Some(format!(
+                        "namespaces are unavailable ({why}); using Landlock, which leaves .git writable and /tmp and the network shared"
+                    )),
+                ),
+                Prepared::Unavailable(landlock) => {
+                    Prepared::Unavailable(format!("neither namespaces ({why}) nor {landlock}"))
+                }
+                other => other,
+            },
+        },
+    }
+}
+
+/// Landlock only (language servers, which stay out of the namespace in this pass; and the
+/// `landlock` mode). `Off` stays off.
+pub fn prepare_landlock(config: &SandboxConfig, workspace: &Path) -> Prepared {
     if config.mode == SandboxMode::Off {
         return Prepared::Off;
     }
@@ -57,7 +157,7 @@ pub fn prepare(config: &SandboxConfig, workspace: &std::path::Path) -> Prepared 
         return Prepared::Unavailable(format!("Landlock is not available on this system ({e})"));
     }
     match confine::build(workspace, &config.extra_write_paths) {
-        Ok(r) => Prepared::Enforced(Box::new(r)),
+        Ok(r) => Prepared::Enforced(Box::new(r), None),
         Err(e) => Prepared::Unavailable(format!("could not build the sandbox ({e})")),
     }
 }
@@ -67,7 +167,163 @@ pub use confine::{RESTRICT_FAILED_ERRNO, apply_in_child};
 /// True when Landlock can be used here (for tests and diagnostics).
 pub fn supported() -> bool {
     matches!(
-        prepare(&SandboxConfig::default(), std::path::Path::new("/")),
-        Prepared::Enforced(_)
+        prepare_landlock(&SandboxConfig::default(), Path::new("/")),
+        Prepared::Enforced(..)
     )
+}
+
+/// True when the namespace backend works with `helper` here (for tests and diagnostics).
+pub fn namespaces_supported(helper: &Path) -> bool {
+    namespace_probe(helper).is_ok()
+}
+
+/// Which backend is active, for the log and for what the user is told at start-up.
+pub struct BackendReport {
+    /// One line: `namespace (...)`, `landlock`, `off`, ...
+    pub summary: String,
+    /// Something the user must see: a fallback, a missing protection, a refusal.
+    pub warning: Option<String>,
+}
+
+pub fn backend_report(config: &SandboxConfig, workspace: &Path) -> BackendReport {
+    let net = if config.network {
+        "network shared"
+    } else {
+        "no network"
+    };
+    match prepare(config, workspace) {
+        Prepared::Off => BackendReport {
+            summary: "off".into(),
+            warning: None,
+        },
+        Prepared::Namespace(_) => BackendReport {
+            summary: format!(
+                "namespace (user, mount, PID; read-only host, .git read-only, private /tmp; {net})"
+            ),
+            warning: None,
+        },
+        Prepared::Enforced(_, note) => BackendReport {
+            summary: "landlock (file writes only)".into(),
+            warning: note.map(|n| format!("sandbox: {n}")),
+        },
+        Prepared::Unavailable(why) => BackendReport {
+            summary: "none".into(),
+            warning: Some(format!(
+                "sandbox: {why}; shell commands run WITHOUT write restrictions"
+            )),
+        },
+        Prepared::Refused(msg) => BackendReport {
+            summary: "refused".into(),
+            warning: Some(msg),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(mode: SandboxMode, helper: Option<&str>) -> SandboxConfig {
+        SandboxConfig {
+            mode,
+            helper: helper.map(PathBuf::from),
+            ..SandboxConfig::default()
+        }
+    }
+
+    const NO_SUCH_HELPER: &str = "/nonexistent/codeforme-helper";
+
+    #[test]
+    fn modes_are_parsed_from_their_config_names() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            mode: SandboxMode,
+        }
+        for (name, want) in [
+            ("auto", SandboxMode::Auto),
+            ("namespace", SandboxMode::Namespace),
+            ("landlock", SandboxMode::Landlock),
+            ("off", SandboxMode::Off),
+        ] {
+            let w: Wrap = toml::from_str(&format!("mode = \"{name}\"")).unwrap();
+            assert_eq!(w.mode, want, "{name}");
+        }
+        assert!(toml::from_str::<Wrap>("mode = \"docker\"").is_err());
+        assert_eq!(SandboxMode::default(), SandboxMode::Auto);
+        assert!(
+            SandboxConfig::default().network,
+            "the network is allowed by default"
+        );
+    }
+
+    #[test]
+    fn off_stays_off_and_needs_no_helper() {
+        let p = prepare(&config(SandboxMode::Off, None), Path::new("/tmp"));
+        assert!(matches!(p, Prepared::Off));
+    }
+
+    #[test]
+    fn the_namespace_mode_refuses_when_it_cannot_work() {
+        for helper in [None, Some(NO_SUCH_HELPER)] {
+            let p = prepare(&config(SandboxMode::Namespace, helper), Path::new("/tmp"));
+            let Prepared::Refused(msg) = p else {
+                panic!("expected a refusal")
+            };
+            assert!(
+                msg.contains("namespace sandbox is not available")
+                    && msg.contains("sandbox = \"landlock\"")
+                    && msg.contains("sandbox = \"off\""),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_to_landlock_with_a_visible_note() {
+        if !supported() {
+            eprintln!("SKIP: Landlock is not available here");
+            return;
+        }
+        for helper in [None, Some(NO_SUCH_HELPER)] {
+            let p = prepare(&config(SandboxMode::Auto, helper), Path::new("/tmp"));
+            let Prepared::Enforced(_, Some(note)) = p else {
+                panic!("expected Landlock with a note")
+            };
+            assert!(
+                note.contains("namespaces are unavailable") && note.contains(".git writable"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_landlock_mode_has_no_fallback_note() {
+        if !supported() {
+            eprintln!("SKIP: Landlock is not available here");
+            return;
+        }
+        let p = prepare(
+            &config(SandboxMode::Landlock, Some(NO_SUCH_HELPER)),
+            Path::new("/tmp"),
+        );
+        assert!(matches!(p, Prepared::Enforced(_, None)));
+    }
+
+    #[test]
+    fn the_backend_report_names_the_backend_and_warns_about_a_fallback() {
+        let r = backend_report(&config(SandboxMode::Off, None), Path::new("/tmp"));
+        assert_eq!((r.summary.as_str(), r.warning), ("off", None));
+        let r = backend_report(&config(SandboxMode::Namespace, None), Path::new("/tmp"));
+        assert_eq!(r.summary, "refused");
+        assert!(r.warning.unwrap().contains("not available"));
+        if supported() {
+            let r = backend_report(&config(SandboxMode::Auto, None), Path::new("/tmp"));
+            assert!(r.summary.starts_with("landlock"));
+            assert!(
+                r.warning
+                    .unwrap()
+                    .starts_with("sandbox: namespaces are unavailable")
+            );
+        }
+    }
 }

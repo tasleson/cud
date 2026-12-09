@@ -1,15 +1,19 @@
 //! Running a child process the way the `bash` tool does, for every tool that spawns one:
-//! the Landlock sandbox, a session of its own (no controlling terminal), a process-group
-//! kill when it ends, times out or is cancelled, and capped capture of its output.
+//! the sandbox (namespaces, else Landlock), a session of its own (no controlling terminal),
+//! a kill of the whole process group (and of the sandbox's PID namespace) when it ends, times
+//! out or is cancelled, and capped capture of its output.
 
-use crate::sandbox::{Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare};
+use crate::sandbox::{
+    NamespacePlan, Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare,
+};
 use codeforme_core::{CancellationToken, ToolError};
+use codeforme_sandbox::launch::{StatusPipe, launch};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 /// Bytes kept from the start and from the end of each stream by default.
@@ -187,13 +191,45 @@ fn kill_group(pgid: u32) {
     }
 }
 
-/// Kills the process group when dropped: the agent loop drops tool futures on cancel.
-struct GroupGuard(Option<u32>);
+/// SIGKILL init, the first process of the sandbox's PID namespace: the kernel then kills
+/// every process in the namespace, however it detached itself.
+fn kill_init(status: &mut StatusPipe) {
+    if let Some(pid) = status.poll().init_pid {
+        // SAFETY: plain syscall with integer arguments; a stale pid yields ESRCH.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
 
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
+/// Kills the process group (and the namespace behind it) when dropped: the agent loop drops
+/// tool futures on cancel.
+struct Guard {
+    armed: bool,
+    pgid: Option<u32>,
+    namespace: Option<StatusPipe>,
+}
+
+impl Guard {
+    fn kill(&mut self) {
+        if let Some(status) = &mut self.namespace {
+            kill_init(status);
+        }
+        if let Some(pgid) = self.pgid {
             kill_group(pgid);
+        }
+    }
+
+    /// The command ended by itself and was waited for: its pids may be reused.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.kill();
         }
     }
 }
@@ -249,6 +285,9 @@ pub(crate) enum RunError {
         sandboxed: bool,
     },
     Wait(std::io::Error),
+    /// The sandbox could not be set up, or was required and is unavailable; the message says
+    /// what to do about it.
+    Setup(String),
 }
 
 pub(crate) fn spawn(
@@ -258,18 +297,9 @@ pub(crate) fn spawn(
     spawn_with_stdin(spec, sandbox, Stdio::null(), false)
 }
 
-/// [`spawn`] with a choice of standard input (a language server talks over a pipe) and of
-/// whether the child must die with this process (see [`die_with_parent`]).
-pub(crate) fn spawn_with_stdin(
-    spec: &Spec<'_>,
-    sandbox: Prepared,
-    stdin: Stdio,
-    kill_with_parent: bool,
-) -> std::io::Result<(tokio::process::Child, Option<String>)> {
-    let mut cmd = Command::new(spec.program);
-    cmd.args(spec.args)
-        .current_dir(spec.cwd)
-        .stdin(stdin)
+/// Variables, working directory and the rest that every command gets, on top of the program.
+fn configure(cmd: &mut Command, spec: &Spec<'_>) {
+    cmd.current_dir(spec.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -283,10 +313,24 @@ pub(crate) fn spawn_with_stdin(
         cmd.env_remove(k);
     }
     // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
-    // the sandbox's closure and so runs first.
+    // any sandbox closure and so runs first.
     unsafe {
         cmd.pre_exec(detach_from_terminal);
     }
+}
+
+/// [`spawn`] with a choice of standard input (a language server talks over a pipe) and of
+/// whether the child must die with this process (see [`die_with_parent`]). Only the Landlock
+/// backends: the namespace backend has its own start-up (see [`spawn_namespace`]).
+pub(crate) fn spawn_with_stdin(
+    spec: &Spec<'_>,
+    sandbox: Prepared,
+    stdin: Stdio,
+    kill_with_parent: bool,
+) -> std::io::Result<(tokio::process::Child, Option<String>)> {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args).stdin(stdin);
+    configure(&mut cmd, spec);
     if kill_with_parent {
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: the closure only makes async-signal-safe syscalls; it runs after `setsid`.
@@ -299,21 +343,88 @@ pub(crate) fn spawn_with_stdin(
         Prepared::Unavailable(why) => Some(format!(
             "[sandbox: {why}; this command ran WITHOUT write restrictions]"
         )),
-        Prepared::Enforced(ruleset) => {
+        Prepared::Enforced(ruleset, fallback) => {
             let mut slot = Some(*ruleset);
             // SAFETY: the closure only calls `apply_in_child`, which is limited to
             // async-signal-safe syscalls and neither allocates nor frees (see its docs).
             unsafe {
                 cmd.pre_exec(move || apply_in_child(&mut slot));
             }
-            None
+            fallback.map(|f| format!("[sandbox: {f}]"))
+        }
+        Prepared::Namespace(_) | Prepared::Refused(_) => {
+            return Err(std::io::Error::other(
+                "the namespace sandbox is started by `run`, not by `spawn_with_stdin`",
+            ));
         }
     };
     cmd.spawn().map(|c| (c, note))
 }
 
+/// Start the program through the namespace helper (a copy of codeforme's own binary): the
+/// command, the workspace and the paths travel to it as data over its standard input, and it
+/// reports on a pipe of its own.
+fn spawn_namespace(
+    spec: &Spec<'_>,
+    plan: &NamespacePlan,
+    workspace: &Path,
+) -> std::io::Result<(tokio::process::Child, StatusPipe)> {
+    let mut request = codeforme_sandbox::Spec::new(spec.program, spec.args, spec.cwd, workspace);
+    request.write_paths = plan
+        .write_paths
+        .iter()
+        .map(|p| p.as_path().into())
+        .collect();
+    request.hide_paths = plan.hide_paths.iter().map(|p| p.as_path().into()).collect();
+    request.network = plan.network;
+    let launched = launch(&plan.helper, &request)?;
+    let status = launched.status;
+    let mut cmd = Command::from(launched.command);
+    configure(&mut cmd, spec);
+    // If codeforme dies, the helper does, and init with it (see `PR_SET_PDEATHSIG` there).
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: the closure only makes async-signal-safe syscalls; it runs after `setsid`.
+    unsafe {
+        cmd.pre_exec(move || die_with_parent(parent));
+    }
+    let mut child = cmd.spawn()?;
+    // The command owns the writing end of the status pipe; it must close for the reader to
+    // see the end.
+    drop(cmd);
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = launched.request;
+        tokio::spawn(async move {
+            // a helper that failed early has closed its end; its error reaches us otherwise
+            let _ = stdin.write_all(&bytes).await;
+        });
+    }
+    Ok((child, status))
+}
+
+/// What a finished helper says about whether the command ran.
+fn namespace_failure(status: &mut StatusPipe, exit: &ExitStatus) -> Option<RunError> {
+    let report = status.poll();
+    if report.started() {
+        return None;
+    }
+    if let Some((errno, _)) = report.exec_error {
+        return Some(RunError::Spawn {
+            source: std::io::Error::from_raw_os_error(errno),
+            sandboxed: true,
+        });
+    }
+    let why = match &report.error {
+        Some(e) => e.clone(),
+        None => format!("the sandbox helper ended ({exit}) without starting the command"),
+    };
+    Some(RunError::Setup(format!(
+        "cannot start the sandbox: {why}; set sandbox = \"landlock\" or \"off\" to run without namespaces"
+    )))
+}
+
 /// Start the program under the sandbox and wait until it ends, `spec.timeout` passes or
-/// `cancel` fires; in every case the process group is killed afterwards.
+/// `cancel` fires; in every case the process group (and the sandbox's PID namespace) is
+/// killed afterwards.
 pub(crate) async fn run(
     spec: &Spec<'_>,
     sandbox: &SandboxConfig,
@@ -321,11 +432,27 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
 ) -> Result<Finished, RunError> {
     let prepared = prepare(sandbox, workspace);
-    let sandboxed = matches!(prepared, Prepared::Enforced(_));
-    let (mut child, sandbox_note) =
-        spawn(spec, prepared).map_err(|source| RunError::Spawn { source, sandboxed })?;
+    let sandboxed = matches!(prepared, Prepared::Enforced(..) | Prepared::Namespace(_));
+    let (mut child, mut sandbox_notes, namespace) = match prepared {
+        Prepared::Refused(msg) => return Err(RunError::Setup(msg)),
+        Prepared::Namespace(plan) => {
+            tracing::debug!("running {:?} in the namespace sandbox", spec.program);
+            let (child, status) = spawn_namespace(spec, &plan, workspace)
+                .map_err(|source| RunError::Spawn { source, sandboxed })?;
+            (child, Vec::new(), Some(status))
+        }
+        other => {
+            let (child, note) =
+                spawn(spec, other).map_err(|source| RunError::Spawn { source, sandboxed })?;
+            (child, note.into_iter().collect(), None)
+        }
+    };
     let pgid = child.id();
-    let mut guard = GroupGuard(pgid);
+    let mut guard = Guard {
+        armed: true,
+        pgid,
+        namespace,
+    };
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let out = SharedCapture::new(Mutex::new(Capped::new(spec.stdout)));
@@ -341,14 +468,29 @@ pub(crate) async fn run(
         _ = tokio::time::sleep(spec.timeout) => Ended::TimedOut,
         _ = cancel.cancelled() => Ended::Cancelled,
     };
-    // Leftover background processes die with the command; this also closes the pipes.
-    if let Some(pgid) = pgid {
+    // Leftover background processes die with the command; this also closes the pipes. The
+    // namespace is killed through its init, and the helper's group goes with it.
+    if !matches!(ended, Ended::Exited(_)) {
+        guard.kill();
+        let _ = child.wait().await;
+    } else if let Some(pgid) = pgid {
         kill_group(pgid);
     }
-    if !matches!(ended, Ended::Exited(_)) {
-        let _ = child.wait().await;
+    guard.disarm();
+    if let (Ended::Exited(st), Some(status)) = (&ended, &mut guard.namespace)
+        && let Some(failure) = namespace_failure(status, st)
+    {
+        return Err(failure);
     }
-    guard.0 = None;
+    if let Some(status) = &mut guard.namespace {
+        sandbox_notes.extend(
+            status
+                .poll()
+                .notes
+                .iter()
+                .map(|n| format!("[sandbox: {n}]")),
+        );
+    }
     // One deadline for both pipes, not one each.
     let pipes_open = tokio::time::timeout(DRAIN_GRACE, async {
         let _ = tokio::join!(&mut out_task, &mut err_task);
@@ -367,7 +509,7 @@ pub(crate) async fn run(
         stdout: take(&out, spec.stdout),
         stderr: take(&err, spec.stderr),
         pipes_open,
-        sandbox_note,
+        sandbox_note: (!sandbox_notes.is_empty()).then(|| sandbox_notes.join("\n")),
     })
 }
 

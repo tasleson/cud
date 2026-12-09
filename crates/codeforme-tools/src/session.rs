@@ -1563,6 +1563,7 @@ mod tests {
                 mode: SandboxMode::Off,
                 extra_write_paths: Vec::new(),
                 scrub_env: Vec::new(),
+                ..SandboxConfig::default()
             },
         );
         r.cp.begin_turn();

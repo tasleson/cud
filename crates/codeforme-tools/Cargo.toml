@@ -33,6 +33,7 @@ tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 toml.workspace = true
 typos.workspace = true
 typos-dict.workspace = true

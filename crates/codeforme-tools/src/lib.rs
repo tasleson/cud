@@ -76,7 +76,10 @@ pub use lsp::{
 pub use outline::Outline;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
-pub use sandbox::{SandboxConfig, SandboxMode, supported as landlock_supported};
+pub use sandbox::{
+    BackendReport, SandboxConfig, SandboxMode, backend_report, namespaces_supported,
+    supported as landlock_supported,
+};
 pub use scan_secrets::ScanSecrets;
 pub use session::{
     Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
