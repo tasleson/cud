@@ -728,6 +728,12 @@ action = "deny"                 # refused on every redirect hop too
 
 An `allow` rule applies to the host in the URL the model gave; a redirect to another
 host is followed unless a `deny` rule names it, so allow only sites you trust not to redirect elsewhere.
+Host patterns are compared case-insensitively (a pattern is lower-cased and loses a
+trailing dot), and a non-ASCII label is converted to punycode first, so `"B\u00fccher.Example"`
+and `"xn--bcher-kva.example"` both match that site. An IPv6 literal is the host `[::1]`, and
+`[` starts a character class in a glob, so write the brackets escaped:
+`pattern = "\\[::1\\]"` in a TOML basic string (or `'\[::1\]'` in a literal string), and
+`'\[fe80::*\]'` for a range.
 `web_search` has no host: a rule for it has no `pattern`.
 
 Limits: pages that need JavaScript are not rendered (the `browser` feature is not

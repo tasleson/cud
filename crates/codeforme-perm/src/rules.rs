@@ -6,6 +6,7 @@ use crate::shell;
 use codeforme_core::{AllowAllPaths, PathFilter};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -209,6 +210,38 @@ fn glob_matches(pattern: &str, subject: &str) -> bool {
         .is_ok_and(|g| g.compile_matcher().is_match(subject))
 }
 
+/// A host pattern of a `web_fetch` rule in the form request hosts are in (see
+/// [`crate::request::web_host`]): lower case, without a trailing dot, and with each
+/// non-ASCII label that is not a glob turned into punycode, so `"Bücher.Example"` matches
+/// the `xn--bcher-kva.example` the URL's host is reduced to.
+fn normalise_host_pattern(pattern: &str) -> String {
+    const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
+    pattern
+        .trim_end_matches('.')
+        .split('.')
+        .map(|label| {
+            if label.is_ascii() || label.contains(GLOB_CHARS) {
+                label.to_lowercase()
+            } else {
+                match url::Host::parse(label) {
+                    Ok(url::Host::Domain(ascii)) => ascii,
+                    _ => label.to_lowercase(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The pattern of `rule` as it is compared with what `req` is about.
+fn rule_pattern<'a>(pattern: &'a str, req: &Request) -> Cow<'a, str> {
+    if is_web_fetch(&req.tool) {
+        Cow::Owned(normalise_host_pattern(pattern))
+    } else {
+        Cow::Borrowed(pattern)
+    }
+}
+
 /// The command (or text) in `cmd` that a deny or ask pattern for the shell matches, if
 /// any. Rules must see through `;`, `&&`, pipes, substitutions, `sh -c`, wrappers such as
 /// `sudo` or `env`, git's global options and `xargs`/`find -exec`. As a seatbelt for
@@ -259,6 +292,7 @@ fn rule_match(rule: &Rule, req: &Request) -> Option<String> {
     let Some(pattern) = &rule.pattern else {
         return Some(format!("every `{}` call", req.tool));
     };
+    let pattern = &*rule_pattern(pattern, req);
     match (req.class, &req.command) {
         (ToolClass::Shell, Some(cmd)) => bash_match(pattern, cmd),
         _ => req
@@ -283,6 +317,7 @@ fn allow_rule_matches(rule: &Rule, req: &Request) -> bool {
     let Some(pattern) = &rule.pattern else {
         return true;
     };
+    let pattern = &*rule_pattern(pattern, req);
     match (req.class, &req.command) {
         (ToolClass::Shell, Some(cmd)) => bash_allow_matches(pattern, cmd),
         _ => {
@@ -1221,6 +1256,72 @@ mod tests {
             p.decide(&req("web_search", json!({"query": "x"}))),
             Decision::Ask
         );
+    }
+
+    #[test]
+    fn host_patterns_are_normalised_like_request_hosts() {
+        // (action, pattern, url, the rule matches)
+        let cases = [
+            (Action::Deny, "Evil.COM", "https://evil.com/", true),
+            (Action::Deny, "EVIL.com.", "https://EVIL.COM/", true),
+            (Action::Deny, "*.Evil.COM", "https://a.evil.com/", true),
+            (
+                Action::Deny,
+                "b\u{fc}cher.example",
+                "https://b\u{fc}cher.example/",
+                true,
+            ),
+            (
+                Action::Deny,
+                "B\u{dc}CHER.example",
+                "https://xn--bcher-kva.example/",
+                true,
+            ),
+            (
+                Action::Deny,
+                "*.b\u{fc}cher.example",
+                "https://shop.b\u{fc}cher.example/",
+                true,
+            ),
+            (
+                Action::Deny,
+                "xn--bcher-kva.example",
+                "https://b\u{fc}cher.example/",
+                true,
+            ),
+            (
+                Action::Deny,
+                "b\u{fc}cher.example",
+                "https://other.example/",
+                false,
+            ),
+            // IPv6 hosts are written with the brackets escaped, as `[` starts a glob class
+            (Action::Deny, "\\[::1\\]", "http://[::1]:3000/", true),
+            (Action::Deny, "\\[::1\\]", "http://[::2]/", false),
+            (Action::Deny, "\\[fe80::*\\]", "http://[fe80::1]/", true),
+            (Action::Allow, "Docs.RS", "https://docs.rs/serde", true),
+            (
+                Action::Allow,
+                "b\u{fc}cher.example",
+                "https://b\u{fc}cher.example/",
+                true,
+            ),
+        ];
+        for (action, pattern, url, hit) in cases {
+            let rules = [("web_fetch", Some(pattern), action)];
+            let p = Policy::new(cfg(&rules, Action::Ask), Mode::Normal).unwrap();
+            let want = match (hit, action) {
+                (false, _) => Decision::Ask,
+                (true, Action::Allow) => Decision::Allow,
+                (true, _) => Decision::Deny(String::new()),
+            };
+            let got = p.decide(&fetch(url));
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&want),
+                "{action:?} {pattern} {url}: {got:?}"
+            );
+        }
     }
 
     #[test]
