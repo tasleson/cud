@@ -54,7 +54,8 @@ impl Tool for Bash {
          escapes that and may keep running. The command has no terminal: /dev/tty cannot be opened, and git and \
          ssh do not prompt for credentials (GIT_TERMINAL_PROMPT=0, no askpass). Long output keeps its start and end. Writes are restricted to the \
          workspace, /tmp and a few other places where the OS supports it, but that includes the workspace's \
-         .git directory (changes there are reported in the output). Other file changes made by the shell cannot be undone."
+         .git directory (changes there are reported in the output). While a sandbox is active, provider and cloud credentials are \
+         removed from the environment. Other file changes made by the shell cannot be undone."
     }
 
     fn input_schema(&self) -> Value {
@@ -111,6 +112,7 @@ impl Tool for Bash {
                 cwd: &dir,
                 env: &[],
                 env_remove: &[],
+                scrub_secrets: true,
                 timeout,
                 stdout: Limits::default(),
                 stderr: Limits::default(),
@@ -549,6 +551,51 @@ mod tests {
             "{err}"
         );
         assert!(!f.exists("ran"));
+    }
+
+    /// Provider keys are not in the sandboxed shell's environment, the variables the user
+    /// keeps are, and a shell that runs unsandboxed keeps everything.
+    #[tokio::test]
+    async fn secrets_leave_the_sandboxed_shells_environment_but_not_an_unsandboxed_ones() {
+        if !supported() {
+            eprintln!("skipping: Landlock is not supported here");
+            return;
+        }
+        const SECRET: &str = "CFM_BASH_TEST_PROVIDER_KEY";
+        const KEPT: &str = "CFM_BASH_TEST_KEPT_KEY";
+        // SAFETY: names unique to this test; no other test reads or writes them.
+        unsafe {
+            std::env::set_var(SECRET, "s3cret");
+            std::env::set_var(KEPT, "kept");
+        }
+        let with = |mode, keep: &[&str]| {
+            Bash::new(
+                ToolEnv::detached(),
+                SandboxConfig {
+                    mode,
+                    scrub_env: vec![SECRET.into(), KEPT.into()],
+                    tuning: crate::sandbox::SandboxTuning {
+                        keep_env: keep.iter().map(|s| s.to_string()).collect(),
+                        ..Default::default()
+                    },
+                    ..SandboxConfig::default()
+                },
+            )
+        };
+        let f = Fixture::new(&[]);
+        let cmd = json!({"command": format!("echo \"secret=${{{SECRET}-gone}} kept=${{{KEPT}-gone}} path=${{PATH:+set}}\"")});
+        let out = f
+            .run(&with(SandboxMode::Landlock, &[KEPT]), cmd.clone())
+            .await
+            .unwrap();
+        assert!(out.contains("secret=gone kept=kept path=set"), "{out}");
+        let out = f
+            .run(&with(SandboxMode::Landlock, &[]), cmd.clone())
+            .await
+            .unwrap();
+        assert!(out.contains("secret=gone kept=gone path=set"), "{out}");
+        let out = f.run(&with(SandboxMode::Off, &[]), cmd).await.unwrap();
+        assert!(out.contains("secret=s3cret kept=kept"), "{out}");
     }
 
     #[tokio::test]

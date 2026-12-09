@@ -214,6 +214,7 @@ impl Lint {
                 cwd: &run.cwd,
                 env: ENV,
                 env_remove: &scrubbed,
+                scrub_secrets: false,
                 timeout,
                 stdout: Limits {
                     head: MAX_REPORT_BYTES,

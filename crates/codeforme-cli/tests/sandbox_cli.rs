@@ -106,6 +106,12 @@ impl Rig {
         cmd.env("HOME", &self.home);
         // the session bus, agents and the like live here on a real system
         cmd.env("XDG_RUNTIME_DIR", self.home.join("run"));
+        // credentials of the user's session, which the shell must not see
+        cmd.env("SSH_AUTH_SOCK", self.home.join("run/agent"))
+            .env("GH_TOKEN", "ghp_secret")
+            .env("AWS_ACCESS_KEY_ID", "AKIASECRET")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus")
+            .env("CFM_E2E_KEEP", "kept");
     }
 
     fn run(&self, commands: &[(&str, Option<u64>)], extra: &[&str]) -> (Output, Duration) {
@@ -269,6 +275,47 @@ fn configured_hidden_paths_are_hidden_too() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let results = rig.tool_results();
     assert!(results.contains("stdout:\n0\nno-key\n"), "{results}");
+}
+
+#[test]
+fn session_credentials_leave_the_environment_unless_kept() {
+    require_namespaces!();
+    let probe = "echo \"gh=${GH_TOKEN-gone} aws=${AWS_ACCESS_KEY_ID-gone} ssh=${SSH_AUTH_SOCK-gone} \
+                 dbus=${DBUS_SESSION_BUS_ADDRESS-gone} xdg=${XDG_RUNTIME_DIR-gone} \
+                 other=${CFM_E2E_KEEP-gone} home=${HOME:+set}\"";
+    for (config, want) in [
+        (
+            "",
+            "gh=gone aws=gone ssh=gone dbus=gone xdg=gone other=kept home=set",
+        ),
+        (
+            "sandbox_keep_env = [\"GH_TOKEN\", \"XDG_RUNTIME_DIR\"]",
+            "gh=ghp_secret aws=gone ssh=gone dbus=gone xdg=SET other=kept home=set",
+        ),
+        // the sandbox is off: nothing is touched
+        (
+            "sandbox = \"off\"",
+            "gh=ghp_secret aws=AKIASECRET ssh=SET dbus=unix:path=/run/user/1/bus xdg=SET other=kept home=set",
+        ),
+    ] {
+        let rig = Rig::new(config);
+        let (out, _) = rig.run(&[(probe, None)], &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let want = want
+            .replace(
+                "xdg=SET",
+                &format!("xdg={}", rig.home.join("run").display()),
+            )
+            .replace(
+                "ssh=SET",
+                &format!("ssh={}", rig.home.join("run/agent").display()),
+            );
+        let results = rig.tool_results();
+        assert!(
+            results.contains(&format!("stdout:\n{want}\n")),
+            "{config}: {results}"
+        );
+    }
 }
 
 #[test]

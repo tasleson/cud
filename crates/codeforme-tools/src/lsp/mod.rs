@@ -96,6 +96,7 @@ impl Launcher for SandboxLauncher {
             cwd: req.cwd,
             env: &env,
             env_remove: &remove,
+            scrub_secrets: false,
             timeout: Duration::ZERO,
             stdout: Limits::default(),
             stderr: Limits::default(),

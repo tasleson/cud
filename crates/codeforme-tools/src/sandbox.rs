@@ -42,6 +42,9 @@ pub struct SandboxTuning {
     /// Paths to keep visible although they are, or lie below, a hidden path (for example a
     /// podman socket a build needs). Unresolved: they are resolved for every command.
     pub expose_paths: Vec<PathBuf>,
+    /// Environment variables the sandboxed shell keeps although they would be removed as
+    /// secrets (for example `GH_TOKEN`, for `gh`).
+    pub keep_env: Vec<String>,
 }
 
 impl Default for SandboxTuning {
@@ -49,6 +52,7 @@ impl Default for SandboxTuning {
         SandboxTuning {
             tmp_size: codeforme_sandbox::spec::DEFAULT_TMP_SIZE.to_string(),
             expose_paths: Vec::new(),
+            keep_env: Vec::new(),
         }
     }
 }

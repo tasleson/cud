@@ -6,6 +6,7 @@
 use crate::sandbox::{
     NamespacePlan, Prepared, RESTRICT_FAILED_ERRNO, SandboxConfig, apply_in_child, prepare,
 };
+use crate::scrub::{runtime_dir_hidden, scrubbed_vars_for_shell};
 use codeforme_core::{CancellationToken, ToolError};
 use codeforme_sandbox::launch::{StatusPipe, launch};
 use codeforme_sandbox::pidfd::PidFd;
@@ -305,6 +306,7 @@ pub(crate) enum Ended {
 }
 
 /// What to run.
+#[derive(Clone, Copy)]
 pub(crate) struct Spec<'a> {
     pub program: &'a OsStr,
     pub args: &'a [OsString],
@@ -313,6 +315,9 @@ pub(crate) struct Spec<'a> {
     pub env: &'a [(&'a str, &'a str)],
     /// Removed in addition to the variables every process loses.
     pub env_remove: &'a [OsString],
+    /// Also remove the secret variables (see `scrub`) while a sandbox is active; the shell
+    /// does, and keeps its environment when nothing sandboxes it.
+    pub scrub_secrets: bool,
     pub timeout: Duration,
     pub stdout: Limits,
     pub stderr: Limits,
@@ -504,6 +509,17 @@ pub(crate) async fn run(
 ) -> Result<Finished, RunError> {
     let prepared = prepare(sandbox, workspace);
     let sandboxed = matches!(prepared, Prepared::Enforced(..) | Prepared::Namespace(_));
+    let mut env_remove = spec.env_remove.to_vec();
+    if sandboxed && spec.scrub_secrets {
+        env_remove.extend(scrubbed_vars_for_shell(sandbox));
+    }
+    if let Prepared::Namespace(plan) = &prepared {
+        env_remove.extend(runtime_dir_hidden(sandbox, &plan.hide_paths));
+    }
+    let spec = &Spec {
+        env_remove: &env_remove,
+        ..*spec
+    };
     let (mut child, mut sandbox_notes, namespace) = match prepared {
         Prepared::Refused(msg) => return Err(RunError::Setup(msg)),
         Prepared::Namespace(plan) => {
@@ -700,6 +716,7 @@ mod tests {
                     cwd: Path::new("/"),
                     env: &[],
                     env_remove: &[],
+                    scrub_secrets: false,
                     timeout: Duration::from_secs(5),
                     stdout: Limits::default(),
                     stderr: Limits::default(),
@@ -749,6 +766,7 @@ mod tests {
             cwd: Path::new("/"),
             env: &[],
             env_remove: &[],
+            scrub_secrets: false,
             timeout: Duration::from_secs(5),
             stdout: Limits::default(),
             stderr: Limits::default(),

@@ -91,6 +91,11 @@ pub struct Config {
     /// exposed is reachable from the shell, so expose only what it must use.
     #[serde(default)]
     pub sandbox_expose_paths: Vec<PathBuf>,
+    /// Environment variables the sandboxed shell keeps although they are removed as secrets
+    /// (provider keys, `SSH_AUTH_SOCK`, `GH_TOKEN`, cloud and registry tokens, and so on): for
+    /// example `["GH_TOKEN"]` to let `gh` work. `lint` and the language servers never get them.
+    #[serde(default)]
+    pub sandbox_keep_env: Vec<String>,
     /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
     /// pylsp, typescript-language-server, gopls, clangd) and new ones.
     #[serde(default)]
@@ -128,6 +133,17 @@ pub const BUILTIN_HIDDEN_IN_HOME: &[&str] = &[
     ".docker",
     ".netrc",
     ".password-store",
+    ".config/gh",
+    ".git-credentials",
+    ".npmrc",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".pypirc",
+    ".config/rclone",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".config/google-chrome",
+    ".config/chromium",
 ];
 
 /// Host services reachable through unix sockets that the namespace sandbox hides: the
@@ -176,6 +192,7 @@ impl Config {
                 .iter()
                 .map(|p| expand_home(p, home.as_deref()))
                 .collect(),
+            keep_env: self.sandbox_keep_env.clone(),
             ..SandboxTuning::default()
         };
         if let Some(size) = &self.sandbox_tmp_size {
@@ -563,6 +580,22 @@ cache_read = 0.0
                 "{want} missing from {paths:?}"
             );
         }
+        // the credential files of the common tools are all there
+        for tool in [
+            ".config/gh",
+            ".git-credentials",
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".pypirc",
+            ".config/rclone",
+            ".local/share/keyrings",
+            ".mozilla",
+            ".config/google-chrome",
+            ".config/chromium",
+        ] {
+            assert!(paths.contains(&home.join(tool)), "{tool}");
+        }
         // nothing is resolved here: that happens for every command
         assert!(paths.contains(&PathBuf::from("/home/u/.gnupg")));
         let tuning = with_home(home, || c.sandbox_tuning().unwrap());
@@ -573,6 +606,23 @@ cache_read = 0.0
                 PathBuf::from("/run/user/1000/podman/podman.sock")
             ]
         );
+    }
+
+    #[test]
+    fn kept_variables_reach_the_sandbox_settings() {
+        assert!(
+            Config::default()
+                .sandbox_tuning()
+                .unwrap()
+                .keep_env
+                .is_empty()
+        );
+        let c = Config::parse("sandbox_keep_env = [\"GH_TOKEN\", \"AWS_PROFILE\"]").unwrap();
+        assert_eq!(
+            c.sandbox_tuning().unwrap().keep_env,
+            ["GH_TOKEN", "AWS_PROFILE"]
+        );
+        assert!(Config::parse("sandbox_keep_env = \"GH_TOKEN\"").is_err());
     }
 
     #[test]
