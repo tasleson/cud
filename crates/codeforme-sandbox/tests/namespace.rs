@@ -487,6 +487,18 @@ fn mounts_cannot_be_undone_from_inside() {
     assert_eq!(o.stdout, "0\ndone\n", "{} {:?}", o.stderr, o.report);
 }
 
+/// Whether a user namespace cannot be made at all from inside a user namespace here, as
+/// opposed to the sandbox itself being what stops it (it never is: only the kernel limits
+/// nesting, via `user.max_user_namespaces` or a security module).
+fn nested_userns_refused_by_kernel() -> bool {
+    std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n == 0)
+        || std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
+}
+
 #[test]
 fn a_nested_user_namespace_cannot_reveal_hidden_paths() {
     require_namespaces!();
@@ -510,9 +522,17 @@ fn a_nested_user_namespace_cannot_reveal_hidden_paths() {
     let mut spec = w.spec(&script);
     spec.landlock = false;
     let o = run(&spec);
+    // The mounts must stop a nested namespace: where the kernel refuses `unshare` there is
+    // nothing to test (printed), but any other failure of it must fail the test.
     if o.stdout.contains("unshare:") {
+        if !nested_userns_refused_by_kernel() {
+            panic!(
+                "unshare failed although user namespaces work here: {}",
+                o.stdout
+            );
+        }
         eprintln!(
-            "SKIP: nested user namespaces are not allowed inside the sandbox: {}",
+            "SKIP: nested user namespaces are refused here: {}",
             o.stdout
         );
         return;
