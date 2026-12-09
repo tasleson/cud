@@ -312,8 +312,9 @@ fn configure(cmd: &mut Command, spec: &Spec<'_>) {
     for k in spec.env_remove {
         cmd.env_remove(k);
     }
-    // SAFETY: the closure only calls `setsid`, which is async-signal-safe. It is added before
-    // any sandbox closure and so runs first.
+    // SAFETY: the closure only calls `setsid`, which is async-signal-safe. `pre_exec`
+    // closures run in the order they were added, and callers add theirs after this one, so
+    // `setsid` happens first.
     unsafe {
         cmd.pre_exec(detach_from_terminal);
     }
