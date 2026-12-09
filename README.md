@@ -725,7 +725,8 @@ Search requests are not redirected (a key must not follow one), and share the `[
 Unlike page fetches, they honour the system proxy settings (`HTTPS_PROXY` and the like): the endpoint
 is one you chose, often on a LAN where a proxy may be needed, so the Brave key goes through whatever proxy
 you configured. A Brave `url` that is plain `http` is refused when the config loads unless its host is
-loopback, since the key would travel in clear text.
+loopback, since the key would travel in clear text. A literal `api_key` with characters that cannot be
+in an HTTP header is refused at load too (the message does not repeat the key).
 
 Rules (see Permissions) match the host of a `web_fetch`:
 

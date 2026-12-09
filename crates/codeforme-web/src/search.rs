@@ -162,7 +162,15 @@ impl BackendConfig {
     pub fn validate(&self) -> Result<(), SearchError> {
         match self {
             BackendConfig::SearxNg { url } => searxng_url(url).map(drop),
-            BackendConfig::Brave { url, .. } => brave_endpoint(url.as_deref()).map(drop),
+            BackendConfig::Brave { url, key } => {
+                brave_endpoint(url.as_deref())?;
+                // a key written in the config is checked now; one from the environment can
+                // only be checked when it is read
+                match key {
+                    KeySource::Literal(key) => key_header(key.trim()).map(drop),
+                    KeySource::Env(_) => Ok(()),
+                }
+            }
         }
     }
 }
@@ -459,6 +467,21 @@ mod tests {
             key: KeySource::Literal("k".into()),
         };
         assert!(build_backend(&config, Duration::from_secs(1), 1024).is_err());
+    }
+
+    #[test]
+    fn a_literal_key_that_cannot_be_a_header_is_refused_at_load() {
+        let brave = |key: KeySource| BackendConfig::Brave { url: None, key };
+        let bad = brave(KeySource::Literal("sec\nret-key".into()));
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("header"), "{err}");
+        assert!(!err.contains("ret-key"), "the key is not echoed: {err}");
+        assert!(
+            brave(KeySource::Literal(" fine-key\n".into()))
+                .validate()
+                .is_ok()
+        );
+        assert!(brave(KeySource::Env("BRAVE_KEY".into())).validate().is_ok());
     }
 
     #[test]
