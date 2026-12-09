@@ -4,6 +4,7 @@
 
 use crate::client::{BoxRead, BoxWrite};
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 /// What to start.
 pub struct LaunchRequest<'a> {
@@ -14,6 +15,9 @@ pub struct LaunchRequest<'a> {
     /// The project root the server serves.
     pub cwd: &'a Path,
     pub env: &'a [(String, String)],
+    /// Fires when the caller no longer wants the server: a launcher that waits for it to be
+    /// ready gives up then.
+    pub cancel: &'a CancellationToken,
 }
 
 /// The ends of a started server.
@@ -45,6 +49,10 @@ pub trait Launcher: Send + Sync {
         locate_program(program, cwd)
     }
 
+    /// Start the server. It may block until the server is ready to run (a sandbox is set up
+    /// first), so a caller on an async runtime must not do it on a thread that cannot spare
+    /// the time; the server also dies with the thread that started it, so it must be one
+    /// that lives as long as the session (see `Manager`).
     fn launch(&self, req: &LaunchRequest<'_>) -> std::io::Result<Transport>;
 }
 

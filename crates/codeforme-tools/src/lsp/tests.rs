@@ -2,6 +2,7 @@ use super::tools::Shower;
 use super::*;
 use crate::testutil::Fixture;
 use crate::walk::Visibility;
+use codeforme_core::CancellationToken;
 use codeforme_lsp::Position;
 use codeforme_lsp::fake::{MemLauncher, Options};
 use codeforme_lsp::position::Encoding;
@@ -638,6 +639,7 @@ mod launcher {
                 args: &args,
                 cwd: &workspace,
                 env: &env,
+                cancel: &CancellationToken::new(),
             })
             .unwrap();
         let mut out = String::new();
@@ -667,6 +669,7 @@ mod launcher {
                 args: &args,
                 cwd: &workspace,
                 env: &[],
+                cancel: &CancellationToken::new(),
             })
             .unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut t.writer, b"hello\n")

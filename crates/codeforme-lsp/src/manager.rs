@@ -3,7 +3,7 @@
 //! tried again for a while.
 
 use crate::LspError;
-use crate::launcher::{LaunchRequest, Launcher};
+use crate::launcher::{LaunchRequest, Launcher, Transport};
 use crate::server::{Server, SyncLimits, Timeouts};
 use crate::spec::{ServerSpec, find_root};
 use std::collections::HashMap;
@@ -190,6 +190,19 @@ impl Manager {
         }
     }
 
+    /// Launching may wait for a sandbox to be set up. It runs on this worker thread, which
+    /// the runtime replaces meanwhile, rather than on a `spawn_blocking` thread: a server
+    /// dies with the thread that started it (`PR_SET_PDEATHSIG`), and the runtime lets an
+    /// idle blocking thread go after a few seconds. A current-thread runtime has no other
+    /// worker to replace this one, and blocks.
+    fn launch_blocking(&self, request: &LaunchRequest<'_>) -> std::io::Result<Transport> {
+        let launch = || self.launcher.launch(request);
+        match tokio::runtime::Handle::current().runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(launch),
+            _ => launch(),
+        }
+    }
+
     async fn start(
         &self,
         spec: &Arc<ServerSpec>,
@@ -205,19 +218,22 @@ impl Manager {
             .launcher
             .locate(&spec.command, root)
             .unwrap_or_else(|| PathBuf::from(&spec.command));
-        let transport = self
-            .launcher
-            .launch(&LaunchRequest {
-                server: &spec.name,
-                program: &program,
-                args: &spec.args,
-                cwd: root,
-                env: &env,
-            })
-            .map_err(|e| LspError::Start {
-                server: spec.name.clone(),
-                reason: e.to_string(),
-            })?;
+        let request = LaunchRequest {
+            server: &spec.name,
+            program: &program,
+            args: &spec.args,
+            cwd: root,
+            env: &env,
+            cancel,
+        };
+        let launched = self.launch_blocking(&request);
+        if cancel.is_cancelled() && launched.is_err() {
+            return Err(LspError::Cancelled);
+        }
+        let transport = launched.map_err(|e| LspError::Start {
+            server: spec.name.clone(),
+            reason: e.to_string(),
+        })?;
         Server::start(spec, root, transport, &self.timeouts, self.limits, cancel).await
     }
 

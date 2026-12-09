@@ -125,12 +125,15 @@ fn request<'a>(
     cwd: &'a Path,
     env: &'a [(String, String)],
 ) -> LaunchRequest<'a> {
+    // never fired here; leaked so the request can borrow it like the others
+    let cancel: &'static CancellationToken = Box::leak(Box::new(CancellationToken::new()));
     LaunchRequest {
         server: "test",
         program,
         args,
         cwd,
         env,
+        cancel,
     }
 }
 
@@ -347,6 +350,25 @@ async fn a_server_that_cannot_be_executed_says_so_and_where_to_look(helper: Help
     );
 }
 
+async fn a_cancelled_start_gives_up_instead_of_waiting_for_the_sandbox(helper: Helper) {
+    let w = World::new();
+    let file = w.ws.join("a.rs");
+    std::fs::write(&file, "fn foo() {}\n").unwrap();
+    let launcher = LspSandboxLauncher::new(namespace_config(&helper, vec![]), w.ws.clone());
+    let entry = ServerEntry {
+        command: Some(this_exe().to_string_lossy().into_owned()),
+        args: Some(vec![FAKE_SERVER_ARG.into()]),
+        extensions: Some(vec!["rs".into()]),
+        ..ServerEntry::default()
+    };
+    let specs = merge_specs(&BTreeMap::from([("fake".to_string(), entry)])).unwrap();
+    let manager = Manager::new(specs, w.ws.clone(), Timeouts::default(), Arc::new(launcher));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = manager.server_for(&file, &cancel).await.err().unwrap();
+    assert!(matches!(err, codeforme_lsp::LspError::Cancelled), "{err}");
+}
+
 /// A real server, through the namespace: clangd finds the definition of `add` in a tiny project.
 async fn clangd_answers_through_the_namespace(helper: Helper) {
     if std::process::Command::new("clangd")
@@ -547,6 +569,7 @@ async fn run_all(filter: Option<&str>) -> usize {
         a_failed_set_up_is_an_error_that_says_why,
         the_fake_language_server_answers_through_the_namespace,
         a_server_that_cannot_be_executed_says_so_and_where_to_look,
+        a_cancelled_start_gives_up_instead_of_waiting_for_the_sandbox,
         clangd_answers_through_the_namespace,
         a_server_and_what_it_left_behind_die_when_it_is_dropped,
         a_server_dies_when_codeforme_dies,

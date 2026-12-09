@@ -571,6 +571,7 @@ fn exec_failure(errno: i32, text: &str) -> String {
 /// Start `spec.program` in the namespace sandbox with a pipe for each of its standard
 /// streams, wait until the sandbox is set up and the program is about to run, and hand over
 /// the child with a [`NamespaceGuard`] on init. A set-up that fails is an error that says why.
+/// It stops waiting (and ends what it started) when `cancel` fires.
 ///
 /// Like every server, it dies with this process (see [`die_with_parent`]: start it from a
 /// thread that lives as long as the session) and is killed through init's pidfd when the
@@ -583,6 +584,7 @@ pub(crate) fn spawn_namespace_server(
     spec: &Spec<'_>,
     plan: &NamespacePlan,
     workspace: &Path,
+    cancel: &CancellationToken,
 ) -> std::io::Result<NamespaceServer> {
     let (mut child, status) = spawn_namespace(spec, plan, workspace, Some(Stdio::piped()))?;
     // from here a failure drops the guard, which ends whatever the helper started
@@ -605,6 +607,12 @@ pub(crate) fn spawn_namespace_server(
             if report.exec && !handle.waiting_for_init() {
                 break;
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled while the sandbox was starting",
+            ));
         }
         if let Some(exit) = child.try_wait()? {
             return Err(std::io::Error::other(setup_failure(&format!(

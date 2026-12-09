@@ -148,7 +148,7 @@ impl Launcher for SandboxLauncher {
             Prepared::Refused(msg) => Err(std::io::Error::other(msg)),
             Prepared::Namespace(plan) => {
                 tracing::debug!("starting {:?} in the namespace sandbox", spec.program);
-                let server = spawn_namespace_server(&spec, &plan, &self.workspace)?;
+                let server = spawn_namespace_server(&spec, &plan, &self.workspace, req.cancel)?;
                 let why_it_ended = server.why_it_ended();
                 self.add_notes(server.notes);
                 let mut child = server.child;
