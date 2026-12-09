@@ -57,14 +57,16 @@ pub struct Blocked {
 }
 
 /// The IPv4 address an IPv6 address stands for (mapped `::ffff:a.b.c.d`, the deprecated
-/// IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules
+/// IPv4-compatible `::a.b.c.d`, IPv4-translated (SIIT) `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules
 /// apply to it as well. (Teredo and the NAT64 local-use prefix hide it too well to be
 /// read, and are blocked outright instead.)
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = ip.octets();
     if let Some(v4) = ip.to_ipv4_mapped() {
         Some(v4)
-    } else if o[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+    } else if o[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+        || o[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0]
+    {
         Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
     } else if o[..12] == [0; 12] && !matches!(o[12..], [0, 0, 0, 0 | 1]) {
         // `::` and `::1` are the unspecified and loopback addresses, not IPv4-compatible
@@ -231,6 +233,11 @@ mod tests {
             ("::192.168.1.1", Some("private")),
             ("::808:808", None),
             ("::2", Some("unspecified")), // 0.0.0.2 is in 0.0.0.0/8
+            // IPv4-translated (SIIT, `::ffff:0:0:0/96`)
+            ("::ffff:0:127.0.0.1", Some("loopback")),
+            ("::ffff:0:a9fe:a9fe", Some("link-local")),
+            ("::ffff:0:10.0.0.1", Some("private")),
+            ("::ffff:0:808:808", None),
             // ranges that are blocked whatever they hold
             ("2001::1", Some("Teredo tunnel")),
             (
