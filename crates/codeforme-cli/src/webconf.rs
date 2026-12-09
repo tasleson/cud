@@ -37,7 +37,7 @@ pub struct SearchSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebSection {
-    /// Time allowed for a whole fetch or search, redirects and robots.txt included.
+    /// Time allowed for a whole fetch or search, redirects included.
     pub timeout_secs: Option<u64>,
     /// Largest response body read, in KiB.
     pub max_body_kib: Option<usize>,

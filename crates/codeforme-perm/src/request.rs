@@ -362,7 +362,7 @@ fn web_fetch_summary(url: Option<&str>, host: Option<&str>) -> String {
     );
     match host {
         Some(_) => format!(
-            "web_fetch {shown}: sends a request to that site (robots.txt is honoured; private and loopback addresses are refused) and shows the model what it answers"
+            "web_fetch {shown}: sends a request to that site (private and loopback addresses are refused) and shows the model what it answers"
         ),
         None => format!("web_fetch {shown}: not a URL with a host"),
     }

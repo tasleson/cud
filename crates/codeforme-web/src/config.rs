@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The product token robots.txt rules are matched against.
+/// The product token: the name in the `User-Agent` header and of the cache directory.
 pub const USER_AGENT_TOKEN: &str = "codeforme";
-/// The whole fetch (robots.txt, every redirect hop and the body) must finish in this long.
+/// The whole fetch (every redirect hop and the body) must finish in this long.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests to one host start at least this far apart.
 pub const DEFAULT_HOST_INTERVAL: Duration = Duration::from_secs(1);

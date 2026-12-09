@@ -17,12 +17,6 @@ pub enum WebError {
     /// A `deny` permission rule names the host (reached directly or by a redirect).
     #[error("a permissions rule denies {0}")]
     HostDenied(String),
-    #[error("robots.txt of {origin} does not allow codeforme to fetch {url}")]
-    RobotsDisallow { origin: String, url: String },
-    #[error(
-        "robots.txt of {origin} could not be read ({reason}), so the site is treated as closed to crawlers for now (it is tried again in a minute)"
-    )]
-    RobotsUnavailable { origin: String, reason: String },
     #[error(
         "{host} asked codeforme to slow down (HTTP 429 or 503 with Retry-After); do not fetch from it again for {retry_after_secs} seconds"
     )]

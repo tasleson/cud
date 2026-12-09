@@ -3,7 +3,7 @@
 //!
 //! A page fetch is a request the model chose, so everything here is about limiting it: only
 //! http and https, no private or loopback addresses unless the user allowed them (checked on
-//! the addresses a connection really uses), robots.txt honoured, bounded time, size and
+//! the addresses a connection really uses), paced requests to each host, bounded time, size and
 //! redirects, and a bounded cache on disk. What comes back is text to be shown to the model
 //! as untrusted data; fencing it is the tool's job.
 
@@ -17,7 +17,6 @@ mod error;
 mod extract;
 mod pace;
 mod resolver;
-mod robots;
 mod search;
 mod tree;
 

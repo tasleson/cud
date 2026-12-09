@@ -22,8 +22,8 @@ pub struct WebSettings {
     pub search: Option<BackendConfig>,
 }
 
-/// The web tools of a session, sharing one client (and with it the robots.txt and page
-/// caches).
+/// The web tools of a session, sharing one client (and with it the page cache and the
+/// per-host pacing).
 #[derive(Clone)]
 pub struct Web {
     fetch: Arc<WebClient>,
@@ -87,8 +87,6 @@ fn tool_error(e: WebError) -> ToolError {
     match e {
         WebError::Blocked(_)
         | WebError::HostDenied(_)
-        | WebError::RobotsDisallow { .. }
-        | WebError::RobotsUnavailable { .. }
         | WebError::Scheme(_)
         | WebError::UserInfo(_) => ToolError::Denied(e.to_string()),
         other => ToolError::Failed(other.to_string()),

@@ -1,15 +1,14 @@
-//! The page fetcher: address rules, robots.txt, redirects, limits, extraction, cache.
+//! The page fetcher: address rules, pacing, redirects, limits, extraction, cache.
 
 use crate::addr::AddressPolicy;
 use crate::body::read_capped;
 use crate::cache::{DiskCache, Entry};
-use crate::config::{USER_AGENT_TOKEN, WebConfig, default_cache_dir, user_agent};
+use crate::config::{WebConfig, default_cache_dir, user_agent};
 use crate::content::{self, Kind};
 use crate::error::{WebError, error_chain};
 use crate::extract::{Method, convert};
 use crate::pace::{Pacer, backoff_for};
 use crate::resolver::GuardedResolver;
-use crate::robots::{ROBOTS_MAX_BYTES, RobotsCache, Rules};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use reqwest::{Response, Url};
 use std::sync::Arc;
@@ -21,7 +20,6 @@ const ACCEPT_VALUE: &str = "text/html, application/xhtml+xml, text/plain, text/m
 const UNKNOWN_TYPE: &str = "unknown type";
 const MODE_ARTICLE: &str = "article";
 const MODE_FULL_PAGE: &str = "full";
-const ROBOTS_PATH: &str = "/robots.txt";
 
 /// What to fetch and how.
 pub struct FetchRequest<'a> {
@@ -57,7 +55,6 @@ pub struct WebClient {
     policy: Arc<AddressPolicy>,
     config: WebConfig,
     cache: Option<DiskCache>,
-    robots: RobotsCache,
     pacer: Pacer,
 }
 
@@ -112,7 +109,6 @@ impl WebClient {
             policy,
             config,
             cache,
-            robots: RobotsCache::default(),
             pacer,
         })
     }
@@ -187,20 +183,16 @@ impl WebClient {
         Ok(())
     }
 
-    /// GET `url`, following redirects by hand: every hop is vetted and, for a page, checked
-    /// against robots.txt before anything is sent to it. Returns the last URL and its response.
+    /// GET `url`, following redirects by hand: every hop is vetted and paced before
+    /// anything is sent to it. Returns the last URL and its response.
     async fn follow(
         &self,
         mut url: Url,
         request: &FetchRequest<'_>,
-        robots: bool,
     ) -> Result<(Url, Response), WebError> {
         let max = self.config.max_redirects;
         for hop in 0..=max {
             self.vet(&url, request)?;
-            if robots {
-                self.check_robots(&url, request).await?;
-            }
             let host = host_key(&url).unwrap_or_default();
             self.pacer.wait(&host).await?;
             let response = self
@@ -237,64 +229,6 @@ impl WebClient {
         Err(WebError::TooManyRedirects(max))
     }
 
-    async fn check_robots(&self, url: &Url, request: &FetchRequest<'_>) -> Result<(), WebError> {
-        let origin = url.origin().ascii_serialization();
-        let rules = match self.robots.get(&origin) {
-            Some(rules) => rules,
-            None => {
-                // boxed: reading robots.txt follows redirects, which is this function's caller
-                let rules = Box::pin(self.read_robots(&origin, request)).await?;
-                self.robots.insert(&origin, rules)
-            }
-        };
-        let allowed = match &*rules {
-            Rules::AllowAll => true,
-            Rules::Listed(robot) => robot.allowed(url.as_str()),
-            Rules::DenyAll(reason) => {
-                return Err(WebError::RobotsUnavailable {
-                    origin,
-                    reason: reason.clone(),
-                });
-            }
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(WebError::RobotsDisallow {
-                origin,
-                url: url.to_string(),
-            })
-        }
-    }
-
-    /// The rules of `origin`. An address the rules refuse is an error of the fetch itself
-    /// (it is the page's own host); any other trouble reading robots.txt closes the site.
-    async fn read_robots(
-        &self,
-        origin: &str,
-        request: &FetchRequest<'_>,
-    ) -> Result<Rules, WebError> {
-        let Ok(url) = Url::parse(&format!("{origin}{ROBOTS_PATH}")) else {
-            return Ok(Rules::AllowAll);
-        };
-        let response = match self.follow(url, request, false).await {
-            Ok((_, response)) => response,
-            Err(e @ (WebError::Blocked(_) | WebError::HostDenied(_))) => return Err(e),
-            Err(e) => return Ok(Rules::DenyAll(e.to_string())),
-        };
-        let status = response.status();
-        if status.is_client_error() {
-            return Ok(Rules::AllowAll);
-        }
-        if !status.is_success() {
-            return Ok(Rules::DenyAll(format!("HTTP {}", status.as_u16())));
-        }
-        Ok(match read_capped(response, ROBOTS_MAX_BYTES).await {
-            Ok((body, _)) => Rules::parse(USER_AGENT_TOKEN, &body),
-            Err(e) => Rules::DenyAll(e),
-        })
-    }
-
     async fn fetch_uncached(
         &self,
         url: Url,
@@ -302,7 +236,7 @@ impl WebClient {
         request: &FetchRequest<'_>,
     ) -> Result<Page, WebError> {
         let requested = url.to_string();
-        let (final_url, response) = self.follow(url, request, true).await?;
+        let (final_url, response) = self.follow(url, request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(WebError::Status {

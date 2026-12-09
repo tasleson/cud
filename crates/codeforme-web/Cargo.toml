@@ -1,6 +1,6 @@
 [package]
 name = "codeforme-web"
-description = "Web page fetching and search for codeforme: address rules, robots.txt, extraction, cache"
+description = "Web page fetching and search for codeforme: address rules, pacing, extraction, cache"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
@@ -23,7 +23,6 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-texting_robots.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

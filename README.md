@@ -36,7 +36,7 @@ loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
 `codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
 checkpoints, conversation storage, sandbox), `codeforme-lint` (linter detection,
 command lines and output parsers for `lint`), `codeforme-lsp` (the language server client),
-`codeforme-web` (page fetching, address rules, robots.txt, extraction and cache, and the search backends),
+`codeforme-web` (page fetching, address rules, pacing, extraction and cache, and the search backends),
 `codeforme-perm` (permission engine),
 `codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
 `codeforme-cli` (the `codeforme` binary).
@@ -689,12 +689,10 @@ Where a fetch may go:
   `127.0.0.1` typed as an address, or a redirect to it. Note that a host name in `allow` allows
   every address that name resolves to, including link-local ones such as the `169.254.169.254` cloud
   metadata address, so allow only names you control; an address or CIDR entry is the narrower choice.
-- robots.txt is read once an hour per origin and applied to the page and to every redirect
-  target, with the user agent `codeforme/<version>` (the product and version, nothing about
-  the user or the machine). A group for `codeforme` wins over `*`. A missing robots.txt
-  (4xx) allows everything; one that cannot be read (5xx, network error) closes the site, as
-  RFC 9309 says, but only for a minute, so one flaky request does not lock the origin for the
-  hour (the error says it will be tried again). Crawl delays are not applied.
+- robots.txt is not consulted. `web_fetch` gets one URL the user approved (the user is asked
+  before each site is contacted), as a browser does when a person clicks a link, and robots.txt
+  is for crawlers; requests are paced instead (below). The user agent is `codeforme/<version>`
+  (the product and version, nothing about the user or the machine).
 - Requests are paced: those to one host (redirect hops included, a cached page sends none)
   start at least `host_interval_ms` apart (default 1000; 0 turns the spacing off; at most an hour), queuing
   when several fetches name the same host. A host that answers HTTP 429, or 503 with a
@@ -702,7 +700,7 @@ Where a fetch may go:
   seconds for a 429 without one; never more than 10 minutes). Meanwhile a fetch to it fails
   at once, without sending anything, and the error tells the model how many seconds to wait.
   The wait for a slot counts against `timeout_secs`.
-- A fetch has `timeout_secs` for everything (robots.txt, every hop, the body) and reads at most
+- A fetch has `timeout_secs` for everything (every hop, the body) and reads at most
   `max_body_kib` of a body, stopping the download there; a page longer than that is
   converted from its beginning and marked. Cancelling (Ctrl-C) stops it at once.
 
@@ -713,8 +711,8 @@ session) expired ones and then the oldest-written ones (reading does not refresh
 first in, first out) are deleted to stay roughly under `cache_max_mib` (default 64; it can be
 exceeded briefly between scans). The file work runs off the async worker threads, and `cache = false` turns it off. The cache keeps
 what was fetched for the URL asked for. A cached page is served only if `deny` rules still allow the host
-it ended at after redirects and the address rules still allow it when it is an IP address; robots.txt
-and name resolution are not repeated for it, since nothing is sent. Only that final host is
+it ended at after redirects and the address rules still allow it when it is an IP address; name
+resolution and pacing are not repeated for it, since nothing is sent. Only that final host is
 re-checked: the hosts of the redirect hops in between are not, so a `deny` rule added after a
 page was cached does not drop a cached page that merely passed through that host.
 
@@ -805,7 +803,7 @@ lsp_timeout_secs = 30    # each language server request (see "Language servers")
 lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
 
 [web]                    # web_fetch and web_search (see "Web research"); every key is optional
-timeout_secs = 30        # a whole fetch or search, robots.txt and redirects included
+timeout_secs = 30        # a whole fetch or search, redirects included
 max_body_kib = 2048      # response bytes read; the rest is dropped and the page marked cut
 max_redirects = 5
 host_interval_ms = 1000  # least time between two requests to one host; 0 = no spacing
@@ -932,7 +930,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      `reqwest`, the main content is extracted with `dom_smoothie` (a port of Mozilla's
      Readability) and returned as Markdown, with `htmd` converting the whole page when
      Readability finds no article. Search goes through a pluggable backend (self-hosted
-     SearXNG, or Brave Search). Every fetch honours robots.txt (`texting_robots`), has size, time
+     SearXNG, or Brave Search). Every fetch is paced per host, has size, time
      and redirect limits, and refuses private, loopback and link-local addresses (checked on the
      resolved address, against DNS rebinding, and on every redirect) unless allowed. Results are
      cached on disk. Fetched text is passed to the model as untrusted data, never as
