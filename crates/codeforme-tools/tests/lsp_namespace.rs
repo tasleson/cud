@@ -28,12 +28,12 @@ const READY: &str = "ready";
 const ESCAPER_SECONDS: &str = "48151";
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
     // the helper must be the very first thing in the process: no threads yet
-    if let Some(source) = first.as_deref().and_then(codeforme_sandbox::helper_source) {
+    if let Some(source) = codeforme_sandbox::helper_source(std::env::args_os().skip(1)) {
         std::process::exit(codeforme_sandbox::helper_main(source));
     }
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

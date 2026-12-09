@@ -39,15 +39,24 @@ pub enum SpecSource {
     Fd,
 }
 
-/// The source selected by the helper's first argument, or `None` if it is not one.
-pub fn helper_source(arg: &OsStr) -> Option<SpecSource> {
-    if arg == crate::HELPER_ARG {
-        Some(SpecSource::Stdin)
-    } else if arg == crate::HELPER_FD_ARG {
-        Some(SpecSource::Fd)
+/// The source selected by the helper's arguments (without the program name), or `None` if
+/// they are not a helper invocation: the hidden argument and nothing after it. A binary that
+/// is run by hand with extra arguments is not the helper.
+pub fn helper_source<I>(args: I) -> Option<SpecSource>
+where
+    I: IntoIterator,
+    I::Item: AsRef<OsStr>,
+{
+    let mut args = args.into_iter();
+    let first = args.next()?;
+    let source = if first.as_ref() == crate::HELPER_ARG {
+        SpecSource::Stdin
+    } else if first.as_ref() == crate::HELPER_FD_ARG {
+        SpecSource::Fd
     } else {
-        None
-    }
+        return None;
+    };
+    args.next().is_none().then_some(source)
 }
 
 /// Run as the helper; returns the process exit status.
@@ -228,5 +237,22 @@ fn run(status: &Status, source: SpecSource) -> Result<i32, String> {
                 Err(e) => Err(format!("cannot wait for init: {e}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_needs_exactly_its_hidden_argument() {
+        let source = |args: &[&str]| helper_source(args);
+        assert_eq!(source(&["__sandbox"]), Some(SpecSource::Stdin));
+        assert_eq!(source(&["__sandbox-spec-fd"]), Some(SpecSource::Fd));
+        assert_eq!(source(&[]), None);
+        assert_eq!(source(&["__sandbox", "run"]), None);
+        assert_eq!(source(&["__sandbox-spec-fd", ""]), None);
+        assert_eq!(source(&["run", "__sandbox"]), None);
+        assert_eq!(source(&["__sandbox2"]), None);
     }
 }
