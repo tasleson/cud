@@ -233,6 +233,12 @@ fn imports_unsafe(root: &Node<'_>, source: &[u8]) -> bool {
 
 /// Does the Go function around `node` declare a variable, constant or parameter named
 /// `unsafe`, so that the name there is not the package?
+///
+/// Known limitation: this is a syntactic approximation, not Go scope analysis. It looks
+/// anywhere in the enclosing function, so a declaration that comes after the use, or in a
+/// nested block the use is not in, still hides a real `unsafe.Pointer` use. A shadowing name
+/// declared outside the function (package level, or a closure's outer function) is not seen,
+/// so a use of that variable can be reported as the package.
 fn declares_unsafe(node: Node<'_>, source: &[u8]) -> bool {
     let Some(function) = std::iter::successors(Some(node), |n| n.parent()).find(|n| {
         matches!(

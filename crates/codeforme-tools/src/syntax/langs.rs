@@ -302,7 +302,7 @@ const GO_RISKS: &[(&str, &str)] = &[
         "(call_expression function: (identifier) @risk (#eq? @risk \"panic\"))",
     ),
     // only reported when the file imports "unsafe" and the name is not a local one: see
-    // `find_risky_code::is_unsafe_package`
+    // `find_risky_code::imports_unsafe` and `find_risky_code::declares_unsafe`
     (
         "unsafe",
         "(selector_expression operand: (identifier) @risk (#eq? @risk \"unsafe\"))",
