@@ -5,7 +5,9 @@
 //! sandbox helper (it must start single-threaded, before anything else), the scripted
 //! language server, and the owner of a server that is killed to see the server follow. The
 //! test program starts itself for each. Where unprivileged namespaces are unavailable it
-//! prints `SKIP` and passes.
+//! reports the tests that need them as `SKIP` and passes. A name filter that matches no test
+//! fails either way, and flags that would change what is run (`--list`, `--exact`, ...) are an
+//! error, not ignored.
 
 use codeforme_core::CancellationToken;
 use codeforme_lsp::fake::Options;
@@ -30,15 +32,13 @@ const ESCAPER_SECONDS: &str = "48151";
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tests that run, and mean something, where namespaces are unavailable.
 const NO_NAMESPACE_TESTS: [&str; 2] = ["landlock_fallback", "libtest_flags"];
-/// Flags of the libtest command line that take their value as the next argument.
-const FLAGS_WITH_VALUE: [&str; 6] = [
-    "--test-threads",
-    "--skip",
-    "--format",
-    "--color",
-    "--logfile",
-    "-Z",
-];
+/// Flags of the libtest command line that this runner accepts and has nothing to do for:
+/// the tests print as they go, and run one after the other.
+const HARMLESS_FLAGS: [&str; 4] = ["--nocapture", "--show-output", "-q", "--quiet"];
+/// Harmless flags that take their value as the next argument (or after an `=`).
+const HARMLESS_FLAGS_WITH_VALUE: [&str; 2] = ["--test-threads", "--color"];
+/// The exit status for a command line that is not understood.
+const USAGE_ERROR: i32 = 2;
 
 fn main() {
     // the helper must be the very first thing in the process: no threads yet
@@ -59,7 +59,14 @@ fn main() {
         }
         _ => {
             let args: Vec<String> = std::env::args().skip(1).collect();
-            let failed = runtime.block_on(run_all(name_filter(&args)));
+            let filter = match name_filter(&args) {
+                Ok(filter) => filter,
+                Err(why) => {
+                    eprintln!("error: {why}");
+                    std::process::exit(USAGE_ERROR);
+                }
+            };
+            let failed = runtime.block_on(run_all(filter));
             std::process::exit(i32::from(failed > 0));
         }
     }
@@ -522,17 +529,23 @@ async fn the_landlock_fallback_and_the_refusal_are_visible(_: Helper) {
 async fn libtest_flags_are_not_test_names(_: Helper) {
     let filter = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        name_filter(&args).map(str::to_string)
+        name_filter(&args).map(|f| f.map(str::to_string))
     };
-    assert_eq!(filter(&[]), None);
-    assert_eq!(filter(&["--nocapture"]), None);
-    assert_eq!(filter(&["--test-threads", "1", "--nocapture"]), None);
-    assert_eq!(filter(&["--test-threads=1"]), None);
-    assert_eq!(filter(&["--skip", "clangd", "--nocapture"]), None);
+    assert_eq!(filter(&[]), Ok(None));
+    assert_eq!(filter(&["--nocapture"]), Ok(None));
+    assert_eq!(filter(&["--test-threads", "1", "--nocapture"]), Ok(None));
+    assert_eq!(filter(&["--test-threads=1", "-q"]), Ok(None));
     assert_eq!(
-        filter(&["--nocapture", "clangd"]).as_deref(),
-        Some("clangd")
+        filter(&["--nocapture", "clangd"]),
+        Ok(Some("clangd".to_string()))
     );
+    // what would change the selection is refused, not ignored
+    for bad in ["--list", "--exact", "--ignored", "--skip", "--bogus", "-Z"] {
+        let err = filter(&[bad, "x"]).unwrap_err();
+        assert!(err.contains(bad) && err.contains("unsupported"), "{err}");
+    }
+    assert!(filter(&["--test-threads"]).is_err());
+    assert!(filter(&["a", "b"]).is_err());
 }
 
 // ---- the runner ----
@@ -546,19 +559,35 @@ macro_rules! test_list {
     };
 }
 
-/// The test name filter on the command line: the first argument that is neither a flag nor
-/// the value of one. The libtest flags (`--nocapture`, `--test-threads 1`, ...) mean nothing
-/// to this runner and must not be mistaken for a name.
-fn name_filter(args: &[String]) -> Option<&str> {
+/// The test name filter on the command line: the one argument that is neither a flag nor the
+/// value of one. Only the harmless libtest flags are accepted; any other (`--list`,
+/// `--exact`, `--ignored`, `--skip`, ...) would change what is run and this runner does not
+/// implement it, so it is an error rather than something quietly ignored.
+fn name_filter(args: &[String]) -> std::result::Result<Option<&str>, String> {
+    let mut filter = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if FLAGS_WITH_VALUE.contains(&arg.as_str()) {
-            args.next();
-        } else if !arg.starts_with('-') {
-            return Some(arg);
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+        if HARMLESS_FLAGS_WITH_VALUE.contains(&flag) {
+            if !arg.contains('=') && args.next().is_none() {
+                return Err(format!("{arg} needs a value"));
+            }
+        } else if HARMLESS_FLAGS.contains(&arg.as_str()) {
+            continue;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unsupported argument `{arg}`: this runner takes one test name filter and only \
+                 accepts {}, {}",
+                HARMLESS_FLAGS.join(" "),
+                HARMLESS_FLAGS_WITH_VALUE.join(" ")
+            ));
+        } else if filter.replace(arg.as_str()).is_some() {
+            return Err(format!(
+                "unsupported argument `{arg}`: only one test name filter is supported"
+            ));
         }
     }
-    None
+    Ok(filter)
 }
 
 async fn run_all(filter: Option<&str>) -> usize {
@@ -585,12 +614,15 @@ async fn run_all(filter: Option<&str>) -> usize {
     };
     let mut failed = 0;
     let mut ran = 0;
+    let mut skipped = 0;
     for (name, test) in tests {
         if filter.is_some_and(|f| !name.contains(f)) {
             continue;
         }
         // these do not need the namespace backend (the fallback one is about its absence)
         if !namespaces && !NO_NAMESPACE_TESTS.iter().any(|t| name.contains(t)) {
+            skipped += 1;
+            println!("test {name} ... SKIP (needs the namespace sandbox)");
             continue;
         }
         ran += 1;
@@ -621,8 +653,9 @@ async fn run_all(filter: Option<&str>) -> usize {
             }
         }
     }
-    println!("\ntests run: {ran}, failed: {failed}");
-    if ran == 0 && namespaces {
+    println!("\ntests run: {ran}, skipped: {skipped}, failed: {failed}");
+    // a filter that names nothing is a mistake, with or without namespaces
+    if ran + skipped == 0 {
         println!("FAILED: no test matches {filter:?}");
         failed += 1;
     }
