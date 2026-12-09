@@ -15,10 +15,10 @@ mod config;
 mod content;
 mod error;
 mod extract;
-mod markup;
 mod resolver;
 mod robots;
 mod search;
+mod tree;
 
 pub use addr::{AddressPolicy, Blocked, blocked_reason};
 pub use client::{FetchRequest, Page, WebClient, host_key};

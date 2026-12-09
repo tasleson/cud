@@ -1,6 +1,6 @@
 //! HTML to Markdown: the main article by Readability, or the whole page.
 
-use crate::markup;
+use crate::tree;
 use dom_smoothie::{Config, Readability};
 use htmd::HtmlToMarkdown;
 use serde::{Deserialize, Serialize};
@@ -9,11 +9,12 @@ use url::Url;
 /// Pages with more elements than this are converted whole rather than scored by
 /// Readability, whose cost grows with the element count.
 const MAX_ELEMENTS_TO_PARSE: usize = 50_000;
-/// Pages nested deeper than this are not parsed at all. `htmd` recurses once per element
-/// and Readability is super-linear in the depth, so a hostile page a few KB long can
-/// overflow the stack or take minutes. Real pages are a few dozen levels deep.
+/// Pages whose parsed tree is deeper than this are flattened to text rather than converted.
+/// `htmd` recurses once per element and Readability is super-linear in the depth, so a
+/// hostile page a few KB long can overflow the stack or take minutes. Real pages are a few
+/// dozen levels deep.
 pub const MAX_NESTING_DEPTH: usize = 256;
-/// Pages with more elements than this are not parsed at all.
+/// Pages whose parsed tree has more elements than this are flattened to text.
 pub const MAX_ELEMENTS: usize = 400_000;
 /// The extraction thread's stack. The depth cap keeps the libraries far below it; the
 /// size is a second line of defence (the memory is only reserved, not used).
@@ -60,19 +61,23 @@ fn non_empty(s: &str) -> Option<String> {
 /// Convert `html`, fetched from `url`. With `full_page` the Readability step is skipped.
 /// Otherwise the whole page is the fallback when Readability finds no article.
 pub fn html_to_markdown(html: &str, url: &Url, full_page: bool) -> Result<Extracted, String> {
-    let shape = markup::shape(html, MAX_NESTING_DEPTH, MAX_ELEMENTS);
-    if shape.max_depth > MAX_NESTING_DEPTH || shape.elements > MAX_ELEMENTS {
-        return Ok(Extracted {
-            title: None,
-            markdown: markup::plain_text(html),
-            method: Method::PlainText,
-        });
-    }
+    // Parse once, with the tree builder the libraries use, and measure the real tree: a
+    // scan of the markup cannot predict what html5ever makes of malformed input.
+    let doc = match tree::parse(html, MAX_NESTING_DEPTH, MAX_ELEMENTS) {
+        tree::Page::Tree(doc) => doc,
+        tree::Page::Text(markdown) => {
+            return Ok(Extracted {
+                title: None,
+                markdown,
+                method: Method::PlainText,
+            });
+        }
+    };
     let config = Config {
         max_elements_to_parse: MAX_ELEMENTS_TO_PARSE,
         ..Config::default()
     };
-    let readability = Readability::new(html, Some(url.as_str()), Some(config));
+    let readability = Readability::with_document(doc, Some(url.as_str()), Some(config));
     let mut title = None;
     let mut article = None;
     if let Ok(mut r) = readability {
@@ -211,7 +216,7 @@ mod tests {
         let html = nested(MAX_NESTING_DEPTH - PAGE_LEVELS + 1, "visible text");
         let got = timed(html, false).await;
         assert_eq!(got.method, Method::PlainText);
-        assert_eq!(got.markdown, "Deep visible text");
+        assert_eq!(got.markdown, "Deep\nvisible text");
     }
 
     #[tokio::test]
@@ -221,11 +226,77 @@ mod tests {
         for full_page in [false, true] {
             let got = timed(html.clone(), full_page).await;
             assert_eq!(got.method, Method::PlainText);
-            assert_eq!(got.markdown, "Deep still readable & shown");
+            assert_eq!(got.markdown, "Deep\nstill readable & shown");
         }
         // the plain path alone is safe on a small stack too
         let got = html_to_markdown(&html, &url(), false).unwrap();
         assert_eq!(got.method, Method::PlainText);
+    }
+
+    /// Markup that a tag scanner reads as flat but html5ever nests `n` deep.
+    fn hostile_pages(n: usize) -> Vec<(&'static str, String)> {
+        let rep = |unit: &str| unit.repeat(n);
+        vec![
+            ("comment <!-->", format!("<!-->{}", rep("<div>"))),
+            ("comment <!--->", format!("<!--->{}", rep("<div>"))),
+            ("comment --!>", format!("<!-- a --!>{}", rep("<div>"))),
+            ("quote in tag name", format!("<div '>{}", rep("<div>"))),
+            ("quote in value", format!("<div a=b'>{}", rep("<div>"))),
+            ("quote in end tag", format!("</div '>{}", rep("<div>"))),
+            ("quote in bogus comment", format!("<!' >{}", rep("<div>"))),
+            ("svg style", format!("<svg><style>{}", rep("<g>"))),
+            ("svg script", format!("<svg><script>{}", rep("<g>"))),
+            ("svg div", format!("<svg><div>{}", rep("<div/>"))),
+            (
+                "svg foreignObject",
+                format!("<svg><foreignObject>{}", rep("<div/>")),
+            ),
+            ("svg desc", format!("<svg><desc>{}", rep("<span/>"))),
+            ("math mi", format!("<math><mi>{}", rep("<span/>"))),
+            ("object in div", rep("<div><object></div>")),
+            ("marquee in div", rep("<div><marquee></div>")),
+            ("td in div", rep("<div><table><td></div>")),
+            ("object in li", format!("<ul>{}", rep("<li><object></li>"))),
+            ("adoption b", rep("<b><div></b>")),
+            ("adoption font", rep("<font><div></font>")),
+            ("adoption a", rep("<a><div></a>")),
+            ("implied tbody", rep("<table><td>")),
+            ("well-formed", rep("<div>")),
+        ]
+    }
+
+    fn check_hostile(n: usize, full_page: bool, only: &[&str]) {
+        let pages = hostile_pages(n);
+        for (name, body) in pages
+            .into_iter()
+            .filter(|(name, _)| only.is_empty() || only.contains(name))
+        {
+            let html = format!("<html><body>{body}visible text</body></html>");
+            let started = std::time::Instant::now();
+            // on the test thread's small stack: the plain-text path must not recurse
+            let got = html_to_markdown(&html, &url(), full_page).unwrap();
+            assert_eq!(got.method, Method::PlainText, "{name}");
+            assert!(got.markdown.contains("visible text"), "{name}");
+            assert!(
+                started.elapsed() < QUICK,
+                "{name} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn markup_that_tricks_a_tag_scanner_is_still_cut_off() {
+        check_hostile(2_000, false, &[]);
+        check_hostile(2_000, true, &[]);
+    }
+
+    #[test]
+    fn hostile_markup_a_hundred_thousand_deep_is_plain_text() {
+        // the quadratic parse and the recursive converters are what this guards against
+        let some = ["comment <!-->", "svg div", "adoption font", "well-formed"];
+        check_hostile(100_000, false, &some);
+        check_hostile(100_000, true, &["comment <!-->"]);
     }
 
     #[tokio::test]
@@ -233,6 +304,6 @@ mod tests {
         let html = format!("<body>{}tail</body>", "<i>x</i>".repeat(MAX_ELEMENTS));
         let got = timed(html, false).await;
         assert_eq!(got.method, Method::PlainText);
-        assert!(got.markdown.ends_with("x tail"), "{}", &got.markdown[..20]);
+        assert!(got.markdown.ends_with("xtail"), "{}", &got.markdown[..20]);
     }
 }

@@ -8,10 +8,12 @@ license.workspace = true
 
 [dependencies]
 codeforme-core.workspace = true
+dom_query.workspace = true
 dom_smoothie.workspace = true
 encoding_rs.workspace = true
 futures.workspace = true
 htmd.workspace = true
+html5ever.workspace = true
 ipnet.workspace = true
 mime.workspace = true
 async-trait.workspace = true

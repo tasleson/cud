@@ -26,6 +26,7 @@ clap = { version = "4", features = ["derive"] }
 diffy = "0.5"
 directories = "6"
 # Readability port: finds the main content of an HTML page.
+dom_query = "0.30"
 dom_smoothie = "0.20"
 # Library only: the default `cli` feature pulls in the command line front end.
 duplihere = { git = "https://github.com/tasleson/duplihere.git", rev = "b2c30d4b9c56bc2981df4e73a6fe363679fa34fc", default-features = false }
@@ -43,6 +44,7 @@ grep-searcher = "0.1"
 h2 = "0.4"
 # Whole-page HTML to Markdown, for pages Readability finds no article in.
 htmd = "0.7"
+html5ever = "0.40"
 httpdate = "1"
 hyper = "1"
 ignore = "0.4"
