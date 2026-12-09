@@ -45,7 +45,6 @@ const DEV_LINKS: &[(&str, &str)] = &[
     ("stdout", "/proc/self/fd/1"),
     ("stderr", "/proc/self/fd/2"),
 ];
-const TMP_DIR: &str = "tmp";
 /// Where the new root is put for the `pivot_root` (see [`setup`]).
 const ANCHOR: &str = "/proc";
 /// Test hook: behave as on a kernel without `mount_setattr` (Linux before 5.12).
@@ -174,23 +173,38 @@ struct Sources {
     git: Option<OwnedFd>,
     writes: Vec<(PathBuf, OwnedFd)>,
     dev_nodes: Vec<(&'static str, OwnedFd)>,
+    exposed: Vec<Exposed>,
     proc_fs: OwnedFd,
+}
+
+/// A path to bind back into a hidden directory.
+struct Exposed {
+    path: PathBuf,
+    is_dir: bool,
+    clone: OwnedFd,
 }
 
 /// The state while the new root is being filled.
 struct Root<'a> {
     fd: OwnedFd,
     status: &'a Status,
-    /// `/tmp` is ours, so directories may be created below it.
-    tmp_mounted: bool,
+    /// Directories whose contents are our own (a tmpfs we made), below which mount points
+    /// may be created: `/tmp`, and a hidden directory while exposed paths are put back in it.
+    own: Vec<PathBuf>,
 }
 
 impl Root<'_> {
-    /// Resolve `path` below the root; directories below our own `/tmp` are created when
-    /// missing, nothing anywhere else is.
-    fn resolve(&self, path: &Path, create_in_tmp: bool) -> io::Result<OwnedFd> {
+    /// Whether `dir` is our own, so that something may be created in it.
+    fn is_own(&self, dir: &Path) -> bool {
+        self.own.iter().any(|o| dir.starts_with(o))
+    }
+
+    /// Resolve `path` below the root; directories below our own tmpfs (see `own`) are created
+    /// when missing and `create` is set, nothing anywhere else is.
+    fn resolve(&self, path: &Path, create: bool) -> io::Result<OwnedFd> {
         let names = components(path).map_err(io::Error::other)?;
         let mut cur = self.fd.try_clone()?;
+        let mut parent = PathBuf::from("/");
         for (i, name) in names.iter().enumerate() {
             let last = i + 1 == names.len();
             let flags = if last {
@@ -209,20 +223,53 @@ impl Root<'_> {
             };
             cur = match step(&cur) {
                 Ok(fd) => fd,
-                Err(e)
-                    if e == rustix::io::Errno::NOENT
-                        && create_in_tmp
-                        && self.tmp_mounted
-                        && i >= 1
-                        && names[0] == TMP_DIR =>
-                {
+                Err(e) if e == rustix::io::Errno::NOENT && create && self.is_own(&parent) => {
                     mkdirat(&cur, *name, Mode::from_raw_mode(0o755))?;
                     step(&cur)?
                 }
                 Err(e) => return Err(e.into()),
             };
+            parent.push(name);
         }
         Ok(cur)
+    }
+
+    /// Resolve `path`, a place to mount something that is a directory or (`is_dir` false) a
+    /// file, making it (and its parents) when it is missing inside our own tmpfs.
+    fn mount_point(&self, path: &Path, is_dir: bool) -> io::Result<OwnedFd> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return self.resolve(path, false);
+        };
+        let dir = self.resolve(parent, true)?;
+        let open = |dir: &OwnedFd| {
+            openat2(
+                dir,
+                name,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+        };
+        match open(&dir) {
+            Err(e) if e == rustix::io::Errno::NOENT && self.is_own(parent) => {
+                if is_dir {
+                    mkdirat(&dir, name, Mode::from_raw_mode(0o755))?;
+                } else {
+                    openat(
+                        &dir,
+                        name,
+                        OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::WRONLY
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o444),
+                    )?;
+                }
+                Ok(open(&dir)?)
+            }
+            other => Ok(other?),
+        }
     }
 
     /// Mount `source` on `path`. A place that cannot be found or resolved safely is `Ok(false)`
@@ -286,6 +333,7 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
         git,
         writes,
         dev_nodes,
+        exposed,
         proc_fs,
     } = sources;
 
@@ -324,7 +372,7 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
     let mut root = Root {
         fd: open_root()?,
         status,
-        tmp_mounted: false,
+        own: Vec::new(),
     };
 
     // /tmp: private to the namespace.
@@ -335,7 +383,9 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
             nosuid_nodev(),
         ),
     )?;
-    root.tmp_mounted = root.mount_on(tmp.as_fd(), Path::new("/tmp"), false, "no private /tmp")?;
+    if root.mount_on(tmp.as_fd(), Path::new("/tmp"), false, "no private /tmp")? {
+        root.own.push(PathBuf::from("/tmp"));
+    }
 
     // /proc of the new PID namespace.
     if !root.mount_on(proc_fs.as_fd(), Path::new("/proc"), false, "no /proc")? {
@@ -374,9 +424,14 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
         root.mount_on(fd.as_fd(), path, true, "not made writable")?;
     }
 
-    // Hidden paths.
+    // Hidden paths, with the exposed ones put back.
     for p in &spec.hide_paths {
-        hide(&root, &p.to_path_buf())?;
+        let path = p.to_path_buf();
+        let inside: Vec<&Exposed> = exposed
+            .iter()
+            .filter(|e| e.path != path && e.path.starts_with(&path))
+            .collect();
+        hide(&root, &path, &inside)?;
     }
 
     // `.git` read-only on top of the writable workspace.
@@ -420,7 +475,7 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
                 .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory) =>
         {
             let clone = ctx("cannot clone .git", clone_tree(fd.as_fd(), true))?;
-            match sys::set_tree_readonly(clone.as_fd()) {
+            match sys::set_readonly(clone.as_fd(), true) {
                 Ok(()) => Some(clone),
                 Err(e) => {
                     notes.push(format!(".git is NOT protected: it cannot be made read-only ({e}; this needs Linux 5.12)"));
@@ -456,6 +511,36 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
             Err(e) if is_enoent(&e) => {}
             Err(e) => notes.push(format!(
                 "not made writable: {} ({})",
+                path.display(),
+                resolve_reason(e)
+            )),
+        }
+    }
+
+    let mut exposed = Vec::new();
+    for p in &spec.expose_paths {
+        let path = p.to_path_buf();
+        // only a path below a hidden one needs to be brought back
+        if !spec
+            .hide_paths
+            .iter()
+            .any(|h| path != h.to_path_buf() && path.starts_with(h.to_path_buf()))
+        {
+            continue;
+        }
+        match open_below(host_root.as_fd(), &path, OFlags::empty()) {
+            Ok(fd) => {
+                let is_dir = ctx("cannot examine an exposed path", fstat(&fd))
+                    .map(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)?;
+                exposed.push(Exposed {
+                    path,
+                    is_dir,
+                    clone: ctx("cannot clone an exposed path", clone_tree(fd.as_fd(), true))?,
+                });
+            }
+            Err(e) if is_enoent(&e) => {}
+            Err(e) => notes.push(format!(
+                "not exposed: {} ({})",
                 path.display(),
                 resolve_reason(e)
             )),
@@ -498,7 +583,7 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
     if std::env::var_os(FORCE_REMOUNT_ENV).is_none() {
         ctx(
             "cannot make the host read-only (this needs Linux 5.12)",
-            sys::set_tree_readonly(host.as_fd()),
+            sys::set_readonly(host.as_fd(), true),
         )?;
     }
     Ok((
@@ -508,6 +593,7 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
             git,
             writes,
             dev_nodes,
+            exposed,
             proc_fs,
         },
         notes,
@@ -574,8 +660,22 @@ fn build_dev(root: &Root<'_>, nodes: Vec<(&'static str, OwnedFd)>) -> Result<()>
     Ok(())
 }
 
-/// Cover `path`: an empty read-only directory, or an empty file (`/dev/null`).
-fn hide(root: &Root<'_>, path: &Path) -> Result<()> {
+/// The empty tmpfs that covers a hidden directory; it is read-only unless something must still
+/// be put into it.
+fn directory_cover(writable_for_now: bool) -> Result<OwnedFd> {
+    let mut attrs = nosuid_nodev() | MountAttrFlags::MOUNT_ATTR_NOEXEC;
+    if !writable_for_now {
+        attrs |= MountAttrFlags::MOUNT_ATTR_RDONLY;
+    }
+    ctx(
+        "cannot make a cover for a hidden directory",
+        new_tmpfs(&[("size", "4k"), ("mode", "0555")], attrs),
+    )
+}
+
+/// Cover `path`: an empty read-only directory, or an empty file (`/dev/null`). The
+/// `exposed` paths below a hidden directory are bound back in afterwards.
+fn hide(root: &Root<'_>, path: &Path, exposed: &[&Exposed]) -> Result<()> {
     let target = match root.resolve(path, false) {
         Ok(fd) => fd,
         Err(e) if is_enoent(&e) => return Ok(()),
@@ -589,16 +689,9 @@ fn hide(root: &Root<'_>, path: &Path) -> Result<()> {
         }
     };
     let kind = ctx("cannot examine a hidden path", fstat(&target))?;
-    let cover = if FileType::from_raw_mode(kind.st_mode) == FileType::Directory {
-        ctx(
-            "cannot make a cover for a hidden directory",
-            new_tmpfs(
-                &[("size", "4k"), ("mode", "0555")],
-                nosuid_nodev()
-                    | MountAttrFlags::MOUNT_ATTR_NOEXEC
-                    | MountAttrFlags::MOUNT_ATTR_RDONLY,
-            ),
-        )?
+    let is_dir = FileType::from_raw_mode(kind.st_mode) == FileType::Directory;
+    let cover = if is_dir {
+        directory_cover(!exposed.is_empty())?
     } else {
         match root
             .resolve(Path::new("/dev/null"), false)
@@ -617,7 +710,43 @@ fn hide(root: &Root<'_>, path: &Path) -> Result<()> {
     ctx(
         format!("cannot hide {}", path.display()),
         attach(cover.as_fd(), target.as_fd()),
-    )
+    )?;
+    if is_dir && !exposed.is_empty() {
+        expose_in_cover(root, path, exposed)?;
+    }
+    Ok(())
+}
+
+/// Bind the `exposed` paths back into the cover of `dir`, then make the cover read-only.
+/// The cover is our own tmpfs, which is the only place where the mount points are made.
+fn expose_in_cover(root: &Root<'_>, dir: &Path, exposed: &[&Exposed]) -> Result<()> {
+    let mut own = Root {
+        fd: ctx("cannot copy the root descriptor", root.fd.try_clone())?,
+        status: root.status,
+        own: vec![dir.to_path_buf()],
+    };
+    for e in exposed {
+        let placed = own
+            .mount_point(&e.path, e.is_dir)
+            .map_err(resolve_reason)
+            .and_then(|target| {
+                attach(e.clone.as_fd(), target.as_fd()).map_err(|err| err.to_string())
+            });
+        if let Err(why) = placed {
+            root.status
+                .note(format!("not exposed: {} ({why})", e.path.display()));
+        }
+    }
+    own.own.clear();
+    let cover = ctx("cannot find the hidden directory", own.resolve(dir, false))?;
+    // not recursive: what was bound back keeps its own access
+    if let Err(e) = sys::set_readonly(cover.as_fd(), false) {
+        root.status.note(format!(
+            "{} is hidden, but its cover could not be made read-only ({e})",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// One line of `/proc/self/mountinfo`.

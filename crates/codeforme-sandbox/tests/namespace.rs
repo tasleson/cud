@@ -968,3 +968,89 @@ fn the_tmp_size_limits_what_the_command_can_write_there() {
     spec.tmp_size = "8m".into();
     assert_eq!(run(&spec).stdout, "wrote-3m\nwrote-500k\n");
 }
+
+/// Shell function `c NAME PATH` that reports whether a unix socket can be connected to.
+const CONNECT_FN: &str = r#"c() { python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); p=sys.argv[1]; s.connect(chr(0)+p[1:] if p[0]==chr(64) else p)' "$2" 2>/dev/null && echo "$1 connected" || echo "$1 refused"; }; "#;
+
+macro_rules! require_python {
+    () => {
+        if !tool_exists("python3") {
+            eprintln!("SKIP: python3 is not installed");
+            return;
+        }
+    };
+}
+
+#[test]
+fn unix_sockets_below_hidden_paths_are_unreachable_unless_exposed() {
+    require_namespaces!();
+    require_python!();
+    let w = World::new();
+    let rd = w.home.join("run");
+    std::fs::create_dir_all(rd.join("keep")).unwrap();
+    std::fs::create_dir_all(rd.join("deeper/inner")).unwrap();
+    let hidden = std::os::unix::net::UnixListener::bind(rd.join("bus")).unwrap();
+    let kept = std::os::unix::net::UnixListener::bind(rd.join("keep/agent.sock")).unwrap();
+    let deep = std::os::unix::net::UnixListener::bind(rd.join("deeper/inner/s.sock")).unwrap();
+    let other = std::os::unix::net::UnixListener::bind(w.home.join("plain.sock")).unwrap();
+    let mut spec = w.spec(&format!(
+        "{CONNECT_FN}c hidden {r}/bus; c exposed {r}/keep/agent.sock; c deep {r}/deeper/inner/s.sock; \
+         c outside-hidden {h}/plain.sock; ls -A {r} | tr '\\n' ' '; echo; \
+         touch {r}/new 2>/dev/null || echo cover-readonly; \
+         rm {r}/keep/agent.sock 2>/dev/null || echo cannot-remove",
+        r = rd.display(),
+        h = w.home.display()
+    ));
+    spec.hide_paths.push(rd.as_path().into());
+    spec.expose_paths = vec![
+        rd.join("keep/agent.sock").as_path().into(),
+        rd.join("deeper/inner/s.sock").as_path().into(),
+        rd.join("missing.sock").as_path().into(),
+    ];
+    let o = run(&spec);
+    assert_eq!(
+        o.stdout,
+        "hidden refused\nexposed connected\ndeep connected\noutside-hidden connected\n\
+         deeper keep \ncover-readonly\ncannot-remove\n",
+        "{} {:?}",
+        o.stderr,
+        o.report
+    );
+    // nothing was made on the host
+    assert!(!rd.join("new").exists());
+    assert!(!rd.join("missing.sock").exists());
+    drop((hidden, kept, deep, other));
+}
+
+#[test]
+fn abstract_unix_sockets_of_the_host_are_unreachable_where_landlock_can_scope_them() {
+    require_namespaces!();
+    require_python!();
+    if !codeforme_sandbox::confine::abstract_sockets_scoped() {
+        eprintln!("SKIP: this kernel cannot scope abstract unix sockets (Landlock ABI 6)");
+        return;
+    }
+    use std::os::linux::net::SocketAddrExt;
+    let w = World::new();
+    let name = format!("cfm-abstract-{}", std::process::id());
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let _host = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+    let script = format!(
+        "{CONNECT_FN}c host @{name}; \
+         python3 -c 'import socket; a=socket.socket(socket.AF_UNIX); a.bind(\"\\0cfm-inside\"); a.listen(); \
+         b=socket.socket(socket.AF_UNIX); b.connect(\"\\0cfm-inside\"); print(\"inside connected\")'"
+    );
+    let o = run(&w.spec(&script));
+    assert_eq!(
+        o.stdout, "host refused\ninside connected\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    // without Landlock the host's socket is reachable: the mounts cannot hide it
+    let mut spec = w.spec(&script);
+    spec.landlock = false;
+    assert!(
+        run(&spec).stdout.starts_with("host connected"),
+        "scoping is Landlock's"
+    );
+}

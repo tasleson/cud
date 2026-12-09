@@ -1,5 +1,6 @@
 //! The Landlock ruleset: reads everywhere, writes only in the workspace, `/tmp`, the device
-//! nodes of `/dev` and some extra directories.
+//! nodes of `/dev` and some extra directories, and no connecting to abstract unix sockets
+//! made outside it.
 //!
 //! It is the whole sandbox when the namespace backend is unavailable, and a second layer
 //! inside the namespace. Landlock rights apply to everything beneath a directory and cannot
@@ -8,7 +9,7 @@
 
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr,
+    RulesetCreated, RulesetCreatedAttr, Scope,
 };
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,16 @@ pub fn available() -> Result<(), landlock::RulesetError> {
         .handle_access(AccessFs::from_all(MIN_ABI))
         .and_then(|r| r.create())
         .map(drop)
+}
+
+/// Whether the kernel can stop the command from connecting to abstract unix sockets of
+/// processes outside it (Landlock ABI 6, Linux 6.12).
+pub fn abstract_sockets_scoped() -> bool {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(Scope::AbstractUnixSocket)
+        .and_then(|r| r.create())
+        .is_ok()
 }
 
 fn rule(path: &Path, access: landlock::BitFlags<AccessFs>) -> Option<PathBeneath<PathFd>> {
@@ -58,6 +69,11 @@ pub fn build(
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(all)?
+        // Abstract unix sockets belong to the network namespace, which the command shares
+        // with the host unless the network is off: the session bus, X11 and other services
+        // listen there and no mount can hide them. A domain may only connect to the ones
+        // made inside it. Kernels before 6.12 leave this out (best effort).
+        .scope(Scope::AbstractUnixSocket)?
         .create()?;
     for r in rules.into_iter().flatten() {
         ruleset = ruleset.add_rule(r)?;

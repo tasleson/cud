@@ -23,9 +23,10 @@ struct MountAttr {
     userns_fd: u64,
 }
 
-/// Make the mount tree behind `fd` (a detached one from `open_tree`) read-only, every mount
-/// in it. `ENOSYS` means a kernel older than Linux 5.12.
-pub fn set_tree_readonly(fd: BorrowedFd<'_>) -> io::Result<()> {
+/// Make the mount behind `fd` (a detached one from `open_tree`, or an attached one's root)
+/// read-only, and with `recursive` every mount in its tree. `ENOSYS` means a kernel older
+/// than Linux 5.12.
+pub fn set_readonly(fd: BorrowedFd<'_>, recursive: bool) -> io::Result<()> {
     let attr = MountAttr {
         attr_set: MOUNT_ATTR_RDONLY,
         attr_clr: 0,
@@ -39,7 +40,7 @@ pub fn set_tree_readonly(fd: BorrowedFd<'_>) -> io::Result<()> {
             SYS_MOUNT_SETATTR,
             fd.as_raw_fd(),
             c"".as_ptr(),
-            AT_EMPTY_PATH | AT_RECURSIVE,
+            AT_EMPTY_PATH | if recursive { AT_RECURSIVE } else { 0 },
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )

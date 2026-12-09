@@ -84,6 +84,10 @@ pub struct Spec {
     pub write_paths: Vec<OsBytes>,
     /// Paths covered with an empty read-only directory or an empty file.
     pub hide_paths: Vec<OsBytes>,
+    /// Paths inside a hidden directory that stay visible: each is bound back from the host
+    /// over the empty cover, by descriptor and without following symbolic links. Absolute.
+    #[serde(default)]
+    pub expose_paths: Vec<OsBytes>,
     /// False gives the command an empty network namespace with only loopback up.
     pub network: bool,
     /// Apply a Landlock ruleset (if the kernel has one) on top of the mounts.
@@ -105,6 +109,7 @@ impl Spec {
             workspace: workspace.into(),
             write_paths: Vec::new(),
             hide_paths: Vec::new(),
+            expose_paths: Vec::new(),
             network: true,
             landlock: true,
             tmp_size: default_tmp_size(),
@@ -161,6 +166,9 @@ impl Spec {
         }
         for p in &self.hide_paths {
             absolute("the hidden path", p)?;
+        }
+        for p in &self.expose_paths {
+            absolute("the exposed path", p)?;
         }
         parse_tmp_size(&self.tmp_size)?;
         Ok(())
