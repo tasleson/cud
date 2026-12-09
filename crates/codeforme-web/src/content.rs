@@ -76,9 +76,11 @@ fn meta_charset(head: &[u8]) -> Option<&'static Encoding> {
     while let Some(off) = text[pos..].find('<') {
         let at = pos + off;
         let rest = &text[at..];
-        if let Some(comment) = rest.strip_prefix("<!--") {
+        if rest.starts_with("<!--") {
             // a comment hides any tags in it; one that is never closed hides the rest
-            pos = at + 4 + comment.find("-->")? + 3;
+            // `<!-->` and `<!--->` are empty comments, so look for the end from the
+            // second dash of the opener
+            pos = at + 2 + rest[2..].find("-->")? + 3;
         } else if is_meta_start(rest) {
             let end = tag_end(rest);
             if let Some(found) = charset_in(&rest[..end]) {
@@ -281,6 +283,11 @@ mod tests {
             // a commented-out tag does not count; a tag after the comment does
             (b"<!-- <meta charset=iso-8859-1> -->", false),
             (b"<!-- x --><meta charset=iso-8859-1>", true),
+            (b"<!--><meta charset=iso-8859-1>", true),
+            (b"<!---><meta charset=iso-8859-1>", true),
+            (b"<!----><meta charset=iso-8859-1>", true),
+            (b"<!-- --><meta charset=iso-8859-1>", true),
+            (b"<!--x--><meta charset=iso-8859-1>", true),
             (b"<!-- never closed <meta charset=iso-8859-1>", false),
             // a `>` inside quotes does not end the tag
             (b"<meta name=\"a>b\" charset=iso-8859-1>", true),
