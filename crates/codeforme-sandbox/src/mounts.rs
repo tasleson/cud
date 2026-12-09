@@ -215,8 +215,8 @@ impl Root<'_> {
         Ok(cur)
     }
 
-    /// Mount `source` on `path`; a failure to find the place is `Ok(false)` after a note,
-    /// and `what` says what is missing then.
+    /// Mount `source` on `path`. A place that cannot be found or resolved safely is `Ok(false)`
+    /// after a note that starts with `missing`.
     fn mount_on(
         &self,
         source: BorrowedFd<'_>,
@@ -393,14 +393,13 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
     // `.git` read-only on top of the writable workspace.
     if let Some(git) = git {
         let target = ws_path.join(".git");
-        if !root.mount_on(
+        // a failure is noted by `mount_on`
+        root.mount_on(
             git.as_fd(),
             &target,
             false,
             ".git is NOT protected: it could not be bound read-only",
-        )? {
-            status.note(".git is NOT protected: it could not be bound read-only");
-        }
+        )?;
     }
     Ok(())
 }
