@@ -257,11 +257,11 @@ fn effective_command(command: Option<Command>) -> Result<Command, ExitCode> {
 /// before clap and before the multi-threaded runtime is built.
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args
+    if let Some(source) = args
         .next()
-        .is_some_and(|a| a == codeforme_sandbox::HELPER_ARG)
+        .and_then(|a| codeforme_sandbox::helper_source(&a))
     {
-        let code = codeforme_sandbox::helper_main();
+        let code = codeforme_sandbox::helper_main(source);
         return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
     }
     run_cli()

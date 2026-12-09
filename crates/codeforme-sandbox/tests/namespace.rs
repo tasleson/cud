@@ -2,11 +2,11 @@
 //!
 //! Every test skips (printing why) where unprivileged user namespaces are unavailable.
 
-use codeforme_sandbox::launch::{Helper, launch, probe};
+use codeforme_sandbox::launch::{Helper, launch, launch_streaming, probe};
 use codeforme_sandbox::spec::Spec;
 use codeforme_sandbox::status::Report;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::OnceLock;
@@ -1069,4 +1069,122 @@ fn dot_git_stays_writable_when_the_spec_says_so() {
     let o = run(&spec);
     assert_eq!(o.stdout, "wrote\nhooked\n", "{} {:?}", o.stderr, o.report);
     assert!(w.ws.join(".git/hooks/pre-commit").exists());
+}
+
+/// A command started the way a language server is: its standard input and output stay
+/// the caller's, and the request travels on a descriptor of its own.
+struct Streaming {
+    child: Child,
+    status: codeforme_sandbox::launch::StatusPipe,
+}
+
+impl Streaming {
+    fn start(spec: &Spec) -> Streaming {
+        let l = launch_streaming(&helper(), spec).unwrap();
+        assert!(l.request.is_empty(), "nothing is written to its stdin");
+        let (mut command, status) = (l.command, l.status);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        drop(command);
+        Streaming { child, status }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+}
+
+#[test]
+fn a_long_lived_command_keeps_its_stdin_and_stdout_and_is_still_sandboxed() {
+    require_namespaces!();
+    let w = World::new();
+    let outside = w.home.join("outside");
+    // A request-reply loop, as a language server is: it answers each line as it comes. The
+    // request's descriptor (4) and the ones above must not reach it (3 is the shell's own
+    // pipe for `$(...)` here; the status pipe is covered by another test).
+    let script = format!(
+        "while read -r line; do \
+           case \"$line\" in \
+             probe) echo \"ssh=$(ls -A {home}/.ssh | wc -l) \
+                          write=$(echo x > {outside} 2>/dev/null && echo yes || echo no) \
+                          git=$(echo x >> .git/config 2>/dev/null && echo yes || echo no) \
+                          fds=$(for n in 4 5 6 7; do test -e /proc/$$/fd/$n && echo -n $n; done)\";; \
+             *) echo \"echo $line\";; \
+           esac; \
+         done",
+        home = w.home.display(),
+        outside = outside.display()
+    );
+    let mut s = Streaming::start(&w.spec(&script));
+    let mut lines = BufReader::new(s.child.stdout.take().unwrap()).lines();
+    // the process stays up between requests: each answer arrives before the next question
+    for word in ["one", "two"] {
+        s.send(word);
+        assert_eq!(lines.next().unwrap().unwrap(), format!("echo {word}"));
+    }
+    s.send("probe");
+    let reply = lines.next().unwrap().unwrap();
+    assert_eq!(reply, "ssh=0 write=no git=no fds=", "{:?}", s.status.poll());
+    assert!(!outside.exists());
+    // closing its stdin ends it, as for any process: the helper passes the status on
+    drop(s.child.stdin.take());
+    assert!(s.child.wait().unwrap().success());
+    assert!(s.status.poll().started());
+}
+
+#[test]
+fn a_long_lived_command_dies_with_its_owner_and_through_its_pidfd() {
+    require_namespaces!();
+    let w = World::new();
+    for (seconds, through_pidfd) in [("51511", false), ("52522", true)] {
+        let marker = format!("sleep\0{seconds}");
+        let marker = marker.as_str();
+        let mut s = Streaming::start(&w.spec(&format!("sleep {seconds} & wait")));
+        let mut init = 0;
+        for _ in 0..500 {
+            if let Some(p) = s.status.poll().init_pid {
+                init = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(init, 0, "no init pid reported");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(host_has_process_with(marker), "it is running");
+        if through_pidfd {
+            codeforme_sandbox::pidfd::PidFd::open(init)
+                .unwrap()
+                .kill()
+                .unwrap();
+        } else {
+            // the owner's handle is dropped: only the helper is killed, and init follows
+            s.child.kill().unwrap();
+        }
+        let _ = s.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host_has_process_with(marker) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !host_has_process_with(marker),
+            "the command outlived its owner (pidfd: {through_pidfd})"
+        );
+    }
+}
+
+#[test]
+fn a_streaming_launch_without_its_request_fails_clearly() {
+    require_namespaces!();
+    // the helper started by hand with the argument but no descriptor
+    let out = std::process::Command::new(HELPER)
+        .arg(codeforme_sandbox::HELPER_FD_ARG)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }

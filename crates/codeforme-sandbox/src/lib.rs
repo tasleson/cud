@@ -21,10 +21,18 @@ pub mod spec;
 pub mod status;
 mod sys;
 
-pub use helper::{EXIT_SETUP, helper_main};
+pub use helper::{EXIT_SETUP, SpecSource, helper_main, helper_source};
 pub use spec::Spec;
 
-/// The hidden first argument that makes the binary act as the helper.
+/// The hidden first argument that makes the binary act as the helper, with the request on
+/// its standard input (which the helper then replaces by `/dev/null`): the shell, whose
+/// standard input is empty anyway.
 pub const HELPER_ARG: &str = "__sandbox";
+/// The same, with the request on the descriptor [`SPEC_FD`] and the standard input left to
+/// the command: a language server talks to its client over standard input and output.
+pub const HELPER_FD_ARG: &str = "__sandbox-spec-fd";
+/// The descriptor that carries the request when the helper is started with
+/// [`HELPER_FD_ARG`]: a memory file, read from its start.
+pub const SPEC_FD: std::os::fd::RawFd = 4;
 /// The descriptor on which the helper and init report to their caller (see [`status`]).
 pub const STATUS_FD: std::os::fd::RawFd = 3;

@@ -2,12 +2,12 @@
 
 use crate::spec::Spec;
 use crate::status::Report;
-use crate::{HELPER_ARG, STATUS_FD};
-use rustix::fs::{OFlags, fcntl_setfl};
+use crate::{HELPER_ARG, HELPER_FD_ARG, SPEC_FD, STATUS_FD};
+use rustix::fs::{MemfdFlags, OFlags, SeekFrom, fcntl_setfl, memfd_create, seek};
 use rustix::io::fcntl_dupfd_cloexec;
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,12 @@ use std::time::{Duration, Instant};
 
 /// The running executable, whichever path it was started by (and even if that was replaced).
 const CURRENT_EXE: &str = "/proc/self/exe";
-/// Lowest descriptor number the open helper may have.
-const MIN_HELPER_FD: RawFd = STATUS_FD + 1;
+/// Lowest descriptor number the open helper, and the parent's ends of the status pipe and of
+/// the request, may have: the child makes the last two descriptors [`STATUS_FD`] and
+/// [`SPEC_FD`] before the exec, which would change what `exec_path` names.
+const MIN_HELPER_FD: RawFd = SPEC_FD + 1;
+/// Name of the memory file that carries the request (it shows in `/proc/PID/fd`).
+const SPEC_MEMFD_NAME: &str = "codeforme-sandbox-request";
 const PROC_SELF_FD: &str = "/proc/self/fd";
 /// How long [`probe`] waits for the helper.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,8 +53,7 @@ impl Helper {
 
     /// Open `path` (close-on-exec, so it never reaches a command).
     pub fn open(path: &Path) -> io::Result<Helper> {
-        // Never below the status descriptor's number: the child makes that one the status
-        // pipe before the exec, which would change what `exec_path` names.
+        // Never below the descriptors the child sets up for the helper (see `MIN_HELPER_FD`).
         let exe = File::from(fcntl_dupfd_cloexec(File::open(path)?, MIN_HELPER_FD)?);
         Ok(Helper {
             exe: Arc::new(exe),
@@ -81,7 +84,9 @@ pub struct Launch {
     /// Set its environment, working directory and output, make it spawn, and then drop it
     /// (it owns the writing end of the status pipe, which must close).
     pub command: Command,
-    /// What to write to the helper's standard input, then close it.
+    /// What to write to the helper's standard input, then close it. Empty for
+    /// [`launch_streaming`], whose request is already on its way and whose standard input
+    /// is the caller's to set.
     pub request: Vec<u8>,
     pub status: StatusPipe,
     /// The command executes the helper's descriptor: keep it open until it has.
@@ -110,34 +115,77 @@ impl StatusPipe {
     }
 }
 
+/// How the request reaches the helper.
+enum Delivery {
+    /// On its standard input, written by the caller after the spawn.
+    Stdin,
+    /// In a memory file the child sees as [`SPEC_FD`].
+    Fd(OwnedFd),
+}
+
+/// Move `fd` to a number the child will not overwrite while it sets its descriptors up.
+fn above_child_fds(fd: impl std::os::fd::AsFd) -> io::Result<OwnedFd> {
+    Ok(fcntl_dupfd_cloexec(fd, MIN_HELPER_FD)?)
+}
+
+/// A memory file holding `bytes`, positioned at its start.
+fn request_file(bytes: &[u8]) -> io::Result<OwnedFd> {
+    let fd = memfd_create(SPEC_MEMFD_NAME, MemfdFlags::CLOEXEC)?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)?;
+    // The child shares this open file, and so its position.
+    seek(&file, SeekFrom::Start(0))?;
+    above_child_fds(file)
+}
+
 /// Prepare `helper` (the codeforme binary) to run `spec`. Standard input is a pipe for the
 /// request; output and the rest are the caller's to set.
 pub fn launch(helper: &Helper, spec: &Spec) -> io::Result<Launch> {
+    launch_with(helper, spec, Delivery::Stdin)
+}
+
+/// Like [`launch`], for a command that keeps its standard input: the request travels in a
+/// memory file on [`SPEC_FD`] instead, so the caller sets the standard streams, all of
+/// them, and nothing is written to the child after the spawn. For a language server, which
+/// is spoken to over its standard input for as long as it lives.
+pub fn launch_streaming(helper: &Helper, spec: &Spec) -> io::Result<Launch> {
+    launch_with(helper, spec, Delivery::Fd(request_file(&spec.to_bytes())?))
+}
+
+fn launch_with(helper: &Helper, spec: &Spec, delivery: Delivery) -> io::Result<Launch> {
     let (read, write) = pipe_with(PipeFlags::CLOEXEC)?;
     fcntl_setfl(&read, OFlags::NONBLOCK)?;
+    let write = above_child_fds(write)?;
     let mut command = Command::new(helper.exec_path());
-    command.arg(HELPER_ARG).stdin(Stdio::piped());
-    let write: OwnedFd = write;
-    // SAFETY: the closure only calls dup2 and fcntl, both async-signal-safe. It moves the
-    // writing end to the descriptor number the helper expects; `write` stays open in the
-    // parent until the command is dropped.
+    let mut moves = vec![(write, STATUS_FD)];
+    let request = match delivery {
+        Delivery::Stdin => {
+            command.arg(HELPER_ARG).stdin(Stdio::piped());
+            spec.to_bytes()
+        }
+        Delivery::Fd(fd) => {
+            command.arg(HELPER_FD_ARG);
+            moves.push((fd, SPEC_FD));
+            Vec::new()
+        }
+    };
+    // SAFETY: the closure only calls dup2, which is async-signal-safe. It moves each
+    // descriptor to the number the helper expects (dup2 clears close-on-exec on the copy);
+    // the originals are numbered above both targets, so no move overwrites a later source,
+    // and stay open in the parent until the command is dropped.
     unsafe {
         command.pre_exec(move || {
-            let fd = write.as_raw_fd();
-            if fd == STATUS_FD {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+            for (fd, target) in &moves {
+                if libc::dup2(fd.as_raw_fd(), *target) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-            } else if libc::dup2(fd, STATUS_FD) < 0 {
-                return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
     Ok(Launch {
         command,
-        request: spec.to_bytes(),
+        request,
         status: StatusPipe {
             file: std::fs::File::from(read),
             report: Report::default(),
@@ -161,11 +209,8 @@ pub fn probe(helper: &Helper) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", helper.name()))?;
     drop(command);
-    {
-        use std::io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&request);
-        }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&request);
     }
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let exit = loop {

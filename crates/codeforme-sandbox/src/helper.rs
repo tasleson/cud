@@ -10,8 +10,10 @@ use crate::status::{Message, Status};
 use crate::sys;
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::thread::{UnshareFlags, unshare_unsafe};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Exit status of the helper (and of init) when the sandbox could not be set up.
@@ -28,8 +30,28 @@ extern "C" fn forward(sig: libc::c_int) {
     }
 }
 
+/// Where the helper finds its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecSource {
+    /// On standard input, which the helper then replaces by `/dev/null`.
+    Stdin,
+    /// On [`crate::SPEC_FD`]; standard input is left to the command.
+    Fd,
+}
+
+/// The source selected by the helper's first argument, or `None` if it is not one.
+pub fn helper_source(arg: &OsStr) -> Option<SpecSource> {
+    if arg == crate::HELPER_ARG {
+        Some(SpecSource::Stdin)
+    } else if arg == crate::HELPER_FD_ARG {
+        Some(SpecSource::Fd)
+    } else {
+        None
+    }
+}
+
 /// Run as the helper; returns the process exit status.
-pub fn helper_main() -> i32 {
+pub fn helper_main(source: SpecSource) -> i32 {
     // SAFETY: nothing else in this process uses the descriptor.
     let Some(status) = (unsafe { Status::from_inherited() }) else {
         eprintln!(
@@ -38,7 +60,7 @@ pub fn helper_main() -> i32 {
         );
         return EXIT_SETUP;
     };
-    match run(&status) {
+    match run(&status, source) {
         Ok(code) => code,
         Err(msg) => {
             status.send(&Message::Error(msg));
@@ -88,10 +110,30 @@ fn require_single_thread() -> Result<(), String> {
     }
 }
 
-/// Standard input becomes `/dev/null` (it carried the request), and a standard stream that
-/// is a terminal does too: the sandboxed command must never reach the user's terminal
-/// (CVE-2017-5226, TIOCSTI).
-fn prepare_stdio() -> Result<(), String> {
+/// Read the request from where the caller put it.
+fn read_spec(source: SpecSource) -> Result<Spec, String> {
+    match source {
+        SpecSource::Stdin => Spec::read_from(std::io::stdin().lock().by_ref()),
+        SpecSource::Fd => {
+            // SAFETY: a plain query on a descriptor number.
+            if unsafe { libc::fcntl(crate::SPEC_FD, libc::F_GETFD) } < 0 {
+                return Err(format!(
+                    "no request on descriptor {} (the helper was started without one)",
+                    crate::SPEC_FD
+                ));
+            }
+            // SAFETY: open (checked above) and used by nothing else in this process; it is
+            // closed when `file` is dropped, so the command never sees it.
+            let file = unsafe { File::from_raw_fd(crate::SPEC_FD) };
+            Spec::read_from(&file)
+        }
+    }
+}
+
+/// A standard stream that is a terminal becomes `/dev/null`: the sandboxed command must
+/// never reach the user's terminal (CVE-2017-5226, TIOCSTI). So does standard input when it
+/// carried the request (`stdin_was_request`); otherwise it is the command's own.
+fn prepare_stdio(stdin_was_request: bool) -> Result<(), String> {
     let null = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -100,7 +142,9 @@ fn prepare_stdio() -> Result<(), String> {
     for fd in 0..3 {
         // SAFETY: isatty and dup2 on descriptor numbers and a descriptor we own.
         unsafe {
-            if (fd == 0 || libc::isatty(fd) == 1) && libc::dup2(null.as_raw_fd(), fd) < 0 {
+            if ((fd == 0 && stdin_was_request) || libc::isatty(fd) == 1)
+                && libc::dup2(null.as_raw_fd(), fd) < 0
+            {
                 return Err(format!(
                     "cannot redirect descriptor {fd}: {}",
                     std::io::Error::last_os_error()
@@ -125,11 +169,11 @@ fn write_map(file: &str, content: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write /proc/self/{file}: {e}"))
 }
 
-fn run(status: &Status) -> Result<i32, String> {
+fn run(status: &Status, source: SpecSource) -> Result<i32, String> {
     refuse_privileged()?;
     require_single_thread()?;
-    let spec = Spec::read_from(std::io::stdin().lock().by_ref())?;
-    prepare_stdio()?;
+    let spec = read_spec(source)?;
+    prepare_stdio(source == SpecSource::Stdin)?;
 
     // The caller's own ids, kept as they are inside: the command is not root there, and
     // the files it may write belong to the same user as outside.

@@ -2,12 +2,13 @@
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    if args
+    let source = args
         .next()
-        .is_some_and(|a| a == codeforme_sandbox::HELPER_ARG)
+        .and_then(|a| codeforme_sandbox::helper_source(&a));
+    if let Some(source) = source
         && args.next().is_none()
     {
-        std::process::exit(codeforme_sandbox::helper_main());
+        std::process::exit(codeforme_sandbox::helper_main(source));
     }
     eprintln!(
         "usage: codeforme-sandbox {} < request (an internal tool of codeforme)",

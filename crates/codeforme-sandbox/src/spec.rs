@@ -1,9 +1,11 @@
 //! What the helper is asked to run, as data.
 //!
-//! The spec travels over the helper's standard input as JSON, never through its command
-//! line: the command, the paths and the flags are chosen by the model or by files it can
-//! write, and an argument list can be parsed as options (the lesson of Flatpak's
-//! `--command` injection). The helper's only argument is [`crate::HELPER_ARG`].
+//! The spec travels to the helper as JSON, on its standard input or (for a command that
+//! keeps its own standard input) on [`crate::SPEC_FD`], never through its command line: the
+//! command, the paths and the flags are chosen by the model or by files it can write, and an
+//! argument list can be parsed as options (the lesson of Flatpak's `--command` injection).
+//! The helper's only argument says which of the two it is: [`crate::HELPER_ARG`] or
+//! [`crate::HELPER_FD_ARG`].
 
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
