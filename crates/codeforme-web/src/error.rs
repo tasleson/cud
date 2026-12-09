@@ -8,6 +8,10 @@ pub enum WebError {
     InvalidUrl(String, String),
     #[error("only http and https URLs can be fetched, not `{0}`")]
     Scheme(String),
+    #[error(
+        "the URL for {0} has a user name or password in it; web_fetch does not send or keep credentials, so remove them from the URL"
+    )]
+    UserInfo(String),
     #[error("{0}")]
     Blocked(#[from] Blocked),
     /// A `deny` permission rule names the host (reached directly or by a redirect).

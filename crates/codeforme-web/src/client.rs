@@ -160,7 +160,7 @@ impl WebClient {
         Url::parse(final_url).is_ok_and(|url| self.vet(&url, request).is_ok())
     }
 
-    /// Scheme, `deny` rules and, for a URL with an IP address in it (which no resolver sees),
+    /// Scheme, credentials in the URL, `deny` rules and, for a URL with an IP address in it (which no resolver sees),
     /// the address rules.
     fn vet(&self, url: &Url, request: &FetchRequest<'_>) -> Result<(), WebError> {
         if !matches!(url.scheme(), "http" | "https") {
@@ -168,6 +168,11 @@ impl WebClient {
         }
         let host = host_key(url)
             .ok_or_else(|| WebError::InvalidUrl(url.to_string(), "it has no host".into()))?;
+        // refused before anything is cached, logged or shown back, since the credentials
+        // would be written to disk and echoed to the model
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(WebError::UserInfo(host));
+        }
         if (request.host_denied)(&host) {
             return Err(WebError::HostDenied(host));
         }

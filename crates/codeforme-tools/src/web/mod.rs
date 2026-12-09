@@ -89,7 +89,8 @@ fn tool_error(e: WebError) -> ToolError {
         | WebError::HostDenied(_)
         | WebError::RobotsDisallow { .. }
         | WebError::RobotsUnavailable { .. }
-        | WebError::Scheme(_) => ToolError::Denied(e.to_string()),
+        | WebError::Scheme(_)
+        | WebError::UserInfo(_) => ToolError::Denied(e.to_string()),
         other => ToolError::Failed(other.to_string()),
     }
 }

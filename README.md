@@ -667,7 +667,8 @@ type are inside the block too, since a page chooses them; the note that a page w
 
 Where a fetch may go:
 
-- Only `http` and `https`. Addresses that are loopback, private (`10/8`, `172.16/12`,
+- Only `http` and `https`, and no user name or password in the URL (refused, so they are never
+  sent, cached or shown back). Addresses that are loopback, private (`10/8`, `172.16/12`,
   `192.168/16`), link-local (including the `169.254.169.254` cloud metadata address),
   unique-local, carrier-grade NAT, multicast, unspecified, reserved or documentation
   ranges are refused, as are the IPv4-mapped, NAT64 and 6to4 IPv6 forms of them. The rule

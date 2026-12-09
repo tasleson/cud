@@ -239,6 +239,41 @@ async fn http_errors_and_bad_urls_say_what_happened() {
 }
 
 #[tokio::test]
+async fn urls_with_credentials_are_refused_and_never_cached() {
+    let server = page_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = WebClient::new(config(Some(dir.path()))).unwrap();
+    let port = server.address().port();
+    for userinfo in ["user:secret@", "user@", ":secret@"] {
+        let url = format!("http://{userinfo}127.0.0.1:{port}/post");
+        let err = get(&client, &url, false).await.unwrap_err();
+        assert!(matches!(err, WebError::UserInfo(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("127.0.0.1") && !msg.contains("secret"),
+            "{msg}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!dir.path().exists() || std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn a_redirect_to_a_url_with_credentials_is_refused() {
+    let server = MockServer::start().await;
+    let target = format!("http://u:p@127.0.0.1:{}/x", server.address().port());
+    Mock::given(path("/go"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", target.as_str()))
+        .mount(&server)
+        .await;
+    let client = WebClient::new(config(None)).unwrap();
+    let err = get(&client, &format!("{}/go", server.uri()), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WebError::UserInfo(_)), "{err}");
+}
+
+#[tokio::test]
 async fn redirects_are_followed_within_the_limit() {
     let server = page_server().await;
     Mock::given(path("/a"))
