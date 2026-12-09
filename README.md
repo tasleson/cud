@@ -143,7 +143,7 @@ and exit 143 and 129. A second signal exits at once, after killing the language 
 | `find_todos` | TODO, FIXME, HACK and XXX markers (or your own `markers`) in comments. In the tree-sitter languages only comment nodes count, so a marker in a string is ignored; shell, TOML, YAML, SQL, Java, HTML and similar files are searched for a marker right after a comment leader. The marker must be an upper-case word at the start of the comment text. Inside a git repository each marker gets author, date and age from `git_blame`'s gix code, as committed at HEAD (a diff of HEAD's file against the work tree says which HEAD line each line is, so a line that moved keeps its author), and the list is sorted oldest first; lines edited or added since HEAD, untracked files and workspaces outside a repository get no blame and are sorted by path (`blame: false` skips it; blame stops after 200 files or 20 s, checked between files because one file's blame cannot be interrupted, and a cancelled call stops at once). Output is `path:line MARKER(tag): text  [author, date, age]`, the age as `3 days`, `5 months` or `2 years`; `max_results` default 100. |
 | `spell_check` | Misspellings in identifiers, comments and strings with the `typos` library (its list of known misspellings, so unusual words are not flagged), in-process. Identifiers are split into words; output is `path:line:col typo -> suggestion` with the suggestion in the case of the typo. Respects `.gitignore`; skips binary and oversized files, lock files, minified and generated files. A `typos.toml`, `_typos.toml` or `.typos.toml` in the workspace root (a regular file, not a link to elsewhere, and not one the permission rules deny) is honored for `extend-words`, `extend-identifiers`, `extend-ignore-words-re`, `extend-ignore-identifiers-re` and `files.extend-exclude`; per-file-type tables, locale and `check-*` switches are not. A config that does not parse (reported by line and column only) or holds an invalid regex is set aside with a note and the check goes on without it. Project names and jargon the list knows as misspellings (`ratatui`) belong in `extend-words`. `include`/`exclude`, `max_results` (default 100). |
 | `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent codeforme processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
-| `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the shell sandbox, no terminal, a timeout and a kill of everything it started. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CODEFORME_*` variable. `bash` keeps the whole environment: its commands are chosen by the model and asked about, and `gh` or `aws` working there is intended. A run without write restrictions (no sandbox backend available), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
+| `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the shell sandbox, no terminal, a timeout and a kill of everything it started. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters (and of the sandboxed shell, see Shell sandbox) is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CODEFORME_*` variable. `bash` loses them too while a sandbox is active, except what `sandbox_keep_env` names (so `gh` or `aws` can be made to work there); without a sandbox it keeps its whole environment. A run without write restrictions (no sandbox backend available), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
 | `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_diagnostics` | Ask a real language server (see "Language servers"): where the symbol at a position is defined, every use of it, its type and documentation, and the errors and warnings of a file. A position is a 1-based `line` plus a `symbol` name on that line (or a 1-based `column` in characters); `occurrence` picks the n-th repeat of a name. Results are `path:line:col: source line`, workspace-relative, bounded (`max_results`, default 100, for references and diagnostics). Locations outside the workspace (dependencies, the standard library) are shown without source. Class `shell`, like `lint`: they ask by default. |
 | `web_fetch` | Reads a web page over http or https as text: the main article as Markdown (`raw` converts the whole page), plain text and JSON as they are, binary refused; `max_length` and `offset` page through long ones. See "Web research". |
 | `web_search` | Titles, URLs and snippets from a configured SearXNG or Brave Search (`query`, `count`). Offered only when `[web.search]` is configured. |
@@ -531,24 +531,52 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
 - the workspace's `.git`, when it is a real directory, is mounted read-only on top, so the
   shell cannot write hooks or config (new top-level files and directories such as
   `target/` still work). Nothing in `.git` can be changed from the shell, so `git add`, `git commit`,
-  `git checkout` and the like fail there (the git tools only read); commit from your own
-  terminal;
-- `/tmp` is a fresh private tmpfs (4 GiB limit), `/dev/shm` another, `/proc` is the
+  `git checkout` and the like fail there with "Read-only file system" (the git tools only
+  read); commit from your own terminal. A command that fails that way gets
+  `[sandbox: .git is read-only in the sandbox; ask the user to run this git command, or set
+  sandbox_git_writable = true]` appended to its output, so the model stops and asks you.
+  `sandbox_git_writable = true` leaves `.git` writable (the `.git` watch and undo, below,
+  still apply);
+- `/tmp` is a fresh private tmpfs (1 GiB by default, `sandbox_tmp_size = "4G"` changes it;
+  it counts against memory as it fills), `/dev/shm` another, `/proc` is the
   namespace's own, and `/dev` holds only `null`, `zero`, `full`, `random`, `urandom` and
   `tty` (no terminals of the host, no pseudo-terminals);
-- the secret directories `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`,
-  `~/.kube`, `~/.docker`, `~/.netrc` and `~/.password-store`, codeforme's own config, data
-  and state directories (settings, sessions), and every `sandbox_hide_paths` entry (`~/` is
-  your home) are covered by an empty read-only directory or an empty file. Paths are
-  resolved once at start-up, a link is replaced by its target, and a path that does not
-  exist is skipped. A hidden path that contains the workspace is left alone;
+- the secret directories and files `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
+  `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.password-store`,
+  `~/.config/gh`, `~/.git-credentials`, `~/.npmrc`, `~/.cargo/credentials.toml`,
+  `~/.cargo/credentials`, `~/.pypirc`, `~/.config/rclone`, `~/.local/share/keyrings`,
+  `~/.mozilla`, `~/.config/google-chrome` and `~/.config/chromium`, codeforme's own config,
+  data and state directories (settings, sessions), and every `sandbox_hide_paths` entry
+  (`~/` is your home) are covered by an empty read-only directory or an empty file. So are
+  the host services that can act for you through a unix socket: your runtime directory
+  (`$XDG_RUNTIME_DIR`, read at start-up, else `/run/user/UID`: the session bus, the ssh, gpg
+  and keyring agents, the Wayland socket, the user's systemd, rootless podman),
+  `/run/docker.sock` (and `/var/run/`), `/run/podman`, `/run/libvirt`,
+  `/run/systemd/private` and the system bus `/run/dbus/system_bus_socket`. The system bus
+  is hidden because polkit, systemd and NetworkManager are all reached through it, and
+  name resolution does not use it. A path that is needed stays visible when
+  `sandbox_expose_paths` lists it, for example
+  `sandbox_expose_paths = ["/run/user/1000/podman/podman.sock"]`: it is bound back from the
+  host into the empty directory (by descriptor, with the same symbolic link rules as
+  everything else), and only that path. Which of the paths exist, and where a link leads, is
+  worked out for every command, so a secret directory made later in the session is hidden
+  from the next command on; a link is replaced by its target. A hidden path that contains
+  the workspace is left alone;
+- the command's environment has the provider API keys (the `api_key_env` of every provider
+  and the usual `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the like), `SSH_AUTH_SOCK`,
+  `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` and the
+  common cloud, registry and CI tokens (`AWS_*`, `GH_TOKEN`, `GITHUB_TOKEN`,
+  `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `HF_TOKEN`, ...) removed, and every
+  `CODEFORME_*` variable. The same holds for `sandbox = "landlock"`. With `sandbox = "off"`
+  (or when no backend works) the environment is left as it is. `sandbox_keep_env =
+  ["GH_TOKEN"]` names variables the shell keeps anyway, for `gh` and the like;
 - with `sandbox_network = false` the command is in an empty network namespace where only
   loopback is up (so a test server of its own works, but nothing on the host's loopback
   or beyond does), and `/sys` shows that namespace's interfaces;
 - the old root is detached after `pivot_root`, so no path leads back to the host's mounts.
 
 Everything the command started is in the PID namespace. When the command ends, times out or
-is cancelled, init exits (or is killed by its host pid) and the kernel kills every process
+is cancelled, init exits (or is killed through a pidfd, which cannot name a reused pid) and the kernel kills every process
 in the namespace, including `setsid` escapers and double-forked daemons. The 2 s wait for a
 lingering output pipe is still there as a last resort but should no longer be needed. The
 process-group kill is kept as a second net for the helper itself. Signals (SIGTERM, SIGINT,
@@ -557,7 +585,11 @@ and the exit status is the command's (128 plus the signal number if a signal end
 
 Landlock stays layered on top inside the namespace where the kernel has it (writes only in
 the workspace, `/tmp`, the device nodes and `sandbox_write_paths`); it also stops the command
-from changing the mount layout, for example with a nested user namespace.
+from changing the mount layout, for example with a nested user namespace. On Linux 6.12 and
+later (Landlock ABI 6) it also stops the command from connecting to abstract unix sockets of
+processes outside it. Those live in the network namespace, which the command shares with the
+host unless `sandbox_network = false`, and no mount can hide them: D-Bus and X11 listen
+there. Older kernels leave this protection out without a note.
 
 The set-up is written against the published bubblewrap and Flatpak vulnerabilities:
 
@@ -574,7 +606,13 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   permitted, inheritable, ambient and the bounding set), sets `no_new_privs`, and is
   non-dumpable, so nothing in the sandbox can attach to it (CVE-2016-8659, CVE-2020-5291,
   CVE-2026-41163). The helper lives outside the PID namespace, where the command cannot
-  see it.
+  see it; it is non-dumpable and drops its capabilities as soon as init is started (init
+  needs them for the mounts). Init notices if the helper died before it could ask to be
+  killed with it.
+- The helper is started from a descriptor of codeforme's executable opened at start-up
+  (`/proc/self/fd/N`), not from its path, so a command that replaces the file at that path
+  (it is in the workspace in a development build) cannot get its replacement run outside
+  the sandbox. The descriptor is close-on-exec and never reaches the command.
 - Mounts made inside a user namespace are not locked against a process that holds
   `CAP_SYS_ADMIN` there (Flatpak CVE-2021-41133, CVE-2024-42472), hence the dropped
   capabilities; a nested user namespace the command creates cannot unmount or remount
@@ -596,9 +634,21 @@ visible secret directories and, if chosen, of the network; it is not a complete 
 
 - With the network on (the default) the command can still send anything it can read
   anywhere, and the host is mounted for reading: files outside the hidden paths are
-  readable, including other secrets (`~/.config/gh`, browser profiles, `/etc` files).
-- Unix sockets reachable through the read-only host are usable (`$SSH_AUTH_SOCK`, the session
-  bus, `/run/user/UID`), and `bash` keeps the whole environment, including tokens in it.
+  readable, including other secrets (other browsers' profiles, `/etc` files, anything in
+  your home that is not on the list above). It can also reach services on the host's
+  loopback and local network, such as a database or a docker daemon on a TCP port.
+- Unix sockets: those under the hidden paths and the paths you expose are the only ones
+  dealt with. Every other pathname socket on the read-only host stays connectable, for
+  example `/run/systemd/journal/socket`, `/run/cups`, `/run/avahi-daemon`, `/run/nscd`, the
+  resolver's, a socket in your home or in a project directory, and anything you put in
+  `sandbox_expose_paths`. Abstract sockets of the host (the X11 and D-Bus ones) are
+  reachable on a kernel without Landlock ABI 6 (before Linux 6.12) unless
+  `sandbox_network = false`, which gives the command an empty network namespace with none of
+  them. The private `/tmp` hides `/tmp/.X11-unix`.
+- There is no memory, CPU or process-count limit: a fork bomb or a command that fills memory
+  hurts the whole machine; `/tmp` is the only size-limited place (`sandbox_tmp_size`), and
+  `sandbox_write_paths` and the workspace are as large as the disk. The timeout and Ctrl-C
+  are the only brakes.
 - `sandbox_write_paths` are read-write and `.git` of nested repositories and submodules is
   not protected; only the workspace's own `.git` is.
 - The workspace is shared with codeforme and your editor: files the command writes are real.
@@ -617,6 +667,11 @@ everywhere but write only in the workspace, `/tmp`, `/dev` device nodes and
 `sandbox_write_paths`. If the kernel does not support Landlock the command runs unsandboxed
 and the tool output says so; if the restriction cannot be applied the shell is not started
 and the error says to set `sandbox = "off"`.
+
+This backend hides no path: the session bus, the agents' sockets and the container engines
+stay reachable (the variables that point at them are removed from the environment, which
+does not make them unreachable), and only abstract unix sockets of the host are cut off on a
+kernel that supports it (Linux 6.12 and later). Use the namespace backend where that matters.
 
 This backend does not protect `.git`. Landlock rights apply to everything beneath a
 directory and cannot be taken away for one subdirectory, and granting each
@@ -913,7 +968,11 @@ compact_keep_turns = 2   # latest prompts, with their replies and tool calls, ke
 sandbox = "auto"         # auto | namespace | landlock | off (shell sandbox, Linux; see "Shell sandbox")
 sandbox_write_paths = [] # extra directories the sandboxed shell may write to
 sandbox_network = true   # false: commands get an empty network namespace (namespace backend only)
-sandbox_hide_paths = []  # more paths the namespace backend hides, on top of the built-in secret directories
+sandbox_hide_paths = []  # more paths the namespace backend hides, on top of the built-in secret directories and host sockets
+sandbox_expose_paths = [] # paths to keep visible although they are (or lie in) a hidden one, e.g. a podman socket
+sandbox_keep_env = []    # variables the sandboxed shell keeps although they are removed as secrets, e.g. ["GH_TOKEN"]
+sandbox_git_writable = false # true: the namespace sandbox leaves .git writable (default: read-only)
+sandbox_tmp_size = "1G"  # size of the namespace sandbox's private /tmp (counts against memory as it fills)
 lsp_timeout_secs = 30    # each language server request (see "Language servers")
 lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
 
