@@ -111,6 +111,19 @@ fn open_below(root: BorrowedFd<'_>, path: &Path, flags: OFlags) -> io::Result<Ow
     )?)
 }
 
+/// An `O_PATH` descriptor of the root directory of the current mount namespace.
+fn open_root() -> Result<OwnedFd> {
+    ctx(
+        "cannot open /",
+        openat(
+            CWD,
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    )
+}
+
 /// `open_tree(fd, "", CLONE)`: a bind mount of what `fd` names, not yet attached anywhere.
 fn clone_tree(fd: BorrowedFd<'_>, recursive: bool) -> io::Result<OwnedFd> {
     let mut flags = OpenTreeFlags::OPEN_TREE_CLONE
@@ -248,15 +261,7 @@ impl Root<'_> {
 /// mount tree, which is what an AppArmor policy or a seccomp filter would refuse.
 pub fn probe() -> Result<()> {
     ctx("cannot make a tmpfs", new_tmpfs(&[], nosuid_nodev()))?;
-    let root = ctx(
-        "cannot open /",
-        openat(
-            CWD,
-            "/",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
-    )?;
+    let root = open_root()?;
     ctx(
         "cannot clone the mount tree",
         clone_tree(root.as_fd(), true),
@@ -290,15 +295,7 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
     // Attach the cloned host on a directory of the old root (`/proc`, which every Linux has
     // and which is only an anchor in this private mount namespace), enter it and replace the
     // root by it. The old root is detached at the end, so no path leads back to it.
-    let old_root = ctx(
-        "cannot open /",
-        openat(
-            CWD,
-            "/",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
-    )?;
+    let old_root = open_root()?;
     let anchor = ctx(
         "the host has no /proc to use as an anchor",
         open_below(old_root.as_fd(), Path::new(ANCHOR), OFlags::DIRECTORY),
@@ -328,15 +325,7 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
         remount_all_readonly()?;
     }
     let mut root = Root {
-        fd: ctx(
-            "cannot open /",
-            openat(
-                CWD,
-                "/",
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            ),
-        )?,
+        fd: open_root()?,
         status,
         tmp_mounted: false,
     };
@@ -407,15 +396,7 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
 /// Open every host path that gets mounted, before the host disappears.
 fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
     let mut notes = Vec::new();
-    let host_root = ctx(
-        "cannot open /",
-        openat(
-            CWD,
-            "/",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
-    )?;
+    let host_root = open_root()?;
 
     let ws_path = spec.workspace.to_path_buf();
     let ws = open_below(host_root.as_fd(), &ws_path, OFlags::DIRECTORY).map_err(|e| {
