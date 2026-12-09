@@ -650,7 +650,10 @@ article), `max_length` (characters, default 20000, at most 50000) and `offset` (
 the next part of a long page; a cut page says which `offset` continues it). HTML goes through
 `dom_smoothie`, a port of Mozilla's Readability, and the article is converted to Markdown
 with `htmd`; when Readability finds no article (an index, a status page, a table) or
-`raw` is set, the whole page is converted instead, without scripts and styles. Plain text, JSON, XML and
+`raw` is set, the whole page is converted instead, without scripts and styles. A page nested more than 256 levels deep, or with more than 400,000 elements, is
+never parsed (the converters recurse per level and one hostile page could crash the
+process); its text is extracted with the tags stripped and the result says so. The
+conversion runs on a thread of its own with a large stack. Plain text, JSON, XML and
 Markdown are returned as they are. Images, PDFs, archives and other binary types are refused
 with a message naming the type. The character set comes from the byte order mark, the
 `Content-Type` header or an HTML `<meta>` tag, in that order, then UTF-8.

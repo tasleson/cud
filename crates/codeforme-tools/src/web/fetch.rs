@@ -62,6 +62,9 @@ fn describe_kind(page: &Page) -> String {
     let how = match page.method {
         Some(Method::Article) => ", main content converted to Markdown",
         Some(Method::FullPage) => ", whole page converted to Markdown",
+        Some(Method::PlainText) => {
+            ", plain text only: the page is too deeply nested (or has too many elements) for Markdown conversion"
+        }
         None => "",
     };
     format!("{}{how}", page.content_type)

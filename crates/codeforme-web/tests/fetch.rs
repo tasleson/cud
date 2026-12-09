@@ -86,6 +86,31 @@ async fn a_page_without_an_article_is_converted_whole() {
 }
 
 #[tokio::test]
+async fn a_hostile_deeply_nested_page_is_flattened_not_parsed() {
+    let depth = 100_000;
+    let body = format!(
+        "<html><body>{}the real text{}</body></html>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth)
+    );
+    let server = MockServer::start().await;
+    Mock::given(path("/deep"))
+        .respond_with(html(&body))
+        .mount(&server)
+        .await;
+    let client = WebClient::new(config(None)).unwrap();
+    for full_page in [false, true] {
+        let started = std::time::Instant::now();
+        let page = get(&client, &format!("{}/deep", server.uri()), full_page)
+            .await
+            .unwrap();
+        assert_eq!(page.method, Some(Method::PlainText));
+        assert_eq!(page.text, "the real text");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+}
+
+#[tokio::test]
 async fn content_type_table() {
     // (content type, body, accepted, text expected in the answer or in the error)
     let cases: &[(&str, &[u8], bool, &str)] = &[

@@ -1,5 +1,6 @@
 //! HTML to Markdown: the main article by Readability, or the whole page.
 
+use crate::markup;
 use dom_smoothie::{Config, Readability};
 use htmd::HtmlToMarkdown;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,15 @@ use url::Url;
 /// Pages with more elements than this are converted whole rather than scored by
 /// Readability, whose cost grows with the element count.
 const MAX_ELEMENTS_TO_PARSE: usize = 50_000;
+/// Pages nested deeper than this are not parsed at all. `htmd` recurses once per element
+/// and Readability is super-linear in the depth, so a hostile page a few KB long can
+/// overflow the stack or take minutes. Real pages are a few dozen levels deep.
+pub const MAX_NESTING_DEPTH: usize = 256;
+/// Pages with more elements than this are not parsed at all.
+pub const MAX_ELEMENTS: usize = 400_000;
+/// The extraction thread's stack. The depth cap keeps the libraries far below it; the
+/// size is a second line of defence (the memory is only reserved, not used).
+const EXTRACT_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// An article shorter than this many characters is probably a navigation block Readability
 /// settled for; the whole page is more useful then.
 const MIN_ARTICLE_CHARS: usize = 120;
@@ -21,6 +31,9 @@ pub enum Method {
     Article,
     /// Every element of the page.
     FullPage,
+    /// The page's text with the tags stripped, because the page is too deeply nested (or
+    /// has too many elements) to convert safely.
+    PlainText,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +60,14 @@ fn non_empty(s: &str) -> Option<String> {
 /// Convert `html`, fetched from `url`. With `full_page` the Readability step is skipped.
 /// Otherwise the whole page is the fallback when Readability finds no article.
 pub fn html_to_markdown(html: &str, url: &Url, full_page: bool) -> Result<Extracted, String> {
+    let shape = markup::shape(html, MAX_NESTING_DEPTH, MAX_ELEMENTS);
+    if shape.max_depth > MAX_NESTING_DEPTH || shape.elements > MAX_ELEMENTS {
+        return Ok(Extracted {
+            title: None,
+            markdown: markup::plain_text(html),
+            method: Method::PlainText,
+        });
+    }
     let config = Config {
         max_elements_to_parse: MAX_ELEMENTS_TO_PARSE,
         ..Config::default()
@@ -78,6 +99,22 @@ pub fn html_to_markdown(html: &str, url: &Url, full_page: bool) -> Result<Extrac
         markdown: to_markdown(html)?,
         method: Method::FullPage,
     })
+}
+
+/// [`html_to_markdown`] on a thread of its own with a large stack. A `spawn_blocking` thread
+/// has the default 2 MiB, and a task on it cannot be stopped, so a page that got past the
+/// size check would still take the process down by overflowing it.
+pub async fn convert(html: String, url: Url, full_page: bool) -> Result<Extracted, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("web-extract".into())
+        .stack_size(EXTRACT_STACK_BYTES)
+        .spawn(move || {
+            let _ = tx.send(html_to_markdown(&html, &url, full_page));
+        })
+        .map_err(|e| format!("cannot start the page conversion: {e}"))?;
+    rx.await
+        .map_err(|_| "the page conversion failed unexpectedly".to_string())?
 }
 
 #[cfg(test)]
@@ -135,5 +172,67 @@ mod tests {
             got.markdown.contains("[Docs](https://example.com/docs)")
                 || got.markdown.contains("Docs")
         );
+    }
+
+    fn nested(depth: usize, text: &str) -> String {
+        format!(
+            "<html><head><title>Deep</title></head><body>{}{text}{}</body></html>",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        )
+    }
+
+    /// The longest a page that is cut off must take, in a debug build; generous, since the
+    /// failure it guards against is minutes (or a crash), not seconds.
+    const QUICK: std::time::Duration = std::time::Duration::from_secs(10);
+    /// `html` and `body` are two levels already.
+    const PAGE_LEVELS: usize = 2;
+
+    async fn timed(html: String, full_page: bool) -> Extracted {
+        let started = std::time::Instant::now();
+        let got = convert(html, url(), full_page).await.unwrap();
+        assert!(started.elapsed() < QUICK, "took {:?}", started.elapsed());
+        got
+    }
+
+    #[tokio::test]
+    async fn a_page_just_under_the_depth_cap_is_still_converted() {
+        let text = "A sentence that the reader wants to keep. ".repeat(10);
+        let html = nested(MAX_NESTING_DEPTH - PAGE_LEVELS, &text);
+        for full_page in [false, true] {
+            let got = timed(html.clone(), full_page).await;
+            assert_ne!(got.method, Method::PlainText, "full_page={full_page}");
+            assert!(got.markdown.contains("keep."), "{}", got.markdown);
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_over_the_depth_cap_become_plain_text() {
+        let html = nested(MAX_NESTING_DEPTH - PAGE_LEVELS + 1, "visible text");
+        let got = timed(html, false).await;
+        assert_eq!(got.method, Method::PlainText);
+        assert_eq!(got.markdown, "Deep visible text");
+    }
+
+    #[tokio::test]
+    async fn a_hundred_thousand_levels_neither_crash_nor_crawl() {
+        let html = nested(100_000, "still readable &amp; shown");
+        assert!(html.len() > 500_000);
+        for full_page in [false, true] {
+            let got = timed(html.clone(), full_page).await;
+            assert_eq!(got.method, Method::PlainText);
+            assert_eq!(got.markdown, "Deep still readable & shown");
+        }
+        // the plain path alone is safe on a small stack too
+        let got = html_to_markdown(&html, &url(), false).unwrap();
+        assert_eq!(got.method, Method::PlainText);
+    }
+
+    #[tokio::test]
+    async fn a_page_with_too_many_elements_becomes_plain_text() {
+        let html = format!("<body>{}tail</body>", "<i>x</i>".repeat(MAX_ELEMENTS));
+        let got = timed(html, false).await;
+        assert_eq!(got.method, Method::PlainText);
+        assert!(got.markdown.ends_with("x tail"), "{}", &got.markdown[..20]);
     }
 }

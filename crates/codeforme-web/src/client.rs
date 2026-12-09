@@ -6,7 +6,7 @@ use crate::cache::{DiskCache, Entry};
 use crate::config::{USER_AGENT_TOKEN, WebConfig, default_cache_dir, user_agent};
 use crate::content::{self, Kind};
 use crate::error::{WebError, error_chain};
-use crate::extract::{Method, html_to_markdown};
+use crate::extract::{Method, convert};
 use crate::resolver::GuardedResolver;
 use crate::robots::{ROBOTS_MAX_BYTES, RobotsCache, Rules};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
@@ -317,12 +317,9 @@ impl WebClient {
         let text = content::decode(&body, charset.as_deref(), is_html);
         let full_page = mode == MODE_FULL_PAGE;
         let (title, method, text) = if is_html {
-            let base = final_url.clone();
-            let extracted =
-                tokio::task::spawn_blocking(move || html_to_markdown(&text, &base, full_page))
-                    .await
-                    .map_err(|e| WebError::Setup(format!("page conversion failed: {e}")))?
-                    .map_err(WebError::Setup)?;
+            let extracted = convert(text, final_url.clone(), full_page)
+                .await
+                .map_err(WebError::Setup)?;
             (extracted.title, Some(extracted.method), extracted.markdown)
         } else {
             (None, None, text)

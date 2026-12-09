@@ -43,6 +43,22 @@ async fn run(tool: &dyn Tool, input: Value) -> Result<String, ToolError> {
 use serde_json::Value;
 
 #[tokio::test]
+async fn a_too_deeply_nested_page_says_it_was_not_converted() {
+    let server = MockServer::start().await;
+    let body = format!("{}text{}", "<div>".repeat(5000), "</div>".repeat(5000));
+    page(&server, "/deep", &body, "text/html").await;
+    let url = format!("{}/deep", server.uri());
+    let out = run(&fetch_tool(settings()), json!({"url": url}))
+        .await
+        .unwrap();
+    assert!(
+        out.contains("too deeply nested (or has too many elements) for Markdown conversion"),
+        "{out}"
+    );
+    assert!(out.contains("\n---\ntext\n"), "{out}");
+}
+
+#[tokio::test]
 async fn a_page_comes_back_fenced_with_url_title_and_type() {
     let server = MockServer::start().await;
     page(&server, "/post", ARTICLE, "text/html; charset=utf-8").await;

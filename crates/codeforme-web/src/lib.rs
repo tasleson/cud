@@ -15,6 +15,7 @@ mod config;
 mod content;
 mod error;
 mod extract;
+mod markup;
 mod resolver;
 mod robots;
 mod search;
