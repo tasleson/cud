@@ -15,6 +15,30 @@ use std::path::{Path, PathBuf};
 /// so this is generous, and it keeps a runaway writer from filling memory.
 pub const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Size of the private `/tmp` unless configured. Builds write big temporary files, but the
+/// tmpfs counts against memory as it fills (and may be swapped), so it is not unbounded.
+pub const DEFAULT_TMP_SIZE: &str = "1G";
+
+/// Check a tmpfs size: digits, then optionally `k`, `m` or `g` (case does not matter).
+pub fn parse_tmp_size(text: &str) -> Result<String, String> {
+    let digits = text.trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G']);
+    let suffix_len = text.len() - digits.len();
+    if digits.is_empty()
+        || suffix_len > 1
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.bytes().all(|b| b == b'0')
+    {
+        return Err(format!(
+            "{text:?} is not a size: use a number with an optional k, m or g (for example \"512m\" or \"2G\")"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+fn default_tmp_size() -> String {
+    DEFAULT_TMP_SIZE.to_string()
+}
+
 /// A path or argument, which on Linux is any bytes but NUL and so not always UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsBytes(Vec<u8>);
@@ -64,6 +88,9 @@ pub struct Spec {
     pub network: bool,
     /// Apply a Landlock ruleset (if the kernel has one) on top of the mounts.
     pub landlock: bool,
+    /// Size of the private `/tmp` (see [`parse_tmp_size`]).
+    #[serde(default = "default_tmp_size")]
+    pub tmp_size: String,
     /// Only prove that namespaces and mounts work here, then exit with status 0.
     #[serde(default)]
     pub probe: bool,
@@ -80,6 +107,7 @@ impl Spec {
             hide_paths: Vec::new(),
             network: true,
             landlock: true,
+            tmp_size: default_tmp_size(),
             probe: false,
         }
     }
@@ -134,6 +162,7 @@ impl Spec {
         for p in &self.hide_paths {
             absolute("the hidden path", p)?;
         }
+        parse_tmp_size(&self.tmp_size)?;
         Ok(())
     }
 }
@@ -179,6 +208,32 @@ mod tests {
         let big = std::io::repeat(b' ').take(MAX_SPEC_BYTES + 10);
         let err = Spec::read_from(big).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn tmp_sizes_are_checked() {
+        for ok in ["1G", "512m", "4096", "2k", "10g"] {
+            assert_eq!(parse_tmp_size(ok).as_deref(), Ok(ok));
+        }
+        for bad in [
+            "",
+            "G",
+            "0",
+            "0m",
+            "1T",
+            "1gb",
+            "-1",
+            "1 G",
+            "50%",
+            "1.5G",
+            "1G,mode=0",
+        ] {
+            assert!(parse_tmp_size(bad).is_err(), "{bad:?}");
+        }
+        let mut s = sample();
+        s.tmp_size = "lots".into();
+        assert!(s.validate().unwrap_err().contains("not a size"));
+        assert_eq!(sample().tmp_size, DEFAULT_TMP_SIZE);
     }
 
     #[test]

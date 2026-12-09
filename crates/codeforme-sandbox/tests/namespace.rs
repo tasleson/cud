@@ -949,3 +949,22 @@ fn the_helper_is_the_file_opened_at_start_even_if_its_path_is_replaced() {
     let o = run(&w.spec("ls /proc/self/fd | tr '\\n' ' '"));
     assert_eq!(o.out(), "0 1 2 3");
 }
+
+#[test]
+fn the_tmp_size_limits_what_the_command_can_write_there() {
+    require_namespaces!();
+    let w = World::new();
+    let mut spec = w.spec(
+        "head -c 3000000 /dev/zero > /tmp/big 2>/dev/null && echo wrote-3m || echo full; rm -f /tmp/big; \
+         head -c 500000 /dev/zero > /tmp/small && echo wrote-500k",
+    );
+    spec.tmp_size = "2m".into();
+    let o = run(&spec);
+    assert_eq!(
+        o.stdout, "full\nwrote-500k\n",
+        "{} {:?}",
+        o.stderr, o.report
+    );
+    spec.tmp_size = "8m".into();
+    assert_eq!(run(&spec).stdout, "wrote-3m\nwrote-500k\n");
+}

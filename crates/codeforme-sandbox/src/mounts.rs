@@ -34,9 +34,6 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-/// Size of the private `/tmp`; builds write big temporary files, so it is generous, and
-/// being a tmpfs it still counts against memory only when used.
-const TMP_SIZE: &str = "4G";
 /// Size of the `/dev/shm` tmpfs.
 const SHM_SIZE: &str = "256M";
 /// Host device nodes made available inside the minimal `/dev`.
@@ -333,7 +330,10 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
     // /tmp: private to the namespace.
     let tmp = ctx(
         "cannot make /tmp",
-        new_tmpfs(&[("size", TMP_SIZE), ("mode", "1777")], nosuid_nodev()),
+        new_tmpfs(
+            &[("size", spec.tmp_size.as_str()), ("mode", "1777")],
+            nosuid_nodev(),
+        ),
     )?;
     root.tmp_mounted = root.mount_on(tmp.as_fd(), Path::new("/tmp"), false, "no private /tmp")?;
 

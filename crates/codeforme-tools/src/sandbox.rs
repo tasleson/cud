@@ -33,6 +33,22 @@ pub enum SandboxMode {
     Off,
 }
 
+/// Settings of the namespace backend beyond the mode and the paths.
+#[derive(Debug, Clone)]
+pub struct SandboxTuning {
+    /// Size of the private `/tmp` (a tmpfs size such as `1G`); see
+    /// [`codeforme_sandbox::spec::parse_tmp_size`].
+    pub tmp_size: String,
+}
+
+impl Default for SandboxTuning {
+    fn default() -> SandboxTuning {
+        SandboxTuning {
+            tmp_size: codeforme_sandbox::spec::DEFAULT_TMP_SIZE.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     pub mode: SandboxMode,
@@ -50,6 +66,7 @@ pub struct SandboxConfig {
     /// Paths the namespace backend hides, on top of nothing: the caller supplies the whole
     /// list (the built-in secret directories and the configured ones).
     pub hide_paths: Vec<PathBuf>,
+    pub tuning: SandboxTuning,
 }
 
 impl Default for SandboxConfig {
@@ -61,6 +78,7 @@ impl Default for SandboxConfig {
             helper: None,
             network: true,
             hide_paths: Vec::new(),
+            tuning: SandboxTuning::default(),
         }
     }
 }
@@ -72,6 +90,7 @@ pub struct NamespacePlan {
     pub write_paths: Vec<PathBuf>,
     pub hide_paths: Vec<PathBuf>,
     pub network: bool,
+    pub tmp_size: String,
 }
 
 /// A sandbox ready to be applied to a child process.
@@ -113,6 +132,7 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         write_paths: config.extra_write_paths.clone(),
         hide_paths: config.hide_paths.clone(),
         network: config.network,
+        tmp_size: config.tuning.tmp_size.clone(),
     })
 }
 

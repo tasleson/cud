@@ -77,7 +77,7 @@ pub use outline::Outline;
 pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
 pub use sandbox::{
-    BackendReport, SandboxConfig, SandboxMode, backend_report, namespaces_supported,
+    BackendReport, SandboxConfig, SandboxMode, SandboxTuning, backend_report, namespaces_supported,
     supported as landlock_supported,
 };
 pub use scan_secrets::ScanSecrets;

@@ -9,8 +9,8 @@ use codeforme_perm::{
 use codeforme_sandbox::launch::Helper;
 use codeforme_tools::{
     BackendReport, Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig,
-    SandboxMode, SessionLock, SessionMeta, ToolEnv, Web, WebSettings, backend_report,
-    registry_with_lsp,
+    SandboxMode, SandboxTuning, SessionLock, SessionMeta, ToolEnv, Web, WebSettings,
+    backend_report, registry_with_lsp,
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -51,6 +51,7 @@ pub struct WiringOptions<'a> {
     pub sandbox_network: bool,
     /// The paths the namespace backend hides from shell commands.
     pub sandbox_hide_paths: Vec<PathBuf>,
+    pub sandbox_tuning: SandboxTuning,
     /// Secret environment variables `lint` keeps from the linters it starts.
     pub scrub_env: Vec<String>,
     pub lsp: LspConfig,
@@ -122,6 +123,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         helper: Helper::current_exe().ok(),
         network: opts.sandbox_network,
         hide_paths: opts.sandbox_hide_paths,
+        tuning: opts.sandbox_tuning,
     };
     let sandbox_report = backend_report(&sandbox, &workspace_root);
     tracing::info!("shell sandbox: {}", sandbox_report.summary);
@@ -382,6 +384,7 @@ mod tests {
             sandbox_write_paths: vec![],
             sandbox_network: true,
             sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -493,6 +496,7 @@ mod tests {
             sandbox_write_paths: vec![],
             sandbox_network: true,
             sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),

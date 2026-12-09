@@ -425,6 +425,7 @@ impl Prepared {
             sandbox_write_paths: config.sandbox_write_paths.clone(),
             sandbox_network: config.sandbox_network(),
             sandbox_hide_paths: config.sandbox_hide_paths(),
+            sandbox_tuning: config.sandbox_tuning()?,
             scrub_env: config.secret_env_names(),
             lsp: config.lsp_config()?,
             web: config.web_settings()?,
@@ -544,7 +545,7 @@ mod tests {
     use codeforme_providers::MockProvider;
     use codeforme_providers::anthropic::{self, AnthropicConfig};
     use codeforme_providers::openai_compat::{self, OpenAiCompatConfig};
-    use codeforme_tools::{Checkpoints, SandboxMode};
+    use codeforme_tools::{Checkpoints, SandboxMode, SandboxTuning};
     use codeforme_usage::{PricingTable, TokenUsage};
 
     fn usage() -> TokenUsage {
@@ -618,6 +619,7 @@ mod tests {
             sandbox_write_paths: vec![],
             sandbox_network: true,
             sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -920,6 +922,7 @@ mod tests {
             sandbox_write_paths: vec![],
             sandbox_network: true,
             sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),
@@ -1127,6 +1130,7 @@ mod tests {
             sandbox_write_paths: vec![],
             sandbox_network: true,
             sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
             scrub_env: vec![],
             lsp: Default::default(),
             web: Default::default(),

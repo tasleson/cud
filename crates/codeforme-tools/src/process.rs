@@ -442,6 +442,7 @@ fn spawn_namespace(
         .map(|p| p.into())
         .collect();
     request.network = plan.network;
+    request.tmp_size = plan.tmp_size.clone();
     let launched = launch(&plan.helper, &request)?;
     let status = launched.status;
     let mut cmd = Command::from(launched.command);
@@ -611,6 +612,7 @@ mod tests {
                 "/home/u".into(),
             ],
             network: true,
+            tmp_size: "1G".into(),
         };
         let ws = Path::new("/home/u/.config/proj");
         assert_eq!(hide_paths_for(&plan, ws), [Path::new("/home/u/.ssh")]);

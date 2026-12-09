@@ -6,7 +6,8 @@ use codeforme_core::{CompactionConfig, DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_KE
 use codeforme_perm::PermissionsConfig;
 use codeforme_providers::anthropic::{self, AnthropicConfig, Effort};
 use codeforme_providers::{AnthropicProvider, OpenAiCompatConfig, OpenAiCompatProvider, Provider};
-use codeforme_tools::{LspConfig, LspServerEntry, SandboxMode, WebSettings};
+use codeforme_sandbox::spec::parse_tmp_size;
+use codeforme_tools::{LspConfig, LspServerEntry, SandboxMode, SandboxTuning, WebSettings};
 use codeforme_usage::{ModelPrice, PricingTable};
 use directories::ProjectDirs;
 use serde::Deserialize;
@@ -81,6 +82,9 @@ pub struct Config {
     /// secret directories (see [`BUILTIN_HIDDEN_IN_HOME`]). `~/` is the home directory.
     #[serde(default)]
     pub sandbox_hide_paths: Vec<PathBuf>,
+    /// Size of the sandbox's private `/tmp`, a tmpfs size such as `"512m"` or `"2G"`
+    /// (default 1G). It counts against memory as it fills; there is no other memory limit.
+    pub sandbox_tmp_size: Option<String>,
     /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
     /// pylsp, typescript-language-server, gopls, clangd) and new ones.
     #[serde(default)]
@@ -132,6 +136,17 @@ impl Config {
     /// Whether sandboxed shell commands may use the network (default true).
     pub fn sandbox_network(&self) -> bool {
         self.sandbox_network.unwrap_or(true)
+    }
+
+    /// The settings of the namespace backend, checked.
+    pub fn sandbox_tuning(&self) -> Result<SandboxTuning> {
+        let mut tuning = SandboxTuning::default();
+        if let Some(size) = &self.sandbox_tmp_size {
+            tuning.tmp_size = parse_tmp_size(size)
+                .map_err(anyhow::Error::msg)
+                .context("invalid sandbox_tmp_size")?;
+        }
+        Ok(tuning)
     }
 
     /// Every path the namespace sandbox hides, resolved now (at start-up, before the model
@@ -199,6 +214,7 @@ impl Config {
         let config: Config = toml::from_str(text)?;
         config.lsp_config()?;
         config.web_settings()?;
+        config.sandbox_tuning()?;
         Ok(config)
     }
 
@@ -469,6 +485,21 @@ cache_read = 0.0
         let c = Config::parse("sandbox_network = false").unwrap();
         assert!(!c.sandbox_network());
         assert!(Config::parse("sandbox_network = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_tmp_size_is_checked_and_defaults_to_one_gibibyte() {
+        assert_eq!(Config::default().sandbox_tuning().unwrap().tmp_size, "1G");
+        let c = Config::parse("sandbox_tmp_size = \"2g\"").unwrap();
+        assert_eq!(c.sandbox_tuning().unwrap().tmp_size, "2g");
+        let err = format!(
+            "{:#}",
+            Config::parse("sandbox_tmp_size = \"lots\"").unwrap_err()
+        );
+        assert!(
+            err.contains("sandbox_tmp_size") && err.contains("not a size"),
+            "{err}"
+        );
     }
 
     #[test]
