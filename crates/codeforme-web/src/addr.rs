@@ -57,9 +57,10 @@ pub struct Blocked {
 }
 
 /// The IPv4 address an IPv6 address stands for (mapped `::ffff:a.b.c.d`, the deprecated
-/// IPv4-compatible `::a.b.c.d`, IPv4-translated (SIIT) `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules
-/// apply to it as well. (Teredo and the NAT64 local-use prefix hide it too well to be
-/// read, and are blocked outright instead.)
+/// IPv4-compatible `::a.b.c.d`, IPv4-translated (SIIT) `::ffff:0:a.b.c.d`, NAT64
+/// `64:ff9b::/96`, 6to4 `2002::/16`), so the IPv4 rules apply to it as well. (Teredo and
+/// the NAT64 local-use prefix hide it too well to be read, and are blocked outright
+/// instead.)
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = ip.octets();
     if let Some(v4) = ip.to_ipv4_mapped() {
