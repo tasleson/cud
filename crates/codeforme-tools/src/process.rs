@@ -196,29 +196,50 @@ fn kill_group(pgid: u32) {
 /// How often to look for init's pid in the helper's report until a handle on it is open.
 const PIDFD_WATCH_INTERVAL: Duration = Duration::from_millis(5);
 
-/// The running namespace sandbox as the caller sees it: the helper's report, and a handle on
-/// init once its pid is known. Init is killed through the handle (a pidfd), never through
-/// the bare pid, which could name another process by the time it is used.
-struct NamespaceHandle {
-    status: StatusPipe,
-    init: Option<PidFd>,
+/// What the caller holds of init, the first process of the sandbox's PID namespace.
+enum Init {
+    /// The helper has not reported its pid yet.
+    Unknown,
+    /// A handle on it. Init is killed through the handle (a pidfd), never through the bare
+    /// pid, which could name another process by the time it is used.
+    Pidfd(PidFd),
     /// A kernel without pidfds (before Linux 5.3): the bare pid, which is only used while
     /// the helper, which waits for init, still exists.
-    init_pid: Option<u32>,
+    Pid(u32),
+    /// It had ended before a handle could be opened (`ESRCH`): there is nothing to kill, and
+    /// nothing more to wait for.
+    Gone,
+}
+
+impl Init {
+    /// What opening a handle on `pid` came to.
+    fn opened(pid: u32, handle: std::io::Result<PidFd>) -> Init {
+        match handle {
+            Ok(fd) => Init::Pidfd(fd),
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Init::Pid(pid),
+            Err(_) => Init::Gone,
+        }
+    }
+}
+
+/// The running namespace sandbox as the caller sees it: the helper's report, and a handle on
+/// init once its pid is known.
+struct NamespaceHandle {
+    status: StatusPipe,
+    init: Init,
 }
 
 impl NamespaceHandle {
     fn new(status: StatusPipe) -> NamespaceHandle {
         NamespaceHandle {
             status,
-            init: None,
-            init_pid: None,
+            init: Init::Unknown,
         }
     }
 
-    /// Whether init's pid has not been seen yet.
+    /// Whether init's pid has not been seen yet, which is when to keep looking.
     fn waiting_for_init(&self) -> bool {
-        self.init.is_none() && self.init_pid.is_none()
+        matches!(self.init, Init::Unknown)
     }
 
     /// Open the handle as soon as the helper has reported init's pid. Done while the helper
@@ -227,12 +248,7 @@ impl NamespaceHandle {
         let Some(pid) = self.status.poll().init_pid else {
             return;
         };
-        match PidFd::open(pid) {
-            Ok(fd) => self.init = Some(fd),
-            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => self.init_pid = Some(pid),
-            // gone already: there is nothing to kill
-            Err(_) => self.init_pid = None,
-        }
+        self.init = Init::opened(pid, PidFd::open(pid));
     }
 
     /// SIGKILL init, the first process of the sandbox's PID namespace: the kernel then
@@ -241,13 +257,17 @@ impl NamespaceHandle {
         if self.waiting_for_init() {
             self.watch();
         }
-        if let Some(fd) = &self.init {
-            let _ = fd.kill();
-        } else if let Some(pid) = self.init_pid {
-            // SAFETY: plain syscall with integer arguments; a stale pid yields ESRCH.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
+        match &self.init {
+            Init::Pidfd(fd) => {
+                let _ = fd.kill();
             }
+            Init::Pid(pid) => {
+                // SAFETY: plain syscall with integer arguments; a stale pid yields ESRCH.
+                unsafe {
+                    libc::kill(*pid as i32, libc::SIGKILL);
+                }
+            }
+            Init::Unknown | Init::Gone => {}
         }
     }
 }
@@ -646,6 +666,17 @@ mod tests {
         // a sibling whose name merely starts the same way is not an ancestor
         let ws = Path::new("/home/u/.ssh-keys/proj");
         assert_eq!(hide_paths_for(&plan, ws).len(), 2);
+    }
+
+    #[test]
+    fn a_gone_init_is_not_waited_for_again() {
+        let gone = std::io::Error::from_raw_os_error(libc::ESRCH);
+        let init = Init::opened(1, Err(gone));
+        assert!(matches!(init, Init::Gone));
+        let old_kernel = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        assert!(matches!(Init::opened(7, Err(old_kernel)), Init::Pid(7)));
+        let own = PidFd::open(std::process::id()).unwrap();
+        assert!(matches!(Init::opened(1, Ok(own)), Init::Pidfd(_)));
     }
 
     #[test]
