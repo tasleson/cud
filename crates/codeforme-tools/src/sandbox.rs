@@ -12,6 +12,7 @@
 //! read-only host view (an ssh-agent, the session bus) and `sandbox_write_paths`.
 
 use codeforme_sandbox::confine;
+use codeforme_sandbox::launch::Helper;
 use landlock::RulesetCreated;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -42,8 +43,8 @@ pub struct SandboxConfig {
     /// linters it starts, on top of its built-in list.
     pub scrub_env: Vec<String>,
     /// The program that acts as the namespace helper when started with the hidden argument:
-    /// codeforme's own executable. Without it the namespace backend is unavailable.
-    pub helper: Option<PathBuf>,
+    /// codeforme's own executable, held open. Without it the namespace backend is unavailable.
+    pub helper: Option<Helper>,
     /// False gives commands an empty network namespace with only loopback.
     pub network: bool,
     /// Paths the namespace backend hides, on top of nothing: the caller supplies the whole
@@ -67,7 +68,7 @@ impl Default for SandboxConfig {
 /// What the namespace helper is to do, apart from the command.
 #[derive(Debug, Clone)]
 pub struct NamespacePlan {
-    pub helper: PathBuf,
+    pub helper: Helper,
     pub write_paths: Vec<PathBuf>,
     pub hide_paths: Vec<PathBuf>,
     pub network: bool,
@@ -88,12 +89,16 @@ pub enum Prepared {
 /// Whether the namespace backend works with this helper; asked once per helper and process
 /// (the answer is the same until the system changes), by running it on a request that does
 /// nothing but set the namespaces up.
-fn namespace_probe(helper: &Path) -> Result<(), String> {
-    static CACHE: Mutex<Option<HashMap<PathBuf, Result<(), String>>>> = Mutex::new(None);
+fn namespace_probe(helper: &Helper) -> Result<(), String> {
+    type Cache = HashMap<(u64, u64), Result<(), String>>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let id = helper
+        .identity()
+        .map_err(|e| format!("cannot examine the helper: {e}"))?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .get_or_insert_with(HashMap::new)
-        .entry(helper.to_path_buf())
+        .entry(id)
         .or_insert_with(|| codeforme_sandbox::launch::probe(helper))
         .clone()
 }
@@ -173,7 +178,7 @@ pub fn supported() -> bool {
 }
 
 /// True when the namespace backend works with `helper` here (for tests and diagnostics).
-pub fn namespaces_supported(helper: &Path) -> bool {
+pub fn namespaces_supported(helper: &Helper) -> bool {
     namespace_probe(helper).is_ok()
 }
 
@@ -226,12 +231,13 @@ mod tests {
     fn config(mode: SandboxMode, helper: Option<&str>) -> SandboxConfig {
         SandboxConfig {
             mode,
-            helper: helper.map(PathBuf::from),
+            helper: helper.map(|p| Helper::open(Path::new(p)).unwrap()),
             ..SandboxConfig::default()
         }
     }
 
-    const NO_SUCH_HELPER: &str = "/nonexistent/codeforme-helper";
+    /// A program that exists but is not a helper: it ends with status 1.
+    const NOT_A_HELPER: &str = "/bin/false";
 
     #[test]
     fn modes_are_parsed_from_their_config_names() {
@@ -264,7 +270,7 @@ mod tests {
 
     #[test]
     fn the_namespace_mode_refuses_when_it_cannot_work() {
-        for helper in [None, Some(NO_SUCH_HELPER)] {
+        for helper in [None, Some(NOT_A_HELPER)] {
             let p = prepare(&config(SandboxMode::Namespace, helper), Path::new("/tmp"));
             let Prepared::Refused(msg) = p else {
                 panic!("expected a refusal")
@@ -284,7 +290,7 @@ mod tests {
             eprintln!("SKIP: Landlock is not available here");
             return;
         }
-        for helper in [None, Some(NO_SUCH_HELPER)] {
+        for helper in [None, Some(NOT_A_HELPER)] {
             let p = prepare(&config(SandboxMode::Auto, helper), Path::new("/tmp"));
             let Prepared::Enforced(_, Some(note)) = p else {
                 panic!("expected Landlock with a note")
@@ -303,7 +309,7 @@ mod tests {
             return;
         }
         let p = prepare(
-            &config(SandboxMode::Landlock, Some(NO_SUCH_HELPER)),
+            &config(SandboxMode::Landlock, Some(NOT_A_HELPER)),
             Path::new("/tmp"),
         );
         assert!(matches!(p, Prepared::Enforced(_, None)));

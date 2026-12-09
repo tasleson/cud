@@ -6,6 +6,7 @@ use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolR
 use codeforme_perm::{
     Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request, ReviewLock,
 };
+use codeforme_sandbox::launch::Helper;
 use codeforme_tools::{
     BackendReport, Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig,
     SandboxMode, SessionLock, SessionMeta, ToolEnv, Web, WebSettings, backend_report,
@@ -118,7 +119,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         extra_write_paths: opts.sandbox_write_paths,
         scrub_env: opts.scrub_env,
         // The namespace helper is this very executable, started with a hidden argument.
-        helper: std::env::current_exe().ok(),
+        helper: Helper::current_exe().ok(),
         network: opts.sandbox_network,
         hide_paths: opts.sandbox_hide_paths,
     };

@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn a_hidden_path_above_the_workspace_is_not_hidden() {
         let plan = NamespacePlan {
-            helper: PathBuf::from("/x"),
+            helper: codeforme_sandbox::launch::Helper::open(Path::new("/bin/false")).unwrap(),
             write_paths: vec![],
             hide_paths: vec![
                 "/home/u/.ssh".into(),

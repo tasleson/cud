@@ -4,16 +4,77 @@ use crate::spec::Spec;
 use crate::status::Report;
 use crate::{HELPER_ARG, STATUS_FD};
 use rustix::fs::{OFlags, fcntl_setfl};
+use rustix::io::fcntl_dupfd_cloexec;
 use rustix::pipe::{PipeFlags, pipe_with};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The running executable, whichever path it was started by (and even if that was replaced).
+const CURRENT_EXE: &str = "/proc/self/exe";
+/// Lowest descriptor number the open helper may have.
+const MIN_HELPER_FD: RawFd = STATUS_FD + 1;
+const PROC_SELF_FD: &str = "/proc/self/fd";
 /// How long [`probe`] waits for the helper.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The program that acts as the helper, held open from the start.
+///
+/// The helper is started through its open descriptor (`/proc/self/fd/N`), not through the
+/// path it was found at: when that path is in the workspace, or somewhere else the
+/// sandboxed command can write, a later command could replace the file, and the next
+/// helper would be the replacement, running outside the sandbox with the user's rights.
+/// Clones share the descriptor.
+#[derive(Debug, Clone)]
+pub struct Helper {
+    exe: Arc<File>,
+    /// What it was opened as, for messages.
+    name: PathBuf,
+}
+
+impl Helper {
+    /// This process's own executable, which is what the shell sandbox starts.
+    pub fn current_exe() -> io::Result<Helper> {
+        let mut helper = Helper::open(Path::new(CURRENT_EXE))?;
+        if let Ok(real) = std::fs::read_link(CURRENT_EXE) {
+            helper.name = real;
+        }
+        Ok(helper)
+    }
+
+    /// Open `path` (close-on-exec, so it never reaches a command).
+    pub fn open(path: &Path) -> io::Result<Helper> {
+        // Never below the status descriptor's number: the child makes that one the status
+        // pipe before the exec, which would change what `exec_path` names.
+        let exe = File::from(fcntl_dupfd_cloexec(File::open(path)?, MIN_HELPER_FD)?);
+        Ok(Helper {
+            exe: Arc::new(exe),
+            name: path.to_path_buf(),
+        })
+    }
+
+    /// Which file this is: device and inode. Equal for the same program however it is reached.
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.exe.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+
+    /// The path to execute: it names the open file in whichever process (a forked child)
+    /// inherits the descriptor.
+    pub fn exec_path(&self) -> PathBuf {
+        PathBuf::from(format!("{PROC_SELF_FD}/{}", self.exe.as_raw_fd()))
+    }
+
+    fn name(&self) -> std::path::Display<'_> {
+        self.name.display()
+    }
+}
 
 /// A helper command ready to be started.
 pub struct Launch {
@@ -23,6 +84,8 @@ pub struct Launch {
     /// What to write to the helper's standard input, then close it.
     pub request: Vec<u8>,
     pub status: StatusPipe,
+    /// The command executes the helper's descriptor: keep it open until it has.
+    _helper: Helper,
 }
 
 /// The reading end of the status pipe.
@@ -49,10 +112,10 @@ impl StatusPipe {
 
 /// Prepare `helper` (the codeforme binary) to run `spec`. Standard input is a pipe for the
 /// request; output and the rest are the caller's to set.
-pub fn launch(helper: &Path, spec: &Spec) -> io::Result<Launch> {
+pub fn launch(helper: &Helper, spec: &Spec) -> io::Result<Launch> {
     let (read, write) = pipe_with(PipeFlags::CLOEXEC)?;
     fcntl_setfl(&read, OFlags::NONBLOCK)?;
-    let mut command = Command::new(helper);
+    let mut command = Command::new(helper.exec_path());
     command.arg(HELPER_ARG).stdin(Stdio::piped());
     let write: OwnedFd = write;
     // SAFETY: the closure only calls dup2 and fcntl, both async-signal-safe. It moves the
@@ -79,21 +142,24 @@ pub fn launch(helper: &Path, spec: &Spec) -> io::Result<Launch> {
             file: std::fs::File::from(read),
             report: Report::default(),
         },
+        _helper: helper.clone(),
     })
 }
 
 /// Find out whether the namespace sandbox works here by running the helper on a request
 /// that only sets the namespaces and mounts up. The error says why not.
-pub fn probe(helper: &Path) -> Result<(), String> {
+pub fn probe(helper: &Helper) -> Result<(), String> {
+    // `_helper` stays bound: the command executes its descriptor.
     let Launch {
         mut command,
         request,
         mut status,
+        _helper,
     } = launch(helper, &Spec::probe()).map_err(|e| format!("cannot prepare the helper: {e}"))?;
     command.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command
         .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", helper.display()))?;
+        .map_err(|e| format!("cannot start {}: {e}", helper.name()))?;
     drop(command);
     {
         use std::io::Write;
@@ -129,7 +195,7 @@ pub fn probe(helper: &Path) -> Result<(), String> {
     Err(if stderr.is_empty() {
         format!(
             "the helper failed ({exit}); is {} a codeforme binary?",
-            helper.display()
+            helper.name()
         )
     } else {
         format!("the helper failed ({exit}): {stderr}")

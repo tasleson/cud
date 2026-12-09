@@ -2,7 +2,7 @@
 //!
 //! Every test skips (printing why) where unprivileged user namespaces are unavailable.
 
-use codeforme_sandbox::launch::{launch, probe};
+use codeforme_sandbox::launch::{Helper, launch, probe};
 use codeforme_sandbox::spec::Spec;
 use codeforme_sandbox::status::Report;
 use std::ffi::{OsStr, OsString};
@@ -14,10 +14,14 @@ use std::time::{Duration, Instant};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_codeforme-sandbox");
 
+fn helper() -> Helper {
+    Helper::open(Path::new(HELPER)).unwrap()
+}
+
 /// Whether namespaces work here; prints SKIP once and returns false if not.
 fn available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| match probe(Path::new(HELPER)) {
+    *OK.get_or_init(|| match probe(&helper()) {
         Ok(()) => true,
         Err(why) => {
             eprintln!("SKIP: the namespace sandbox is unavailable here: {why}");
@@ -98,7 +102,7 @@ struct Running {
 
 fn start(spec: &Spec, env: &[(&str, &str)], tty: Option<(i32, i32)>) -> Running {
     let start = Instant::now();
-    let l = launch(Path::new(HELPER), spec).unwrap();
+    let l = launch(&helper(), spec).unwrap();
     let (mut command, request, status) = (l.command, l.request, l.status);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some((_, slave)) = tty {
@@ -836,7 +840,7 @@ fn the_helper_refuses_to_run_by_hand() {
 
 #[test]
 fn a_malformed_request_is_reported() {
-    let l = launch(Path::new(HELPER), &Spec::probe()).unwrap();
+    let l = launch(&helper(), &Spec::probe()).unwrap();
     let (mut command, mut status) = (l.command, l.status);
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = command.spawn().unwrap();
@@ -877,7 +881,9 @@ fn the_helper_keeps_no_capabilities_and_cannot_be_inspected() {
     assert_eq!(caps.matches("0000000000000000").count(), 2, "{caps}");
     // a process that is not dumpable has its /proc files owned by root, not by its user
     use std::os::unix::fs::MetadataExt;
-    let owner = std::fs::metadata(format!("/proc/{helper}/environ")).unwrap().uid();
+    let owner = std::fs::metadata(format!("/proc/{helper}/environ"))
+        .unwrap()
+        .uid();
     assert_ne!(owner, unsafe { libc::getuid() }, "the helper is dumpable");
     // SAFETY: a plain kill of the helper we started.
     unsafe { libc::kill(helper as i32, libc::SIGKILL) };
@@ -898,4 +904,48 @@ fn a_pidfd_kills_init_and_the_namespace_goes_with_it() {
     assert!(!host_has_process_with("sleep\098792"));
     // the process is gone: signalling the handle fails instead of hitting a successor
     assert!(fd.kill().is_err());
+}
+
+#[test]
+fn the_helper_is_the_file_opened_at_start_even_if_its_path_is_replaced() {
+    require_namespaces!();
+    let w = World::new();
+    // a copy of the helper in a place the command could write, as when codeforme is built
+    // inside the workspace
+    let path = w.ws.join("codeforme-copy");
+    std::fs::copy(HELPER, &path).unwrap();
+    let held = Helper::open(&path).unwrap();
+    // the path now names a script that would run outside the sandbox
+    let marker = w.home.join("REPLACEMENT-RAN");
+    let fake = w.ws.join("fake");
+    std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(&fake, &path).unwrap();
+
+    let spec = w.spec("echo sandboxed");
+    let l = launch(&held, &spec).unwrap();
+    assert!(
+        l.command
+            .get_program()
+            .to_string_lossy()
+            .starts_with("/proc/self/fd/"),
+        "{:?}",
+        l.command.get_program()
+    );
+    let (mut command, request) = (l.command, l.request);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    child.stdin.take().unwrap().write_all(&request).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "sandboxed\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists(), "the replacement ran");
+    // and the descriptor does not reach the command
+    let o = run(&w.spec("ls /proc/self/fd | tr '\\n' ' '"));
+    assert_eq!(o.out(), "0 1 2 3");
 }

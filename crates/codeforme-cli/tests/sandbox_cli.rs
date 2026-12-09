@@ -4,7 +4,7 @@
 //! Tests skip (printing why) where unprivileged user namespaces are unavailable.
 
 use codeforme_sandbox::Spec;
-use codeforme_sandbox::launch::{launch, probe};
+use codeforme_sandbox::launch::{Helper, launch, probe};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_codeforme");
 
 fn namespaces_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| match probe(Path::new(BIN)) {
+    *OK.get_or_init(|| match probe(&Helper::open(Path::new(BIN)).unwrap()) {
         Ok(()) => true,
         Err(why) => {
             eprintln!("SKIP: the namespace sandbox is unavailable here: {why}");
@@ -278,7 +278,7 @@ fn run_inside_sandbox(rig: &Rig, commands: &[(&str, Option<u64>)]) -> Output {
         rig.home.join("data").as_path().into(),
         rig.home.join("state").as_path().into(),
     ];
-    let l = launch(Path::new(BIN), &spec).unwrap();
+    let l = launch(&Helper::open(Path::new(BIN)).unwrap(), &spec).unwrap();
     let (mut command, request) = (l.command, l.request);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     rig.env(&mut command);
