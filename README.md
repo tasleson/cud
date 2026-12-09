@@ -545,7 +545,8 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.password-store`,
   `~/.config/gh`, `~/.git-credentials`, `~/.npmrc`, `~/.cargo/credentials.toml`,
   `~/.cargo/credentials`, `~/.pypirc`, `~/.config/rclone`, `~/.local/share/keyrings`,
-  `~/.mozilla`, `~/.config/google-chrome` and `~/.config/chromium`, codeforme's own config,
+  `~/.mozilla`, `~/.config/google-chrome`, `~/.config/chromium`, `~/.cache/ibus` and
+  `~/.config/ibus/bus` (where the input method bus publishes its address), codeforme's own config,
   data and state directories (settings, sessions), and every `sandbox_hide_paths` entry
   (`~/` is your home) are covered by an empty read-only directory or an empty file. So are
   the host services that can act for you through a unix socket: your runtime directory

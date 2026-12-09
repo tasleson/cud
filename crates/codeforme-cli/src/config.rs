@@ -148,6 +148,10 @@ pub const BUILTIN_HIDDEN_IN_HOME: &[&str] = &[
     ".mozilla",
     ".config/google-chrome",
     ".config/chromium",
+    // The addresses of the input method bus (IBus): a command that reads one can open an
+    // input context and see, or inject, the keystrokes of the session.
+    ".cache/ibus",
+    ".config/ibus/bus",
 ];
 
 /// Host services reachable through unix sockets that the namespace sandbox hides: the
@@ -598,6 +602,8 @@ cache_read = 0.0
             ".mozilla",
             ".config/google-chrome",
             ".config/chromium",
+            ".cache/ibus",
+            ".config/ibus/bus",
         ] {
             assert!(paths.contains(&home.join(tool)), "{tool}");
         }
