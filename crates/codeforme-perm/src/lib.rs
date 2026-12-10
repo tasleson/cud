@@ -41,6 +41,7 @@ pub mod auto;
 mod containment;
 mod gate;
 mod hard_deny;
+mod model;
 mod request;
 mod rules;
 mod shell;

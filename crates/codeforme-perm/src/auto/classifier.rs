@@ -14,13 +14,10 @@ use super::project::{Call, Limits, Projection};
 use super::prompt::{STAGE1_INSTRUCTION, STAGE2_INSTRUCTION, system_prompt};
 use super::slots::PolicySlots;
 use super::verdict::{ParseError, Verdict, parse_stage1, parse_stage2};
+pub use crate::model::ModelUse;
+use crate::model::{AskError, ModelAsker, Reply};
 use async_trait::async_trait;
-use codeforme_core::{
-    Assembler, CHARS_PER_TOKEN, CancellationToken, ChatRequest, ContentBlock, Message, Provider,
-    RequestHints, StopReason,
-};
-use codeforme_usage::TokenUsage;
-use futures::StreamExt;
+use codeforme_core::{CancellationToken, Provider, StopReason};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,14 +37,6 @@ pub struct Judgement {
     pub stage: u8,
     /// A sentence for the user and, on a block, for the agent.
     pub reason: String,
-}
-
-/// A model request made on the way, to be billed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelUse {
-    pub provider: String,
-    pub model: String,
-    pub usage: TokenUsage,
 }
 
 /// Why no verdict came out. Every one of them fails closed.
@@ -70,6 +59,16 @@ pub enum ClassifyError {
     /// Part of what has to be judged did not fit, and a cut can hide anything.
     #[error("not judged: {0}")]
     TooLong(String),
+}
+
+impl From<AskError> for ClassifyError {
+    fn from(e: AskError) -> ClassifyError {
+        match e {
+            AskError::Request(why) => ClassifyError::Request(why),
+            AskError::Timeout(secs) => ClassifyError::Timeout(secs),
+            AskError::Cancelled => ClassifyError::Cancelled,
+        }
+    }
 }
 
 /// What [`Classifier::classify`] returns: the verdict or why there is none, and the
@@ -121,36 +120,8 @@ impl Default for ModelSettings {
     }
 }
 
-/// What came back from one request.
-struct Reply {
-    text: String,
-    reasoning: String,
-    stop: StopReason,
-}
-
-/// The requests of one classification. If the classification is dropped half way (the
-/// run was cancelled) whatever is on the book moves to `unbilled`, so no tokens are lost.
-struct Book {
-    used: Vec<ModelUse>,
-    /// A request that has been sent and not yet settled, at its estimated cost.
-    in_flight: Option<ModelUse>,
-    unbilled: Arc<Mutex<Vec<ModelUse>>>,
-}
-
-impl Drop for Book {
-    fn drop(&mut self) {
-        let left: Vec<ModelUse> = self.used.drain(..).chain(self.in_flight.take()).collect();
-        if !left.is_empty() {
-            self.unbilled.lock().unwrap().extend(left);
-        }
-    }
-}
-
 pub struct ModelClassifier {
-    unbilled: Arc<Mutex<Vec<ModelUse>>>,
-    provider: Arc<dyn Provider>,
-    provider_name: String,
-    model: String,
+    asker: ModelAsker,
     slots: PolicySlots,
     settings: ModelSettings,
 }
@@ -161,126 +132,18 @@ impl ModelClassifier {
         model: impl Into<String>,
         slots: PolicySlots,
     ) -> ModelClassifier {
+        let settings = ModelSettings::default();
         ModelClassifier {
-            unbilled: Arc::default(),
-            provider_name: provider.name().to_string(),
-            provider,
-            model: model.into(),
+            asker: ModelAsker::new(provider, model, settings.timeout),
             slots,
-            settings: ModelSettings::default(),
+            settings,
         }
     }
 
     pub fn with_settings(mut self, settings: ModelSettings) -> ModelClassifier {
+        self.asker.set_timeout(settings.timeout);
         self.settings = settings;
         self
-    }
-
-    fn request(&self, system: &str, instruction: &str, max_tokens: u32) -> ChatRequest {
-        ChatRequest {
-            model: self.model.clone(),
-            system: system.to_string(),
-            messages: vec![Message::user_text(instruction)],
-            tools: Vec::new(),
-            max_tokens: Some(max_tokens),
-            hints: RequestHints {
-                cache_system: true,
-                no_thinking: true,
-            },
-        }
-    }
-
-    fn billed(&self, usage: TokenUsage) -> ModelUse {
-        ModelUse {
-            provider: self.provider_name.clone(),
-            model: self.model.clone(),
-            usage,
-        }
-    }
-
-    /// One request. The usage goes into `used` however it ends, as an estimate where the
-    /// server reported none.
-    async fn ask(
-        &self,
-        system: &str,
-        instruction: &str,
-        max_tokens: u32,
-        cancel: &CancellationToken,
-        book: &mut Book,
-    ) -> Result<Reply, ClassifyError> {
-        let request = self.request(system, instruction, max_tokens);
-        let est_input =
-            (system.chars().count() + instruction.chars().count()) as u64 / CHARS_PER_TOKEN + 1;
-        book.in_flight = Some(self.billed(TokenUsage {
-            input: est_input,
-            estimated: true,
-            ..TokenUsage::default()
-        }));
-        let mut asm = Assembler::new();
-        let work = async {
-            let mut stream = self
-                .provider
-                .stream(request)
-                .await
-                .map_err(|e| ClassifyError::Request(e.to_string()))?;
-            while let Some(event) = stream.next().await {
-                asm.push(event.map_err(|e| ClassifyError::Request(e.to_string()))?);
-            }
-            Ok(())
-        };
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(ClassifyError::Cancelled),
-            r = tokio::time::timeout(self.settings.timeout, work) => match r {
-                Ok(r) => r,
-                Err(_) => Err(ClassifyError::Timeout(self.settings.timeout.as_secs())),
-            },
-        };
-        let estimate = |asm: &Assembler| TokenUsage {
-            input: est_input,
-            output: asm.streamed_chars().div_ceil(CHARS_PER_TOKEN),
-            estimated: true,
-            ..TokenUsage::default()
-        };
-        book.in_flight = None;
-        if let Err(e) = outcome {
-            // the request may have reached the server, so its prompt is billed
-            let usage = if asm.saw_usage() {
-                asm.usage()
-            } else {
-                estimate(&asm)
-            };
-            book.used.push(self.billed(usage));
-            return Err(e);
-        }
-        let (reported, saw) = (asm.usage(), asm.saw_usage());
-        let fallback = estimate(&asm);
-        let assembled = asm
-            .finish()
-            .map_err(|e| ClassifyError::Request(e.to_string()))
-            .inspect_err(|_| {
-                book.used
-                    .push(self.billed(if saw { reported } else { fallback }))
-            })?;
-        book.used.push(self.billed(if assembled.saw_usage {
-            assembled.usage
-        } else {
-            fallback
-        }));
-        let reasoning: Vec<&str> = assembled
-            .message
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Thinking { thinking, .. } => Some(thinking.as_str()),
-                _ => None,
-            })
-            .collect();
-        Ok(Reply {
-            text: assembled.message.text(),
-            reasoning: reasoning.join("\n"),
-            stop: assembled.stop,
-        })
     }
 
     fn check_stop(reply: &Reply, max_tokens: u32, stage: u8) -> Result<(), ClassifyError> {
@@ -311,14 +174,11 @@ impl Classifier for ModelClassifier {
                 used: Vec::new(),
             };
         }
-        let mut book = Book {
-            used: Vec::new(),
-            in_flight: None,
-            unbilled: self.unbilled.clone(),
-        };
+        let mut book = self.asker.book();
         let result = async {
             let s1 = self.settings.stage1_max_tokens;
             let reply = self
+                .asker
                 .ask(&system, STAGE1_INSTRUCTION, s1, cancel, &mut book)
                 .await?;
             Self::check_stop(&reply, s1, 1)?;
@@ -331,6 +191,7 @@ impl Classifier for ModelClassifier {
             }
             let s2 = self.settings.stage2_max_tokens;
             let reply = self
+                .asker
                 .ask(&system, STAGE2_INSTRUCTION, s2, cancel, &mut book)
                 .await?;
             Self::check_stop(&reply, s2, 2)?;
@@ -347,11 +208,11 @@ impl Classifier for ModelClassifier {
     }
 
     fn describe(&self) -> String {
-        format!("{}/{}", self.provider_name, self.model)
+        self.asker.describe()
     }
 
     fn take_unbilled(&self) -> Vec<ModelUse> {
-        std::mem::take(&mut *self.unbilled.lock().unwrap())
+        self.asker.take_unbilled()
     }
 }
 
@@ -433,8 +294,9 @@ impl Classifier for ScriptedClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codeforme_core::StreamEvent;
+    use codeforme_core::{Message, StreamEvent};
     use codeforme_providers::MockProvider;
+    use codeforme_usage::TokenUsage;
     use serde_json::json;
 
     const MODEL: &str = "judge-1";
