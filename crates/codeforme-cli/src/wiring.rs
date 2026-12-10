@@ -140,6 +140,10 @@ impl ToolGate for CliGate {
         self.permissions.take_reports()
     }
 
+    fn note_budget(&self, exhausted: bool) {
+        self.permissions.note_budget(exhausted);
+    }
+
     fn halt_reason(&self) -> Option<String> {
         self.permissions.halt_reason()
     }

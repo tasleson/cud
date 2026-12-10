@@ -87,6 +87,27 @@ struct AutoState {
     history: StdMutex<Arc<Projection>>,
 }
 
+/// A place in the line of classifications (see [`Denials::reserve`]). Giving it back is tied
+/// to the end of the call, so a call dropped by a cancel does not hold its place for good.
+struct Claim<'a>(&'a StdMutex<Denials>, std::cell::Cell<bool>);
+
+impl<'a> Claim<'a> {
+    fn new(d: &'a StdMutex<Denials>) -> Self {
+        Claim(d, std::cell::Cell::new(false))
+    }
+    fn arm(&self) {
+        self.1.set(true);
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.1.get() {
+            self.0.lock().unwrap().settle();
+        }
+    }
+}
+
 /// What auto mode made of one call.
 enum Auto {
     Allow,
@@ -127,6 +148,8 @@ pub struct PermissionGate {
     reports: StdMutex<Vec<GateReport>>,
     /// Why the run must end after this turn (see [`ToolGate::halt_reason`]).
     halt: StdMutex<Option<String>>,
+    /// The session budget is used up: no more money for classifying.
+    budget_exhausted: std::sync::atomic::AtomicBool,
 }
 
 impl PermissionGate {
@@ -140,6 +163,7 @@ impl PermissionGate {
             auto: None,
             reports: StdMutex::default(),
             halt: StdMutex::default(),
+            budget_exhausted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -210,8 +234,27 @@ impl PermissionGate {
         cancel: &CancellationToken,
     ) -> Auto {
         let nobody = !self.prompter.can_ask();
-        let cap = auto.denials.lock().unwrap().cap(&auto.mode.caps);
-        if let Some(hit) = cap {
+        // Once the session is ending, the rest of the turn's calls are refused unseen.
+        if nobody && let Some(why) = self.halt.lock().unwrap().clone() {
+            return Auto::Deny(format!("permission denied: {why}"));
+        }
+        if self
+            .budget_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let why = "the session budget is used up, so auto mode cannot classify";
+            self.verdict(req, VerdictOutcome::Error, None, why);
+            return if nobody {
+                Auto::Deny(format!(
+                    "permission denied: {why} and nobody is available to ask"
+                ))
+            } else {
+                Auto::Human { escalated: false }
+            };
+        }
+        let reserved = auto.denials.lock().unwrap().reserve(&auto.mode.caps);
+        let _claim = Claim::new(&auto.denials);
+        if let Err(hit) = reserved {
             let why = hit.describe();
             if nobody {
                 let message = format!(
@@ -225,6 +268,8 @@ impl PermissionGate {
             self.verdict(req, VerdictOutcome::Escalated, None, why);
             return Auto::Human { escalated: true };
         }
+        // from here the claim is held until this function ends, however it ends
+        _claim.arm();
         let call = Call {
             tool: req.tool.clone(),
             input: input.clone(),
@@ -377,7 +422,27 @@ impl ToolGate for PermissionGate {
     }
 
     fn take_reports(&self) -> Vec<GateReport> {
+        // classifications that were dropped half way still cost tokens
+        if let Some(auto) = &self.auto {
+            for ModelUse {
+                provider,
+                model,
+                usage,
+            } in auto.mode.classifier.take_unbilled()
+            {
+                self.report(GateReport::Request {
+                    provider,
+                    model,
+                    usage,
+                });
+            }
+        }
         std::mem::take(&mut *self.reports.lock().unwrap())
+    }
+
+    fn note_budget(&self, exhausted: bool) {
+        self.budget_exhausted
+            .store(exhausted, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn halt_reason(&self) -> Option<String> {
@@ -1046,6 +1111,58 @@ mod tests {
             p.asked.lock().unwrap().as_slice(),
             ["bash: make 5", "bash: make 6", "bash: make 7"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_view_that_had_to_be_cut_goes_to_a_person_or_is_denied() {
+        use crate::auto::ClassifyError;
+        let cut = || vec![Err(ClassifyError::TooLong("the action is too long".into()))];
+        let c = Arc::new(ScriptedClassifier::new(cut()));
+        let p = Scripted::new(vec![Answer::No]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+        assert!(g.authorize("bash", &bash("make"), &ctx()).await.is_err());
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
+        let c = Arc::new(ScriptedClassifier::new(cut()));
+        let g = auto_gate(
+            &c,
+            Arc::new(UnavailablePrompter),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        let e = g
+            .authorize("bash", &bash("make"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("too long") && e.contains("nobody is available"),
+            "{e}"
+        );
+        assert_eq!(g.halt_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_budget_stops_classifying() {
+        let c = Arc::new(ScriptedClassifier::new(vec![ScriptedClassifier::allow(1)]));
+        let p = Scripted::new(vec![Answer::Yes]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+        g.note_budget(true);
+        assert!(g.authorize("bash", &bash("make"), &ctx()).await.is_ok());
+        assert!(c.seen().is_empty(), "the classifier must not be asked");
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
+        assert_eq!(verdicts(&g), [VerdictOutcome::Error]);
+        let g = auto_gate(
+            &c,
+            Arc::new(UnavailablePrompter),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        g.note_budget(true);
+        let e = g
+            .authorize("bash", &bash("make"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("budget"), "{e}");
+        assert!(c.seen().is_empty());
     }
 
     #[tokio::test]

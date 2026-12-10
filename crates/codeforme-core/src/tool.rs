@@ -142,6 +142,10 @@ pub trait ToolGate: Send + Sync {
         Vec::new()
     }
 
+    /// Whether the session budget is used up, told before each batch of calls so a gate
+    /// that spends money of its own (the auto-mode classifier) can stop doing so.
+    fn note_budget(&self, _exhausted: bool) {}
+
     /// `Some(why)` ends the run after the current turn: the gate will not authorize
     /// anything more (auto mode in a headless run that blocked too many calls).
     fn halt_reason(&self) -> Option<String> {

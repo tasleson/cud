@@ -13,8 +13,8 @@ mod untrusted;
 
 pub use agent::{
     Agent, AgentConfig, AgentError, AgentEvent, CHARS_PER_TOKEN, CompactError, CompactionSink,
-    DEFAULT_MAX_ITERATIONS, FinishReason, INTERRUPTED_RESULT, MessageSink, RunOutcome,
-    UNDO_NOTE_PREFIX,
+    DEFAULT_MAX_ITERATIONS, FinishReason, INTERRUPTED_RESULT, MessageSink, REVIEW_PROMPT_PREFIX,
+    RunOutcome, UNDO_NOTE_PREFIX, is_harness_text,
 };
 pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use compact::{

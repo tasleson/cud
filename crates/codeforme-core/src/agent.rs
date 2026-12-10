@@ -224,6 +224,20 @@ pub const INTERRUPTED_RESULT: &str =
 /// UI recognises it by this when it shows a saved conversation.
 pub const UNDO_NOTE_PREFIX: &str = "Note: the user undid the file changes from your last ";
 
+/// How the prompt of a review turn begins. The harness writes that prompt, not the user.
+pub const REVIEW_PROMPT_PREFIX: &str = "[codeforme review request] ";
+
+/// Whether `text`, a block of a user message, was written by codeforme and not typed by the
+/// user: the note about undone changes, the prompt of a review turn, a compaction summary.
+/// The saved conversation has no field to mark such a block, and adding one would break the
+/// format, so the producers' own fixed prefixes are the marker. Anything that must not take
+/// such text for the user's intent (the auto-mode classifier) asks here.
+pub fn is_harness_text(text: &str) -> bool {
+    text.starts_with(UNDO_NOTE_PREFIX)
+        || text.starts_with(REVIEW_PROMPT_PREFIX)
+        || crate::compact::is_summary_text(text)
+}
+
 impl Agent {
     /// `gate` is consulted before every tool call (permissions) and at the start of each
     /// batch of calls. It is required: pass [`crate::AllowAllGate`] to opt out explicitly.
@@ -441,6 +455,7 @@ impl Agent {
                 StopReason::ToolUse if !assembled.calls.is_empty() => {
                     let ids: Vec<String> = assembled.calls.iter().map(|c| c.id.clone()).collect();
                     self.gate.observe_transcript(messages);
+                    self.gate.note_budget(self.usage.budget_exceeded());
                     let cancel = self.cancel.clone();
                     let results = tokio::select! {
                         biased;

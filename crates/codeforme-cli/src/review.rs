@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::run::{Job, execute};
 use crate::setup::Resume;
 use anyhow::Result;
-use codeforme_core::{PathFilter, REVIEW_CHECKLIST, ToolContext};
+use codeforme_core::{PathFilter, REVIEW_CHECKLIST, REVIEW_PROMPT_PREFIX, ToolContext};
 use codeforme_perm::{LintAccess, Mode, Policy, escape_control};
 use codeforme_tools::{ChangeScope, ChangedFile, changed_files};
 use serde::Deserialize;
@@ -223,7 +223,7 @@ pub fn build_prompt(
     lint_allowed: bool,
 ) -> String {
     let mut p = format!(
-        "Review {}. This is a review only: do not edit, create or delete any files (the edit tools and bash are disabled for this turn). \
+        "{REVIEW_PROMPT_PREFIX}Review {}. This is a review only: do not edit, create or delete any files (the edit tools and bash are disabled for this turn). \
          Report what you find and how to fix it; do not fix it.\n\n",
         scope.describe(base)
     );
