@@ -87,27 +87,6 @@ struct AutoState {
     history: StdMutex<Arc<Projection>>,
 }
 
-/// A place in the line of classifications (see [`Denials::reserve`]). Giving it back is tied
-/// to the end of the call, so a call dropped by a cancel does not hold its place for good.
-struct Claim<'a>(&'a StdMutex<Denials>, std::cell::Cell<bool>);
-
-impl<'a> Claim<'a> {
-    fn new(d: &'a StdMutex<Denials>) -> Self {
-        Claim(d, std::cell::Cell::new(false))
-    }
-    fn arm(&self) {
-        self.1.set(true);
-    }
-}
-
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        if self.1.get() {
-            self.0.lock().unwrap().settle();
-        }
-    }
-}
-
 /// What auto mode made of one call.
 enum Auto {
     Allow,
@@ -171,6 +150,7 @@ impl PermissionGate {
     /// (see the crate documentation for the order). A configured `ask` rule, a review turn,
     /// hard denies and deny rules are not affected.
     pub fn with_auto(mut self, mode: AutoMode) -> PermissionGate {
+        self.policy.guard_flags();
         self.auto = Some(AutoState {
             mode,
             denials: StdMutex::default(),
@@ -252,9 +232,11 @@ impl PermissionGate {
                 Auto::Human { escalated: false }
             };
         }
-        let reserved = auto.denials.lock().unwrap().reserve(&auto.mode.caps);
-        let _claim = Claim::new(&auto.denials);
-        if let Err(hit) = reserved {
+        // Only blocks already recorded stop the classifier. Calls of one turn that run at
+        // once may all be blocked and overshoot a cap, but a block is a denial, so that is
+        // safe; the recorded blocks then end the classifying for the calls that follow.
+        let cap = auto.denials.lock().unwrap().cap(&auto.mode.caps);
+        if let Some(hit) = cap {
             let why = hit.describe();
             if nobody {
                 let message = format!(
@@ -268,8 +250,6 @@ impl PermissionGate {
             self.verdict(req, VerdictOutcome::Escalated, None, why);
             return Auto::Human { escalated: true };
         }
-        // from here the claim is held until this function ends, however it ends
-        _claim.arm();
         let call = Call {
             tool: req.tool.clone(),
             input: input.clone(),
@@ -1163,6 +1143,71 @@ mod tests {
             .unwrap_err();
         assert!(e.contains("budget"), "{e}");
         assert!(c.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_trip_a_cap_only_through_recorded_blocks() {
+        use futures::future::join_all;
+        let calls = |n: usize| {
+            (0..n)
+                .map(|i| bash(&format!("make {i}")))
+                .collect::<Vec<_>>()
+        };
+        // many allowed calls in one turn never trip anything, with or without a person
+        for prompter in [
+            Arc::new(UnavailablePrompter) as Arc<dyn Prompter>,
+            Scripted::new(vec![]) as Arc<dyn Prompter>,
+        ] {
+            let c = Arc::new(ScriptedClassifier::new(
+                (0..8).map(|_| ScriptedClassifier::allow(1)).collect(),
+            ));
+            let g = auto_gate(&c, prompter, PermissionsConfig::default(), Caps::default());
+            let inputs = calls(8);
+            let results = join_all(inputs.iter().map(|i| {
+                let ctx = ctx();
+                let g = &g;
+                async move { g.authorize("bash", i, &ctx).await }
+            }))
+            .await;
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert_eq!(g.halt_reason(), None);
+            assert_eq!(c.seen().len(), 8);
+        }
+        // blocks that reach the cap halt a headless run and stop the classifying
+        let c = Arc::new(ScriptedClassifier::new(
+            (0..6).map(|_| ScriptedClassifier::block("no")).collect(),
+        ));
+        let g = auto_gate(
+            &c,
+            Arc::new(UnavailablePrompter),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        let inputs = calls(6);
+        let results = join_all(inputs.iter().map(|i| {
+            let ctx = ctx();
+            let g = &g;
+            async move { g.authorize("bash", i, &ctx).await }
+        }))
+        .await;
+        assert!(results.iter().all(Result::is_err));
+        assert!(g.halt_reason().unwrap().contains("3 calls in a row"));
+        assert!(c.seen().len() <= 6);
+        // with a person present the call after the blocks is theirs
+        let c = Arc::new(ScriptedClassifier::new(
+            (0..3).map(|_| ScriptedClassifier::block("no")).collect(),
+        ));
+        let p = Scripted::new(vec![Answer::Yes]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+        let inputs = calls(3);
+        join_all(inputs.iter().map(|i| {
+            let ctx = ctx();
+            let g = &g;
+            async move { g.authorize("bash", i, &ctx).await }
+        }))
+        .await;
+        assert!(g.authorize("bash", &bash("make x"), &ctx()).await.is_ok());
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

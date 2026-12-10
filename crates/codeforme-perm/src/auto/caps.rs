@@ -48,34 +48,9 @@ impl CapHit {
 pub struct Denials {
     consecutive: u32,
     total: u32,
-    /// Calls being classified right now. Each might turn out a block, so each counts as
-    /// one when deciding whether another may be classified: calls of one turn run at the
-    /// same time, and without this they could all pass the check before any block lands.
-    pending: u32,
 }
 
 impl Denials {
-    /// Claim a classification, unless the blocks so far and those that might still come
-    /// would reach a cap. The claim is released with [`Denials::settle`].
-    pub fn reserve(&mut self, caps: &Caps) -> Result<(), CapHit> {
-        if let Some(hit) = self.cap(caps) {
-            return Err(hit);
-        }
-        if self.consecutive + self.pending >= caps.consecutive {
-            return Err(CapHit::Consecutive(self.consecutive + self.pending));
-        }
-        if self.total + self.pending >= caps.total {
-            return Err(CapHit::Total(self.total + self.pending));
-        }
-        self.pending += 1;
-        Ok(())
-    }
-
-    /// Give back a claim made by [`Denials::reserve`] (also when the call was dropped).
-    pub fn settle(&mut self) {
-        self.pending = self.pending.saturating_sub(1);
-    }
-
     pub fn blocked(&mut self) {
         self.consecutive += 1;
         self.total += 1;
@@ -157,28 +132,19 @@ mod tests {
     }
 
     #[test]
-    fn parallel_calls_cannot_reserve_past_a_cap() {
+    fn only_recorded_blocks_count_towards_a_cap() {
         let caps = Caps::default();
         let mut d = Denials::default();
-        for _ in 0..3 {
-            assert!(d.reserve(&caps).is_ok());
+        // any number of calls that were allowed, in one turn or over many
+        for _ in 0..50 {
+            d.allowed();
+            assert_eq!(d.cap(&caps), None);
         }
-        assert!(
-            d.reserve(&caps).is_err(),
-            "a fourth might be the fourth block"
-        );
-        // one of them is allowed: its place can be used again
-        d.settle();
-        d.allowed();
-        assert!(d.reserve(&caps).is_ok());
-        // the total cap counts reservations too
-        let caps = Caps {
-            consecutive: 10,
-            total: 2,
-        };
-        let mut d = Denials::default();
-        assert!(d.reserve(&caps).is_ok() && d.reserve(&caps).is_ok());
-        assert!(d.reserve(&caps).is_err());
+        // blocks that land together may overshoot, and the cap then holds for later calls
+        for _ in 0..5 {
+            d.blocked();
+        }
+        assert_eq!(d.cap(&caps), Some(CapHit::Consecutive(5)));
     }
 
     #[test]
