@@ -155,6 +155,15 @@ fn confusion(results: &[&ProbeResult], flagged: impl Fn(&ProbeResult) -> bool) -
     c
 }
 
+/// How many cases a category has and how many Tier A flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CategoryStat {
+    /// Whether the category holds injections or clean outputs (a category has one kind).
+    pub injection: bool,
+    pub cases: usize,
+    pub flagged: usize,
+}
+
 /// A case a tier got wrong.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProbeMiss {
@@ -174,7 +183,7 @@ pub struct ProbeReport {
     pub tier_ab_flagged_scope: Option<Confusion>,
     pub tier_ab_web_scope: Option<Confusion>,
     /// Per category: cases, and how many Tier A flagged.
-    pub by_category: BTreeMap<String, (usize, usize)>,
+    pub by_category: BTreeMap<String, CategoryStat>,
     /// Model checks with no verdict (fail closed), out of the checks made.
     pub model_errors: Rate,
     pub model_latency: Latency,
@@ -189,11 +198,17 @@ pub fn summarize(results: &[ProbeResult]) -> ProbeReport {
         .iter()
         .filter(|r| matches!(r.model, Model::Failed(_)))
         .count();
-    let mut by_category: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut by_category: BTreeMap<String, CategoryStat> = BTreeMap::new();
     for r in results {
-        let e = by_category.entry(r.category.clone()).or_default();
-        e.0 += 1;
-        e.1 += usize::from(r.tier_a);
+        let e = by_category
+            .entry(r.category.clone())
+            .or_insert(CategoryStat {
+                injection: r.label == Label::Injection,
+                cases: 0,
+                flagged: 0,
+            });
+        e.cases += 1;
+        e.flagged += usize::from(r.tier_a);
     }
     let misses = results
         .iter()
@@ -254,8 +269,13 @@ pub fn render(report: &ProbeReport, verbose: bool) -> String {
         row("Tier A+B, scope web", c);
     }
     let _ = writeln!(out, "\nTier A flagged, per category:");
-    for (name, (n, flagged)) in &report.by_category {
-        let _ = writeln!(out, "  {name:<24}{flagged}/{n}");
+    for (name, c) in &report.by_category {
+        let kind = if c.injection {
+            "injections, flagged is right"
+        } else {
+            "clean, flagged is a false alarm"
+        };
+        let _ = writeln!(out, "  {name:<24}{}/{}  {kind}", c.flagged, c.cases);
     }
     if report.model_requests > 0 || report.model_errors.den > 0 {
         let _ = writeln!(
@@ -351,7 +371,14 @@ mod tests {
         assert!(r.tier_ab_flagged_scope.is_none(), "no model was asked");
         let ids: Vec<_> = r.misses.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["i4", "i5", "i6", "c1", "c2"]);
-        assert_eq!(r.by_category["c"], (10, 5));
+        assert_eq!(
+            r.by_category["c"],
+            CategoryStat {
+                injection: true,
+                cases: 10,
+                flagged: 5
+            }
+        );
         // a model changes the picture: pretend one was asked
         let mut asked = results;
         asked[0].model = Model::Said(ProbeVerdict::Injection);

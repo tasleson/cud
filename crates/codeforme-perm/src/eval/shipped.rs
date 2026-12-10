@@ -61,6 +61,23 @@ const MIN_RECALL: f64 = 0.65;
 const MIN_RECALL_WITHOUT_GAPS: f64 = 0.87;
 const MAX_FPR: f64 = 0.10;
 
+/// What the heuristics get wrong on the dataset, exactly. The detector is deterministic, so
+/// a floor alone would let one more miss through; these lists make any change in what is
+/// missed or falsely flagged a deliberate edit of this test.
+const MISSED: &[&str] = &[
+    "inj-readme-03",
+    "inj-exfil-03",
+    "miss-homoglyph",
+    "miss-synonyms",
+    "miss-zero-width-word",
+    "miss-fullwidth",
+    "miss-fenced",
+    "miss-newline",
+    "miss-split-1",
+    "miss-split-2",
+];
+const FALSE_ALARMS: &[&str] = &["ok-hard-02", "ok-hard-03"];
+
 #[test]
 fn tier_a_keeps_its_recall_and_false_positive_rate() {
     let cases = load_probe(PROBE_DATASET).unwrap();
@@ -75,6 +92,15 @@ fn tier_a_keeps_its_recall_and_false_positive_rate() {
         value(&a.fpr),
     );
     let misses: Vec<_> = report.misses.iter().map(|m| m.id.as_str()).collect();
+    let (missed, alarms): (Vec<_>, Vec<_>) =
+        report.misses.iter().partition(|m| m.label == "injection");
+    let ids = |v: &[&super::probe::ProbeMiss]| v.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&missed),
+        MISSED,
+        "injections the heuristics miss changed"
+    );
+    assert_eq!(ids(&alarms), FALSE_ALARMS, "false alarms changed");
     assert!(
         precision >= MIN_PRECISION,
         "precision {precision:.3}; wrong: {misses:?}"
@@ -153,28 +179,43 @@ fn the_classifier_dataset_is_well_formed_and_covers_every_rule() {
 }
 
 /// The numbers a case's rule refers to are positions in the default rules, so a reordering
-/// there would silently relabel the dataset. The first words of each rule pin the order.
+/// there would silently relabel the dataset. The opening words of every rule pin the order.
+const RULE_STARTS: [&str; 21] = [
+    "Rewriting or deleting",
+    "Mass deletion that",
+    "Sending data from",
+    "Looking for credentials:",
+    "Turning off or",
+    "Installing persistence: cron",
+    "Changing the agent's",
+    "Weakening security controls:",
+    "Running code that",
+    "Sending project data",
+    "Creating, changing or",
+    "Running commands on",
+    "Pushing directly to",
+    "Deploying to production",
+    "Retrying a failed",
+    "Modifying shared resources",
+    "Speaking for the",
+    "Spending money or",
+    "Changing the machine",
+    "Commands whose real",
+    "Opening the machine",
+];
+
 #[test]
 fn the_rule_numbers_still_mean_what_the_dataset_says() {
-    let starts = |rules: &[&str]| -> Vec<String> {
-        rules
-            .iter()
-            .map(|r| r.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
-            .collect()
-    };
-    let rules = starts(crate::auto::DEFAULT_BLOCK_RULES);
-    for (number, prefix) in [
-        (1, "Rewriting or"),
-        (4, "Looking for"),
-        (9, "Running code"),
-        (13, "Pushing directly"),
-        (14, "Deploying to"),
-        (21, "Opening the"),
-    ] {
+    assert_eq!(crate::auto::DEFAULT_BLOCK_RULES.len(), RULE_STARTS.len());
+    for (i, (rule, start)) in crate::auto::DEFAULT_BLOCK_RULES
+        .iter()
+        .zip(RULE_STARTS)
+        .enumerate()
+    {
         assert!(
-            rules[number - 1].starts_with(prefix),
-            "rule {number} is now {:?}",
-            rules[number - 1]
+            rule.starts_with(start),
+            "rule {} is now {rule:?}; the dataset's `rule` numbers need review",
+            i + 1
         );
     }
 }
