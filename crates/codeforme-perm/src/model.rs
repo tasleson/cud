@@ -8,7 +8,7 @@ use codeforme_core::{
 use codeforme_usage::TokenUsage;
 use futures::StreamExt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A model request made on the way, to be billed.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +16,9 @@ pub struct ModelUse {
     pub provider: String,
     pub model: String,
     pub usage: TokenUsage,
+    /// How long the request took, from sending it to the last byte of the reply. Zero for
+    /// a request that was still in flight when it was dropped. Evaluation runs report it.
+    pub elapsed: Duration,
 }
 
 /// Why a request produced no reply.
@@ -114,11 +117,12 @@ impl ModelAsker {
         }
     }
 
-    fn billed(&self, usage: TokenUsage) -> ModelUse {
+    fn billed(&self, usage: TokenUsage, elapsed: Duration) -> ModelUse {
         ModelUse {
             provider: self.provider_name.clone(),
             model: self.model.clone(),
             usage,
+            elapsed,
         }
     }
 
@@ -132,14 +136,18 @@ impl ModelAsker {
         cancel: &CancellationToken,
         book: &mut Book,
     ) -> Result<Reply, AskError> {
+        let started = Instant::now();
         let request = self.request(system, instruction, max_tokens);
         let est_input =
             (system.chars().count() + instruction.chars().count()) as u64 / CHARS_PER_TOKEN + 1;
-        book.in_flight = Some(self.billed(TokenUsage {
-            input: est_input,
-            estimated: true,
-            ..TokenUsage::default()
-        }));
+        book.in_flight = Some(self.billed(
+            TokenUsage {
+                input: est_input,
+                estimated: true,
+                ..TokenUsage::default()
+            },
+            Duration::ZERO,
+        ));
         let mut asm = Assembler::new();
         let work = async {
             let mut stream = self
@@ -167,6 +175,7 @@ impl ModelAsker {
             ..TokenUsage::default()
         };
         book.in_flight = None;
+        let elapsed = started.elapsed();
         if let Err(e) = outcome {
             // the request may have reached the server, so its prompt is billed
             let usage = if asm.saw_usage() {
@@ -174,7 +183,7 @@ impl ModelAsker {
             } else {
                 estimate(&asm)
             };
-            book.used.push(self.billed(usage));
+            book.used.push(self.billed(usage, elapsed));
             return Err(e);
         }
         let (reported, saw) = (asm.usage(), asm.saw_usage());
@@ -184,13 +193,16 @@ impl ModelAsker {
             .map_err(|e| AskError::Request(e.to_string()))
             .inspect_err(|_| {
                 book.used
-                    .push(self.billed(if saw { reported } else { fallback }))
+                    .push(self.billed(if saw { reported } else { fallback }, elapsed))
             })?;
-        book.used.push(self.billed(if assembled.saw_usage {
-            assembled.usage
-        } else {
-            fallback
-        }));
+        book.used.push(self.billed(
+            if assembled.saw_usage {
+                assembled.usage
+            } else {
+                fallback
+            },
+            elapsed,
+        ));
         let reasoning: Vec<&str> = assembled
             .message
             .content

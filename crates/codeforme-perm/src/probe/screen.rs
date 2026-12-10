@@ -125,6 +125,7 @@ fn requests(used: Vec<ModelUse>) -> Vec<ScreenRequest> {
                  provider,
                  model,
                  usage,
+                 ..
              }| ScreenRequest {
                 provider,
                 model,
@@ -283,6 +284,7 @@ mod tests {
                 output: 1,
                 ..TokenUsage::default()
             },
+            elapsed: std::time::Duration::ZERO,
         }]
     }
 

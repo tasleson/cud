@@ -270,6 +270,7 @@ impl PermissionGate {
             provider,
             model,
             usage,
+            ..
         } in classified.used
         {
             self.report(GateReport::Request {
@@ -428,6 +429,7 @@ impl ToolGate for PermissionGate {
                 provider,
                 model,
                 usage,
+                ..
             } in auto.mode.classifier.take_unbilled()
             {
                 self.report(GateReport::Request {
@@ -1285,6 +1287,7 @@ mod tests {
                 provider: "judge".into(),
                 model: "m".into(),
                 usage,
+                elapsed: Duration::ZERO,
             }]),
         );
         let g = auto_gate(

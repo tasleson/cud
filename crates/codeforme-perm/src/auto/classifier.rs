@@ -364,9 +364,11 @@ mod tests {
             vec![ModelUse {
                 provider: "mock".into(),
                 model: MODEL.into(),
-                usage: usage(100, 2)
+                usage: usage(100, 2),
+                elapsed: out.used[0].elapsed,
             }]
         );
+        assert!(out.used[0].elapsed > Duration::ZERO, "the request is timed");
     }
 
     #[tokio::test]
