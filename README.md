@@ -516,7 +516,8 @@ setting:
 Which backend is active is logged (`-v`), printed by `run --verbose` (`sandbox: namespace
 (...)`), and a fallback or a refusal is shown as a warning when the session starts and, for a
 fallback, in the output of every command (`[sandbox: namespaces are unavailable (...); using
-Landlock, ...]`).
+Landlock, ...]`). The same setting decides whether the agent process itself is confined, which
+protects the in-process tools (see "Confining the agent itself" below).
 
 ### The namespace backend
 
@@ -684,11 +685,85 @@ visible secret directories and, if chosen, of the network; it is not a complete 
   The CVE list above covers set-up, not what is done with a workspace afterwards (a
   `Makefile` or a hook it wrote runs later, outside the sandbox, if you run it).
 - Everything in the `landlock` and fallback modes has `.git` writable and `/tmp` and the
-  network shared. The in-process tools (file tools, web, git) are not confined at all. Language
-  servers (`lsp_*`) run in the namespace like the shell, so they see no more of the host than
-  it does.
+  network shared. The in-process tools (file tools, web, git) are confined only by
+  confining the whole agent, which has its own section below and is not done in those modes.
+  Language servers (`lsp_*`) run in the namespace like the shell, so they see no more of the
+  host than it does.
 - `tty` programs that need a pseudo-terminal (`script`, `ssh -t`, `python -c 'import pty'`)
   do not work.
+
+### Confining the agent itself
+
+The shell is only one way the model acts. The file tools, the web tools and the git tools run
+inside the codeforme process with all of your rights, and the checks they make themselves (a
+path must lie in the workspace, a hidden file is refused) are code that a bug can get around.
+So `run`, `review` and `chat` (which is also what plain `codeforme` starts) start themselves
+again inside the namespace sandbox, and the copy that runs there is the agent. The process you
+started stays behind as a thin wrapper: it passes SIGTERM, SIGINT, SIGHUP and SIGQUIT on to
+the agent (a Ctrl-C from the terminal reaches the agent directly, since it keeps the
+terminal's foreground process group, so the wrapper does not send it twice), ends with the
+agent's exit status (128 plus the signal number if a signal ended it), and takes the whole
+sandbox down with it if it is killed. `usage`, `sessions` and `undo` run no model and are not
+confined; `undo` must write the files it restores. The TUI works as before: it has the
+terminal, raw mode and window resizes (SIGWINCH comes from the terminal), and the commands the
+agent runs still get no terminal.
+
+The `sandbox` setting decides, as it does for the shell. With `"auto"` (the default) the agent
+is confined when the namespace backend works here, and otherwise runs unconfined and says so:
+`warning: agent: not confined (...)` on stderr for `run` and `review`, a notice when the TUI
+starts, and a line in the log. With `"namespace"` it refuses to start (exit status 1, with a
+message that names `sandbox_agent = false` and `sandbox = "auto"`), and so it does when
+set-up fails for a security reason, such as a hidden path that turned out to be a symbolic
+link, in any mode that confines. `"landlock"` and `"off"` do not confine the agent. Neither
+does `sandbox_agent = false`, which turns it off whatever `sandbox` says; the commands the
+agent runs stay sandboxed as `sandbox` says. `run --verbose` prints `agent: confined
+(namespace)` or `agent: not confined (reason)` after the `sandbox:` line.
+
+The agent sees the host as a shell command does: read-only, with the workspace writable,
+`.git` read-only (nothing in-process writes there: the git tools only read), a private `/tmp`
+and the secret directories, the sockets of host services and every `sandbox_hide_paths` entry
+covered by empty ones. Four things differ. Its network is always on, whatever
+`sandbox_network` says (that setting still applies to the commands it runs), because the
+provider and the web tools need it. Its environment is left alone, since it needs the API
+keys. codeforme's own directories are not hidden from it: the config directory is visible and
+read-only, and the data directory (sessions, undo checkpoints, the usage ledger), the state
+directory (the TUI log) and the cache directory (the web cache, the advisory database) are
+writable; they are made at start-up, with mode 0700, if they do not exist, because the sandbox
+creates nothing on the host. A `sandbox_hide_paths` entry that contains one of them is not
+hidden from the agent, with a warning, and still is from the commands. And whatever the
+nested sandbox of a command has to make writable must be writable in the agent's too, since a
+nested user namespace cannot make a read-only mount writable: the workspace and every
+`sandbox_write_paths` entry are. The `sandbox_expose_paths` entries are exposed in the agent's
+view too, so that the nested set-up can bind them back into the hidden directories it covers
+again.
+
+`bash`, `lint` and the language servers start their own namespace sandbox from inside the
+agent, in a user namespace nested in its. Nothing about them changes: the same mounts, hidden
+paths, scrubbed environment and missing terminal as before (the agent's own `/dev/tty` is not
+theirs). The agent drops every capability and sets `no_new_privs` like any sandboxed
+process, and the nested set-up does not need any. The hidden paths cannot be uncovered from
+inside: the agent has no capabilities in its namespace, and the mounts a nested user
+namespace copies from it are locked, so a `unshare -r` and `umount` get nowhere (a test checks
+it). Landlock's file rules are not applied to the agent, because a Landlock domain also
+forbids changing the mount layout, which that nested set-up does. Only its scope is:
+where the kernel supports Landlock ABI 6 (Linux 6.12 and later) the agent cannot connect to
+the abstract unix sockets of processes outside the sandbox, which are in the network
+namespace it shares with the host (D-Bus and X11 listen there and no mount hides them); older
+kernels leave this out without a note.
+
+What this does not do. The network is on and the keys are in the process, so a tool that is
+subverted can still read anything that is mounted readable, which is most of the host, and
+send it out, including the provider's key. It limits what the in-process tools can write and
+which secret directories they can read, not what they can send. The directories codeforme
+writes are writable, so a subverted tool could tamper with a session or an undo checkpoint
+there. `/tmp` is private to the agent: a file there that you pass to codeforme (a `--config`
+file, for example) is not visible to it, which is noticed for `--config` and treated as above
+(fallback with a note, or a refusal) and not for anything else. Unix sockets that are not
+hidden stay connectable, as for the shell, and on a kernel without Landlock ABI 6 the
+abstract ones do. Where namespaces are unavailable (inside a container, or with unprivileged
+user namespaces switched off) `auto` runs the agent unconfined, and the processes of a run
+are the wrapper, the helper, init and the agent, which `ps` shows as four codeforme
+processes.
 
 ### The Landlock backend
 
@@ -1016,6 +1091,7 @@ sandbox_expose_paths = [] # paths to keep visible although they are (or lie in) 
 sandbox_keep_env = []    # variables the sandboxed shell keeps although they are removed as secrets, e.g. ["GH_TOKEN"]
 sandbox_git_writable = false # true: the namespace sandbox leaves .git writable (default: read-only)
 sandbox_tmp_size = "1G"  # size of the namespace sandbox's private /tmp (counts against memory as it fills)
+sandbox_agent = true     # false: do not confine the agent process itself (with "auto" or "namespace" it is, see "Confining the agent itself")
 lsp_timeout_secs = 30    # each language server request (see "Language servers")
 lsp_index_wait_secs = 15 # how long a query waits for a server that is indexing
 
@@ -1168,8 +1244,17 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      whole PID namespace when a command ends, times out or is cancelled. `sandbox = "auto"`
      falls back to Landlock with a visible note, `"namespace"` refuses to run without it, and
      the active backend is logged and shown by `run --verbose`.
-   - Not started: the in-process tools (file tools, web, git), which would need the whole
-     agent process confined.
+   - Completed: the in-process tools (file tools, web, git) by confining the whole agent
+     process: `run`, `review` and `chat` start themselves again inside the namespace backend,
+     on by default and following `sandbox` (`"auto"` falls back with a visible note,
+     `"namespace"` refuses, `"landlock"` and `"off"` do not confine), with `sandbox_agent =
+     false` as the opt-out. Commands, linters and language servers nest their own sandbox
+     inside it. Known limits: the network and the API keys stay with the agent, so it is a
+     containment of writes and of the secret directories and not of exfiltration;
+     codeforme's own data directory is writable; abstract unix sockets are scoped only on
+     Linux 6.12 and later; the file rules of Landlock are not applied to the agent (they
+     would forbid the nested sandbox); `usage`, `sessions` and `undo` are not confined; and
+     a file in `/tmp` that is passed to codeforme is not seen by the agent.
    - Not started: the permission engine using the containment. With it active, shell
      commands with no network and no writes outside the workspace could become low-risk
      and need not prompt, while prompts concentrate on what still escapes (network access,
