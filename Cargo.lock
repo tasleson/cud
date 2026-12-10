@@ -424,6 +424,7 @@ dependencies = [
  "futures",
  "gix",
  "globset",
+ "libc",
  "regex",
  "serde",
  "serde_json",

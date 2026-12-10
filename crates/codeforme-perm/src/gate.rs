@@ -1285,6 +1285,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_to_questions_auto_mode_did_not_hand_over_are_not_kept() {
+        let sink = Arc::new(Collect::default());
+        // a configured `ask` rule is the person's question, not the classifier's
+        let config = PermissionsConfig {
+            rules: vec![rule("bash", Some("git push *"), Action::Ask)],
+            ..PermissionsConfig::default()
+        };
+        let c = Arc::new(ScriptedClassifier::new(vec![]));
+        let p = Scripted::new(vec![Answer::Yes]);
+        let g = PermissionGate::new(
+            Policy::new(config.clone(), Mode::Normal).unwrap(),
+            p.clone(),
+        )
+        .with_auto(AutoMode::new(c.clone()).with_overrides(sink.clone()));
+        g.authorize("bash", &bash("git push origin x"), &ctx())
+            .await
+            .unwrap();
+        assert!(sink.0.lock().unwrap().is_empty());
+        assert!(c.seen().is_empty());
+        // and without auto mode there is nothing to keep them with
+        let p = Scripted::new(vec![Answer::No]);
+        let g = PermissionGate::new(Policy::new(config, Mode::Normal).unwrap(), p);
+        assert!(
+            g.authorize("bash", &bash("git push origin x"), &ctx())
+                .await
+                .is_err()
+        );
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_exhausted_budget_stops_classifying() {
         let c = Arc::new(ScriptedClassifier::new(vec![ScriptedClassifier::allow(1)]));
         let p = Scripted::new(vec![Answer::Yes]);

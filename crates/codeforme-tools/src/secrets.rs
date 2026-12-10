@@ -339,8 +339,14 @@ mod tests {
         let (out, rules) = redact_secrets(&text);
         assert_eq!(rules, ["github-token"]);
         assert!(!out.contains(BODY36), "{out}");
-        assert!(out.contains("[REDACTED:github-token]\" x\nplain\n"), "{out}");
-        assert_eq!(redact_secrets("nothing here\n"), ("nothing here\n".into(), vec![]));
+        assert!(
+            out.contains("[REDACTED:github-token]\" x\nplain\n"),
+            "{out}"
+        );
+        assert_eq!(
+            redact_secrets("nothing here\n"),
+            ("nothing here\n".into(), vec![])
+        );
     }
 
     #[test]

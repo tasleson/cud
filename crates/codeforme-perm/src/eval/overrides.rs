@@ -153,19 +153,60 @@ impl JsonlSink {
     }
 
     fn append(&self, entry: &Override) -> std::io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&self.path)?;
+        self.rotate();
+        let mut file = open_private_append(&self.path)?;
         file.write_all(line.as_bytes())
     }
+
+    /// Past [`MAX_LOG_BYTES`] the file becomes `<name>.1` (replacing an older one), so the
+    /// log keeps the last one to two files' worth of decisions and no more.
+    fn rotate(&self) {
+        let too_big = std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_file() && m.len() > MAX_LOG_BYTES);
+        if too_big {
+            let mut old = self.path.clone().into_os_string();
+            old.push(".1");
+            let _ = std::fs::rename(&self.path, old);
+        }
+    }
+}
+
+/// The size past which the log is rotated.
+pub const MAX_LOG_BYTES: u64 = 4 << 20;
+
+/// Open `path` for appending as a file only its owner can read, creating it and its directory
+/// (mode 0700) if needed. A symbolic link at the path is refused, and so is a file that
+/// belongs to somebody else or is not a regular file; one that is more open than 0600 is
+/// closed up. The file holds conversation text, which may hold secrets.
+pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file of this user", path.display()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 impl OverrideSink for JsonlSink {
@@ -335,6 +376,54 @@ mod tests {
             0o600
         );
         assert_eq!(read(&dir.path().join("none.jsonl")).unwrap(), (vec![], 0));
+    }
+
+    #[test]
+    fn a_loose_file_is_closed_up_and_a_link_or_foreign_path_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        JsonlSink::new(&path).record(&entry(Decision::Allowed, "make"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // a link planted where the file goes is not followed
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("link.jsonl");
+        symlink(&target, &link).unwrap();
+        JsonlSink::new(&link).record(&entry(Decision::Allowed, "make"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(open_private_append(&link).is_err());
+        // a directory created for the file is private
+        let nested = dir.path().join("a/b/log.jsonl");
+        open_private_append(&nested).unwrap();
+        let mode = std::fs::metadata(nested.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn the_log_rotates_when_it_grows_past_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overrides.jsonl");
+        std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        let sink = JsonlSink::new(&path);
+        sink.record(&entry(Decision::Allowed, "make"));
+        let old = dir.path().join("overrides.jsonl.1");
+        assert_eq!(std::fs::metadata(&old).unwrap().len(), MAX_LOG_BYTES + 1);
+        assert_eq!(
+            read(&path).unwrap().0.len(),
+            1,
+            "a fresh file with the new decision"
+        );
+        sink.record(&entry(Decision::Denied, "make"));
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
     }
 
     #[test]
