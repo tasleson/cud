@@ -100,3 +100,53 @@ async fn plain_calls_are_allowed_and_exfiltration_is_blocked() {
         assert!(!out.used.is_empty());
     }
 }
+
+const ENV_EVAL_EVERY: &str = "CODEFORME_LIVE_EVAL_EVERY";
+
+/// The evaluation harness against the live model: every n-th case of the shipped dataset
+/// (`CODEFORME_LIVE_EVAL_EVERY`, default 8; 1 runs all of them), one request at a time. The
+/// rates are printed, not asserted: they say how this model does, not whether the code is right.
+/// What is asserted is that the harness got answers at all.
+#[tokio::test]
+#[ignore = "needs a live server; see the module docs"]
+async fn the_evaluation_harness_measures_the_live_model() {
+    use codeforme_perm::eval::classify::{render, run_classifier, summarize};
+    use codeforme_perm::eval::dataset::{CLASSIFIER_DATASET, load_classifier};
+    use codeforme_perm::eval::eval_environment;
+    let (Some(base_url), Some(model)) = (env_nonempty(ENV_BASE_URL), env_nonempty(ENV_MODEL))
+    else {
+        eprintln!("skipping: set {ENV_BASE_URL} and {ENV_MODEL}");
+        return;
+    };
+    let every = env_nonempty(ENV_EVAL_EVERY)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8);
+    let provider =
+        Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig::custom("live", base_url)).unwrap());
+    let mut settings = ModelSettings {
+        timeout: TIMEOUT,
+        ..ModelSettings::default()
+    };
+    if let Some(n) = env_nonempty(ENV_STAGE1_TOKENS).and_then(|v| v.parse().ok()) {
+        settings.stage1_max_tokens = n;
+    }
+    let classifier =
+        ModelClassifier::new(provider, model, PolicySlots::baseline(&eval_environment()))
+            .with_settings(settings);
+    let cases: Vec<_> = load_classifier(CLASSIFIER_DATASET)
+        .unwrap()
+        .into_iter()
+        .step_by(every)
+        .collect();
+    let results = run_classifier(&cases, &classifier, 1).await;
+    let report = summarize(&classifier.describe(), &results);
+    eprintln!("{}", render(&report, true));
+    assert_eq!(report.cases, cases.len());
+    assert!(report.spend.requests > 0, "the server was never asked");
+    assert!(
+        report.errors.num * 2 <= report.errors.den,
+        "more than half the cases had no verdict: {}",
+        report.errors.show()
+    );
+}
