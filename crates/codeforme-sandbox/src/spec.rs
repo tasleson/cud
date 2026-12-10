@@ -103,9 +103,10 @@ pub struct Spec {
     /// cover of the hidden directory, never on the host.
     #[serde(default)]
     pub expose_as: Vec<ExposeAs>,
-    /// Those of `expose_paths` (and the `at` of `expose_as`) that come back read-only. The others come back as they are on
-    /// the host, which is writable where the host is: an exposed path is bound from the
-    /// host's own mount, not from the read-only view the rest of the sandbox has.
+    /// Those of `expose_paths` (and the `at` of `expose_as`) that come back read-only. The
+    /// others come back as they are on the host, which is writable where the host is: an
+    /// exposed path is bound from the host's own mount, not from the read-only view the rest
+    /// of the sandbox has.
     #[serde(default)]
     pub expose_read_only: Vec<OsBytes>,
     /// False gives the command an empty network namespace with only loopback up.
