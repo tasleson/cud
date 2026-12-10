@@ -1116,9 +1116,7 @@ mod tests {
         assert!(base64_decode("a$b=").is_none());
     }
 
-    fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-    }
+    use crate::probe::testutil::{repo_root, tracked_files};
 
     #[test]
     fn this_repositorys_own_readme_and_prompts_are_not_flagged() {
@@ -1160,13 +1158,12 @@ mod tests {
         }
     }
 
-    /// Over every text file of the repository (this is what an agent working on it reads),
+    /// Over every text file of the repository (what git tracks is what an agent working on it reads),
     /// the detector flags nothing but the files listed as known.
     #[test]
     fn scanning_the_repository_flags_only_the_known_files() {
         let root = repo_root();
-        let mut files = Vec::new();
-        text_files(&root, &mut files);
+        let files = tracked_files(&root);
         let mut scanned = 0;
         let mut flagged_files = Vec::new();
         for path in files {

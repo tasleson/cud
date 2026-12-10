@@ -28,3 +28,6 @@ mod screen;
 
 pub use config::{LlmScope, ProbeConfig, ToolOverrides};
 pub use screen::{InjectionScreen, LLM_ONLY_SIGNAL, LLM_SAMPLE_CHARS};
+
+#[cfg(test)]
+pub(crate) mod testutil;
