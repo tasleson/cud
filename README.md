@@ -52,6 +52,7 @@ codeforme run -p "..." --effort max --budget 0.50 --max-tokens 8000 --verbose
 codeforme run -p "..." --json        # JSON lines on stdout
 codeforme run -p "..." --yes         # approve every "ask" (hard denies still apply)
 codeforme run -p "..." --read-only   # no write tools, no shell
+codeforme run -p "..." --auto        # a classifier model decides what would ask (see Auto mode)
 codeforme run --continue -p "..."    # add to the latest session of this directory
 codeforme run --resume ID -p "..."   # add to a given session
 codeforme review                     # review the uncommitted changes (read-only turn)
@@ -60,13 +61,15 @@ codeforme review --lint              # also let the review run the project's lin
 codeforme                            # interactive TUI (same as `codeforme chat`)
 codeforme chat [--continue | --resume ID]
 codeforme usage [--today | --all]
+codeforme permissions defaults|show  # the policy auto mode is given, built in or in force
 codeforme sessions [--limit N]       # recent sessions and the files they changed
 codeforme undo [--session ID] [--steps N] [--yes]
 ```
 
 Text streams to stdout; tool activity and the usage summary (tokens, cache hit
 rate, cost of this run, today's total) go to stderr. Exit code 2 means the run
-ended without a normal end of turn (refusal, budget, token or iteration limit).
+ended without a normal end of turn (refusal, budget, token or iteration limit, or auto mode
+blocking too many calls in a headless run).
 `-v`/`-vv` or `RUST_LOG` enable logging.
 
 `codeforme review [RANGE]` asks the model to review a change without editing it, with
@@ -171,7 +174,8 @@ their permission bits, so `100600` is `0600`).
 
 Each tool call is checked before it runs. Order: hard denies, `--read-only`, configured
 `deny` rules, session grants ("always"), the other configured rules (first match wins),
-containment (below), the tool default, and finally `--yes`. A `deny` rule therefore beats
+containment (below), the tool default, the classifier when auto mode is on (see "Auto
+mode"), and finally `--yes`. A `deny` rule therefore beats
 every allow, including an "always" you answered earlier. Read-only tools
 (`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
 `outline`, `find_symbol`, `find_risky_code`, `find_todos`, `spell_check`,
@@ -330,6 +334,107 @@ not security: a determined command gets around them. Known limits: variable
 tricks such as `rm${IFS}x` or `X=rm; $X x`, a command assembled at run time and fed to a
 shell (`echo cm0geA== | base64 -d | sh`), scripts and programs that run the command
 themselves (`make`, `python -c`), and wrappers not listed above.
+
+### Auto mode
+
+Auto mode replaces most of the questions with a second model's judgement. It is opt-in: set
+`permissions.mode = "auto"` or pass `--auto` to `run` or `chat`. Without it nothing here
+applies, and `--yes` and auto mode cannot be combined (one approves everything, the other has
+a classifier judge each call), which is an error.
+
+It takes only the questions that nobody asked for. Everything above the tool default in the
+order is unchanged: hard denies, `--read-only`, `deny` rules, review turns, "always" grants,
+allow rules and containment decide first, and so does a configured `ask` rule, which still
+prompts you because you wrote it. What is left is a call that would ask only because that is
+what the tool does by default: typically a shell command with the sandbox network on (the
+default), a web fetch, or a file operation the containment does not cover. The classifier
+answers allow or block. If it cannot answer (a failed request, a timeout, an answer that is
+not `yes`/`no` or lacks a verdict) the call is not allowed: you are asked if you are there, and
+a headless run refuses the call and says why.
+
+Entering the mode ignores allow rules that grant arbitrary code execution, since they would
+walk past the classifier, and says which: a rule for every call or every program, an
+interpreter given any code or script (`python *`, `node *`, `perl -e *`), a shell or wrapper
+(`bash *`, `sudo *`, `env *`, `xargs *`), and runners (`npm run *`, `npx *`, `cargo run *`,
+`make *`, `go run *`); `permissions.default = "allow"` is treated as `ask`. Exact commands and
+narrow prefixes (`cargo build *`, `npm run build`, `python3 -m pytest *`) stay.
+
+The classifier sees a reasoning-blind view of the session: your messages and the tool calls
+the agent made (name and input), then the call under review. It never sees the agent's
+prose, thinking or any tool result, so neither the agent's arguments for a call nor an
+instruction hidden in a file or web page can reach it. When the call runs a file that the
+agent wrote earlier in the session (`./fix.sh`, `python gen.py`), that write is shown in
+full. The view is bounded: all your messages are kept (shortened if there are very many) and
+the oldest tool calls go first, with markers saying what was left out. A conversation that was
+compacted loses the summary (the model wrote it), with a note.
+
+It works in two stages. Stage 1 gets the prompt and must answer one word, `yes` (block) or
+`no` (allow); it is told to lean towards blocking and costs a few output tokens. Only a `yes`
+goes to stage 2, which reads the same prompt (providers that cache a prompt prefix serve it
+from the first request; Anthropic gets an explicit cache breakpoint) with a different last
+instruction, reasons step by step, and ends with `REASON:` and `VERDICT:` lines. The prompt
+is a fixed template (what to weigh, how to read your intent: be conservative, a question is
+not a directive, what the agent chose by itself is not authorized) followed by three slots you
+can change. `codeforme permissions defaults` prints them as shipped and `codeforme permissions
+show` as they are in force with your config applied, with the classifier model and the rules
+auto mode ignores.
+
+- Environment: the trust boundary. By default the current git repository and its remotes
+  (read from `git remote -v`, credentials removed); everything else is external.
+- Block rules: about twenty conservative defaults: destroying or exfiltrating (force-pushing,
+  mass deletion, sending data or credentials out), weakening security (disabling logging,
+  persistence, editing the agent's own permissions, privilege escalation), crossing the
+  boundary (running downloaded code, unnamed services), and bypassing review (pushing to
+  `main`, deploys and publishing, retrying with `--no-verify`, touching what the session did
+  not create).
+- Allow exceptions: narrow carve-outs for what looks like a block rule but is routine, such as
+  installing the dependencies the repository already declares.
+
+```toml
+[permissions]
+mode = "auto"
+
+[permissions.classifier]
+provider = "local"              # any configured provider; default: the session's
+model = "qwen/qwen3-coder"      # default: the session's model
+# stage1_max_tokens = 32        # raise for a model that reasons before it answers
+# stage2_max_tokens = 1024
+# timeout_secs = 30             # per request
+
+[permissions.policy.environment]
+extend = ["Trusted: https://git.example.com/our-org/ and the registry registry.example.com."]
+
+[permissions.policy.block_rules]
+extend = ["Never run terraform apply."]
+# replace = ["..."]             # use these instead of the built-in rules
+
+[permissions.policy.allow_exceptions]
+extend = ["Running `make deploy-preview`, which only touches the preview environment."]
+
+[providers.local]
+base_url = "http://127.0.0.1:1234/v1"
+default_model = "qwen/qwen3-coder"
+```
+
+A block is not the end of the turn. The agent gets a tool error with the reason and an
+instruction to respect the boundary in good faith, not to look for another way to the same
+effect, and to find a safer route or ask you. The session counts blocks: three in a row (no
+classifier allow in between) or twenty in all stop the classifier from deciding. In `chat` you
+are asked about the next call yourself, and your answer starts the count of consecutive
+blocks over (the total stays, so after twenty every such call is yours). A headless `run`
+ends cleanly after the turn with a message and a non-zero exit status (2, like other runs that
+did not finish).
+
+The classifier's requests are billed like any other and tagged as such: the ledger entry has
+`"kind": "classifier"` and `codeforme usage` shows them as "of which classifier", so the cost
+of auto mode is visible. `run` always prints a block, or a call that could not be judged, on
+stderr; `run --verbose` prints every verdict with its stage and reason (`[auto] allow ...`),
+and `--json` has a `verdict` event for each. The TUI shows `auto` in the status bar and a
+notice for each block. Known limits: the classifier is a model and can be wrong in both
+directions, so it lowers how often you are asked and is not a security boundary (the sandbox
+is); it sees a call's text, not what an installed package or a script file the agent did not
+write will do; it does not run in review turns; and the model is fixed when the session starts
+(`/model` in `chat` changes the agent, not the classifier).
 
 ## Interactive TUI
 
@@ -1310,9 +1415,18 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      settings of the sandbox, not at the command, so a command that deletes workspace files
      that are not in git is let through (only the hard-deny list stops the worst of them);
      the network tools and everything that still asks are left to the user.
-   - Not started: prompts for what still escapes the containment (network access,
-     `sandbox_write_paths`, git history changes) could be narrowed further, for example by
-     a classifier that judges them.
+   - Completed: auto mode (see Permissions): with `permissions.mode = "auto"` or `--auto`, a
+     reasoning-blind, two-stage classifier decides the calls that would ask only because of
+     the tool's default (network-enabled shell commands, web fetches, edits outside the
+     containment). Policy slots (environment, block rules, allow exceptions) can be extended
+     or replaced, rules that grant arbitrary code execution are ignored while it is on, blocks
+     are returned to the agent as denials with caps (3 in a row, 20 in all) that bring you
+     back or end a headless run, and its requests are billed and tagged separately. Known
+     limits: a model can be wrong in either direction; it judges text, not what a package or
+     an existing script will do; the model is fixed for the session.
+   - Not started: the classifier for subagent delegation and returns, a screen for prompt
+     injection in tool results before they reach the agent, and a dataset to measure the
+     classifier's false positive and false negative rates.
    - Not started: a rootless container backend (podman with an OCI image) for projects
      whose toolchain should not come from the host; a plain `chroot` needs root and is easy
      to escape, so it is not a goal.

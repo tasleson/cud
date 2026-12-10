@@ -382,6 +382,54 @@ fn a_contained_workspace_write_needs_no_modal() {
     let _ = tui.child.wait();
 }
 
+/// Auto mode: the classifier (the scripted model, too) blocks a write, the transcript says so
+/// and the status bar shows the mode; after three blocks in a row the next call is the
+/// person's, so the modal comes back.
+#[test]
+#[ignore = "needs a pty"]
+fn auto_mode_blocks_show_in_the_transcript_and_the_fourth_call_asks() {
+    let write = |id: &str, name: &str| {
+        format!(
+            r#"{{"tools": [["{id}", "write", "{{\"path\": \"{name}\", \"content\": \"x\"}}"]]}}"#
+        )
+    };
+    let block =
+        r#"{"text": "yes"}, {"text": "REASON: it overwrites the build output\nVERDICT: block"}"#;
+    let script = format!(
+        "[{}, {block}, {}, {block}, {}, {block}, {}, {{\"text\": \"all done\"}}]",
+        write("w1", "a.txt"),
+        write("w2", "b.txt"),
+        write("w3", "c.txt"),
+        write("w4", "d.txt"),
+    );
+    let dir = scratch_dir();
+    let (mut tui, ws) = start_with_config(
+        dir.path(),
+        &script,
+        "[permissions]\nmode = \"auto\"\ntrust_containment = false\n",
+    );
+    let screen = tui.wait_for("ready", Duration::from_secs(20));
+    assert!(screen.contains("auto"), "{screen}");
+    tui.send(b"write files\r");
+    let screen = tui.wait_for("Allow write?", Duration::from_secs(10));
+    assert!(
+        screen.contains("d.txt"),
+        "the fourth call is the one asked about: {screen}"
+    );
+    // the three blocks stay in the scrollback of the transcript behind the modal
+    assert!(
+        !ws.join("a.txt").exists() && !ws.join("d.txt").exists(),
+        "nothing is written before the answer"
+    );
+    tui.after_key_guard();
+    tui.send(b"n");
+    let screen = tui.wait_for("all done", Duration::from_secs(10));
+    assert!(screen.contains("auto mode blocked"), "{screen}");
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+}
+
 #[test]
 #[ignore = "needs a pty"]
 fn permission_modal_is_answered_with_a_key() {
