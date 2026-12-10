@@ -905,19 +905,61 @@ fn the_namespace_mode_refuses_to_start_an_agent_it_cannot_confine() {
 }
 
 #[test]
-fn a_hidden_path_that_holds_the_agents_own_directories_is_not_hidden_from_it() {
+fn a_hidden_tree_that_holds_the_agents_own_directories_stays_hidden_around_them() {
     require_namespaces!();
-    // `~/config` holds the settings (`~/config/codeforme`): hiding it from the agent would
-    // hide its settings and the directories its sessions are in from the agent itself
-    let rig = Rig::new("sandbox_hide_paths = [\"~/config\"]");
-    let (out, _) = rig.run(&[("ls -A ~/config | wc -l", None)], &[]);
+    // `~/config` and `~/data` hold the settings and the sessions (`~/config/codeforme`,
+    // `~/data/codeforme`): the agent needs those, and nothing else in them
+    let rig = Rig::new("sandbox_hide_paths = [\"~/config\", \"~/data\"]");
+    for other in ["config/other", "data/other"] {
+        std::fs::create_dir_all(rig.home.join(other)).unwrap();
+        std::fs::write(rig.home.join(other).join("secret"), "S").unwrap();
+    }
+    let h = rig.home.display().to_string();
+    let config_file = format!("{h}/config/codeforme/made");
+    let data_file = format!("{h}/data/codeforme/made");
+    let p = rig.probe(&[
+        "--list",
+        &format!("{h}/config"),
+        "--list",
+        &format!("{h}/data"),
+        "--read",
+        &format!("{h}/config/other/secret"),
+        "--write",
+        &config_file,
+        "--write",
+        &data_file,
+    ]);
+    assert_eq!(p.get("agent"), "confined (namespace)");
+    // only its own directory is left in each
+    assert_eq!(p.get(&format!("list {h}/config")), "1");
+    assert_eq!(p.get(&format!("list {h}/data")), "1");
+    assert!(
+        p.get(&format!("read {h}/config/other/secret"))
+            .starts_with("error")
+    );
+    assert!(
+        p.get(&format!("write {config_file}"))
+            .contains("Read-only file system")
+    );
+    assert_eq!(p.get(&format!("write {data_file}")), "ok");
+    // a run works (it needs both), and its commands see nothing of either tree
+    let (out, _) = rig.run(&[("(ls -A ~/config; ls -A ~/data) | wc -l", None)], &[]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(rig.tool_results().contains("stdout:\n0\n"));
+}
+
+#[test]
+fn an_entry_that_is_one_of_the_agents_own_directories_is_not_hidden_from_it() {
+    require_namespaces!();
+    let rig = Rig::new("sandbox_hide_paths = [\"~/data/codeforme\"]");
+    let (out, _) = rig.run(&[("ls ~/data/codeforme | wc -l", None)], &[]);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("is hidden from commands but not from the agent"),
+        stderr.contains("is one of codeforme's own directories"),
         "{stderr}"
     );
-    // the commands still do not see it
     assert!(rig.tool_results().contains("stdout:\n0\n"));
 }
 

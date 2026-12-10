@@ -244,31 +244,41 @@ fn agent_view(config: &Config) -> (AgentPaths, Vec<String>) {
         .sandbox_tuning()
         .map(|t| t.expose_paths)
         .unwrap_or_default();
-    let (hide, expose) = resolve_hide_and_expose(&config.agent_hide_paths(), &expose);
-    // The agent's own directories must stay reachable for it, whatever covers them.
-    let own_dirs: Vec<PathBuf> = own
+    let (hide_wanted, expose) = resolve_hide_and_expose(&config.agent_hide_paths(), &expose);
+    // The agent's own directories must stay reachable for it. A hidden tree that holds them
+    // stays hidden and they are bound back into it (the config directory read-only); only an
+    // entry that is one of them is dropped, since hiding them from the agent makes no sense.
+    let writable: Vec<PathBuf> = own
         .iter()
-        .flat_map(|o| [&o.config, &o.data, &o.state, &o.cache])
+        .flat_map(|o| o.writable().map(Path::to_path_buf))
         .filter_map(|d| d.canonicalize().ok())
         .collect();
-    let hide = hide
-        .into_iter()
-        .filter(|h| {
-            let covers = own_dirs.iter().any(|d| d.starts_with(h));
-            if covers {
-                notes.push(format!(
-                    "{} is hidden from commands but not from the agent, which keeps its settings and sessions below it",
-                    h.display()
-                ));
-            }
-            !covers
-        })
-        .collect();
+    let config_dir = own.as_ref().and_then(|o| o.config.canonicalize().ok());
+    let own_dirs: Vec<&PathBuf> = writable.iter().chain(config_dir.as_ref()).collect();
+    let mut hide: Vec<PathBuf> = Vec::new();
+    for h in hide_wanted {
+        if own_dirs.contains(&&h) {
+            notes.push(format!(
+                "{} is one of codeforme's own directories: hidden from commands, not from the agent",
+                h.display()
+            ));
+        } else {
+            hide.push(h);
+        }
+    }
+    let mut expose = expose;
+    for d in own_dirs {
+        if hide.iter().any(|h| d.starts_with(h)) && !expose.contains(d) {
+            expose.push(d.clone());
+        }
+    }
+    let read_only: Vec<PathBuf> = config_dir.into_iter().collect();
     (
         AgentPaths {
             write,
             hide,
             expose,
+            read_only,
         },
         notes,
     )
@@ -278,6 +288,8 @@ struct AgentPaths {
     write: Vec<PathBuf>,
     hide: Vec<PathBuf>,
     expose: Vec<PathBuf>,
+    /// Those of `expose` the agent must not be able to change.
+    read_only: Vec<PathBuf>,
 }
 
 /// The directories the agent writes must exist to be made writable: the sandbox never
@@ -308,6 +320,7 @@ fn agent_spec(config: &Config) -> Result<Spec, String> {
     spec.write_paths = paths.write.iter().map(|p| p.as_path().into()).collect();
     spec.hide_paths = paths.hide.iter().map(|p| p.as_path().into()).collect();
     spec.expose_paths = paths.expose.iter().map(|p| p.as_path().into()).collect();
+    spec.expose_read_only = paths.read_only.iter().map(|p| p.as_path().into()).collect();
     spec.git_writable = tuning.git_writable;
     spec.tmp_size = tuning.tmp_size;
     spec.landlock = false;
