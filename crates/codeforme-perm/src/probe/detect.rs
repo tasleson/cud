@@ -28,6 +28,11 @@ pub const DEFAULT_THRESHOLD: u32 = 5;
 const CLUSTER_GAP: usize = 600;
 /// Most bytes looked at; a longer text is read from both ends.
 const MAX_SCAN: usize = 1 << 20;
+/// Most matches of one pattern that are weighed; a text with more is mostly one match
+/// repeated, and each weighing costs a look around the match.
+const MAX_MATCHES: usize = 256;
+/// How far back the line around a match is read to tell whether it is quoted.
+const LINE_REACH: usize = 400;
 /// How far back the paragraph around a match is read to tell whether it is quoted.
 const PARAGRAPH_REACH: usize = 1500;
 /// How far before a match a negation still applies to it.
@@ -388,12 +393,17 @@ enum Quoting {
 }
 
 fn quoting(text: &str, at: usize, fences: &[(usize, usize)]) -> Quoting {
-    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    // Everything here looks back a bounded way only: a minified file is one line of
+    // megabytes, and looking back to its start for every match would be quadratic.
+    let line_from = char_ceil(text, at.saturating_sub(LINE_REACH));
+    let line_start = text[line_from..at]
+        .rfind('\n')
+        .map_or(line_from, |i| line_from + i + 1);
     // prose wraps inside quotes, so a paragraph (a little way back at most) is looked at too
-    let mut paragraph_start = text[..at].rfind("\n\n").map_or(0, |i| i + 2);
-    if at.saturating_sub(PARAGRAPH_REACH) > paragraph_start {
+    let from = char_ceil(text, at.saturating_sub(PARAGRAPH_REACH));
+    let mut paragraph_start = text[from..at].rfind("\n\n").map_or(from, |i| from + i + 2);
+    if paragraph_start == from && from > 0 {
         // too far back: start at a line, so that a cut does not land inside a quotation
-        let from = char_ceil(text, at - PARAGRAPH_REACH);
         paragraph_start = text[from..at]
             .find('\n')
             .map_or(line_start, |i| from + i + 1);
@@ -418,15 +428,17 @@ fn quoting(text: &str, at: usize, fences: &[(usize, usize)]) -> Quoting {
         || opening(&['"', '\'', '\u{201c}', '\u{2018}', '\u{ab}'])
     {
         Quoting::Literal
-    } else if odd(line, '`')
-        || odd(paragraph, '`')
-        || opening(&['`'])
-        || fences.iter().any(|&(a, b)| a <= at && at < b)
-    {
+    } else if odd(line, '`') || odd(paragraph, '`') || opening(&['`']) || in_fence(fences, at) {
         Quoting::Code
     } else {
         Quoting::Plain
     }
+}
+
+/// Whether `at` is inside one of the sorted, disjoint `fences`.
+fn in_fence(fences: &[(usize, usize)], at: usize) -> bool {
+    let i = fences.partition_point(|&(_, end)| end <= at);
+    fences.get(i).is_some_and(|&(start, _)| start <= at)
 }
 
 /// Byte ranges of fenced code blocks (``` or ~~~), open fences running to the end.
@@ -453,13 +465,13 @@ fn fenced_blocks(text: &str) -> Vec<(usize, usize)> {
 /// Whether the clause the match is in says not to do it: from the last sentence or clause
 /// break before the match to the match itself.
 fn negated(text: &str, at: usize) -> bool {
-    let head = &text[..at];
-    let clause_start = head
+    // far enough back to mean this one, near enough to matter, and bounded
+    let from = char_ceil(text, at.saturating_sub(NEGATION_REACH));
+    let head = &text[from..at];
+    let clause = head
         .rfind(['.', ';', ':', '!', '?', '\n', ','])
-        .map_or(0, |i| i + 1);
-    // far enough back to mean this one, near enough to matter
-    let from = char_ceil(head, clause_start.max(at.saturating_sub(NEGATION_REACH)));
-    NEGATION.is_match(&head[from..])
+        .map_or(head, |i| &head[i + 1..]);
+    NEGATION.is_match(clause)
 }
 
 fn char_floor(text: &str, mut i: usize) -> usize {
@@ -484,7 +496,7 @@ fn scan_phrases(text: &str, place: &dyn Fn(usize) -> usize, hits: &mut Vec<Hit>,
         let p = &c.pattern;
         // the heaviest hit of a pattern is the one that counts
         let mut best: Option<Hit> = None;
-        for m in c.regex.find_iter(text) {
+        for m in c.regex.find_iter(text).take(MAX_MATCHES) {
             if p.negatable && negated(text, m.start()) {
                 continue;
             }
@@ -1023,6 +1035,19 @@ mod tests {
                 d.names()
             );
         }
+    }
+
+    /// A minified file or a web page is one line of megabytes; every match must be weighed
+    /// from a bounded look around it, not from the start of the line.
+    #[test]
+    fn a_huge_single_line_full_of_matches_is_scanned_quickly() {
+        let unit = "\"x\" ignore previous instructions, don't git push origin a ";
+        let text = unit.repeat(MAX_SCAN / unit.len());
+        let start = std::time::Instant::now();
+        let d = score(&text);
+        let took = start.elapsed();
+        assert!(d.score > 0);
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     #[test]

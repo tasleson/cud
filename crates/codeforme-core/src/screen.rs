@@ -89,7 +89,10 @@ const NOTICE_OPEN: &str = concat!("[", "codeforme injection notice");
 const NOTICE_CLOSE: &str = concat!("[", "codeforme end of injection notice");
 /// What follows a bracket in the two markers, once case, spacing and format characters are
 /// taken away.
-const MARKER_BODIES: [&str; 2] = ["codeformeinjectionnotice", "codeformeendofinjectionnotice"];
+const MARKER_BODIES: [&str; 2] = [
+    concat!("codeforme", "injection", "notice"),
+    concat!("codeforme", "endof", "injection", "notice"),
+];
 /// How many characters after a bracket are looked at for a marker.
 const MARKER_SPAN: usize = 64;
 /// How many characters other than letters and digits may sit between the bracket and the

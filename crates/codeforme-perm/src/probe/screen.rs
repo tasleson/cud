@@ -109,7 +109,16 @@ impl OutputScreen for InjectionScreen {
     }
 
     async fn screen(&self, tool: &str, content: &str, cancel: &CancellationToken) -> Screened {
-        let detection = detect(content);
+        // megabytes of text take real time to scan: keep the runtime's threads free
+        let detection = match tokio::task::spawn_blocking({
+            let content = content.to_owned();
+            move || detect(&content)
+        })
+        .await
+        {
+            Ok(d) => d,
+            Err(_) => detect(content),
+        };
         let flagged = detection.flagged(self.threshold);
         let ask = self.llm.as_ref().filter(|stage| {
             // what has no innocent reading is not for a model to clear
