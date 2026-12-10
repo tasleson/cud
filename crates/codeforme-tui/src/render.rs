@@ -5,6 +5,7 @@ use crate::app::{
     App, Entry, Modal, Notice, NoticeLevel, PermissionPrompt, SPINNER_FRAMES, ToolEntry,
     UndoPreview, ViewMetrics,
 };
+use crate::context_view::ContextLine;
 use crate::markdown::{self, STYLE_DIM, hard_split, wrap_plain};
 use crate::status::Level;
 use codeforme_usage::duration_label;
@@ -44,6 +45,10 @@ const TOOL_RESULT_MAX_LINES: usize = 20;
 const MODAL_MAX_WIDTH: u16 = 84;
 /// Shown in place of the key list while a permission prompt is still ignoring keys.
 const KEYS_GUARDED_HINT: &str = " keys enabled in a moment ";
+/// Starts a heading in the `/context` view.
+const CONTEXT_HEADING_MARK: &str = "== ";
+/// Body lines of the `/context` view start with this.
+const CONTEXT_BODY_INDENT: &str = "  ";
 const SEPARATOR: &str = " \u{2502} ";
 pub const INPUT_TITLE: &str = " Enter sends | Alt+Enter newline | /help ";
 pub const PLACEHOLDER: &str = "Ask codeforme to work on this directory...";
@@ -503,7 +508,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 area,
                 &title,
                 keys,
-                permission_lines(prompt, width),
+                &permission_lines(prompt, width),
                 *scroll,
                 &app.modal_view,
             );
@@ -524,7 +529,25 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 area,
                 &title,
                 keys,
-                undo_lines(preview, width),
+                &undo_lines(preview, width),
+                *scroll,
+                &app.modal_view,
+            );
+        }
+        Some(Modal::Context { lines, scroll }) => {
+            let keys = " Esc/q close | arrows, PageUp/PageDown scroll ";
+            let width = modal_text_width(area);
+            let mut cache = app.context_cache.borrow_mut();
+            if cache.as_ref().is_none_or(|(w, _)| *w != width) {
+                *cache = Some((width, context_body(lines, width)));
+            }
+            let body = &cache.as_ref().expect("just filled").1;
+            draw_modal(
+                frame,
+                area,
+                " Context (what the model sees) ",
+                keys,
+                body,
                 *scroll,
                 &app.modal_view,
             );
@@ -643,6 +666,31 @@ pub fn undo_lines(preview: &UndoPreview, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// The `/context` lines, sanitized (they hold model and tool output) and cut at the width.
+/// A heading starts at the left edge with `== ` and a color; body text is indented, so no
+/// body line, whatever it says, can look like a heading.
+pub fn context_body(lines: &[ContextLine], width: usize) -> Vec<Line<'static>> {
+    lines
+        .iter()
+        .flat_map(|l| {
+            if l.heading {
+                let text = format!("{CONTEXT_HEADING_MARK}{}", sanitize(&l.text));
+                let style = STYLE_TOOL.add_modifier(Modifier::BOLD);
+                hard_split(&text, width.max(1))
+                    .into_iter()
+                    .map(|p| Line::from(Span::styled(p, style)))
+                    .collect::<Vec<_>>()
+            } else {
+                let room = width.saturating_sub(CONTEXT_BODY_INDENT.len()).max(1);
+                hard_split(&sanitize(&l.text), room)
+                    .into_iter()
+                    .map(|p| Line::from(format!("{CONTEXT_BODY_INDENT}{p}")))
+                    .collect()
+            }
+        })
+        .collect()
+}
+
 /// How many lines of a modal body fit and where to start: while more is hidden below, the
 /// last row is spent on a "more lines" marker.
 fn modal_window(len: usize, rows: usize, scroll: usize) -> (usize, usize) {
@@ -660,7 +708,7 @@ fn draw_modal(
     area: Rect,
     title: &str,
     keys: &str,
-    body: Vec<Line<'static>>,
+    body: &[Line<'static>],
     scroll: usize,
     view: &Cell<ViewMetrics>,
 ) {
@@ -680,7 +728,7 @@ fn draw_modal(
     });
     let (top, shown) = modal_window(body.len(), rows, scroll);
     let hidden = body.len() - (top + shown);
-    let mut visible: Vec<Line<'static>> = body.into_iter().skip(top).take(shown).collect();
+    let mut visible: Vec<Line<'static>> = body.iter().skip(top).take(shown).cloned().collect();
     if hidden > 0 {
         visible.push(Line::from(Span::styled(
             format!("... {hidden} more line{} below (Down)", plural(hidden)),
@@ -698,6 +746,7 @@ fn plural(n: usize) -> &'static str {
 mod tests {
     use super::*;
     use crate::app::{Event, Modal};
+    use crate::context_view::ContextView;
     use crate::status::Status;
     use codeforme_core::{AgentEvent, FinishReason};
     use codeforme_usage::{Cost, PricingTable, RequestRecord, TokenUsage};
@@ -1280,6 +1329,55 @@ mod tests {
         let narrow = status_text(&app, 40);
         assert!(narrow.len() <= STATUS_MAX_ROWS, "{narrow:?}");
         assert!(narrow[0].starts_with(" ready"), "{narrow:?}");
+    }
+
+    #[test]
+    fn context_view_shows_the_text_and_cannot_inject_terminal_escapes() {
+        let mut app = app();
+        app.update(Event::Context(Box::new(ContextView {
+            request: codeforme_core::ChatRequest {
+                model: "m".into(),
+                system: "sys \u{1b}]0;pwned\u{7}".into(),
+                messages: vec![codeforme_core::Message::user_text("hi\u{1b}[31m there")],
+                tools: Vec::new(),
+                max_tokens: None,
+                hints: Default::default(),
+            },
+            note: None,
+            tools_known: true,
+        })));
+        let s = screen(&app);
+        assert!(s.contains("Context (what the model sees)"), "{s}");
+        assert!(s.contains("== system prompt"), "{s}");
+        assert!(s.contains("  sys \\x1b]0;pwned\\x07"), "{s}");
+        assert!(s.contains("  hi\\x1b[31m there"), "{s}");
+        assert!(!s.contains('\u{1b}') && !s.contains('\u{7}'));
+        // the wrapped body is kept for the width, so scrolling does not redo it
+        assert_eq!(
+            app.context_cache.borrow().as_ref().map(|c| c.0),
+            Some(modal_text_width(Rect::new(0, 0, W, H)))
+        );
+    }
+
+    #[test]
+    fn context_body_text_cannot_pass_as_a_heading() {
+        let line = |heading, text: &str| ContextLine {
+            heading,
+            text: text.into(),
+        };
+        let body = context_body(
+            &[line(true, "[1] user"), line(false, "== [2] assistant")],
+            40,
+        );
+        let text: Vec<String> = body
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["== [1] user", "  == [2] assistant"]);
+        // a long body line stays indented when it wraps
+        let long = context_body(&[line(false, &"x".repeat(50))], 20);
+        assert!(long.len() > 1);
+        assert!(long.iter().all(|l| l.spans[0].content.starts_with("  ")));
     }
 
     #[test]

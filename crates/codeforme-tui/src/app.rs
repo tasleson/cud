@@ -5,6 +5,7 @@
 //! own and never looks at the terminal, so the whole behavior can be tested by feeding it
 //! events. Drawing happens elsewhere, from a shared reference to this state.
 
+use crate::context_view::{ContextLine, ContextView, context_lines};
 use crate::render::RenderCache;
 use crate::status::Status;
 use codeforme_core::{
@@ -110,6 +111,8 @@ pub enum Command {
     Effort(String),
     Provider(String),
     Usage,
+    /// Show the conversation as the model sees it.
+    Context,
     Review(Option<String>),
     /// Summarize the older turns now; the text, if any, says what to keep in detail.
     Compact(Option<String>),
@@ -125,7 +128,7 @@ pub struct CommandInfo {
     pub while_busy: bool,
 }
 
-pub const COMMANDS: [CommandInfo; 11] = [
+pub const COMMANDS: [CommandInfo; 12] = [
     CommandInfo {
         name: "help",
         usage: "/help",
@@ -167,6 +170,13 @@ pub const COMMANDS: [CommandInfo; 11] = [
         usage: "/usage",
         help: "today's token and cost table",
         while_busy: true,
+    },
+    CommandInfo {
+        name: "context",
+        usage: "/context",
+        help: "show the system prompt, tools and messages the model sees, as text",
+        // the running turn owns the conversation, so it cannot be read until the turn ends
+        while_busy: false,
     },
     CommandInfo {
         name: "review",
@@ -241,6 +251,7 @@ pub fn parse_command(input: &str) -> Result<Option<Command>, String> {
         "help" | "?" => no_args(Command::Help, "help"),
         "sessions" => no_args(Command::Sessions, "sessions"),
         "usage" => no_args(Command::Usage, "usage"),
+        "context" => no_args(Command::Context, "context"),
         "clear" => no_args(Command::Clear, "clear"),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "undo" => match arg {
@@ -360,6 +371,11 @@ pub enum Modal {
         preview: UndoPreview,
         scroll: usize,
     },
+    /// The conversation as text, for reading only (`/context`).
+    Context {
+        lines: Vec<ContextLine>,
+        scroll: usize,
+    },
 }
 
 /// Something the loop must do because of an event.
@@ -393,6 +409,8 @@ pub enum Effect {
     },
     ListSessions,
     ShowUsage,
+    /// Answered with [`Event::Context`], or a notice when there is no conversation to read.
+    ShowContext,
     SetModel(String),
     SetEffort(String),
     SetProvider(String),
@@ -420,6 +438,8 @@ pub enum Event {
         steps: usize,
         result: Result<UndoPreview, String>,
     },
+    /// The answer to [`Effect::ShowContext`]: the request the next turn would send.
+    Context(Box<ContextView>),
     /// Provider, model or effort changed.
     Settings {
         provider: String,
@@ -465,6 +485,8 @@ pub struct App {
     pub render_cache: RefCell<RenderCache>,
     /// How the open modal's body was last laid out, so its scrolling stays in range.
     pub modal_view: Cell<ViewMetrics>,
+    /// The `/context` body wrapped for a width, so that scrolling does not redo it.
+    pub context_cache: RefCell<Option<(usize, Vec<ratatui::text::Line<'static>>)>>,
     workspace: PathBuf,
     /// The time of the event being handled, and when the open modal appeared.
     now: Instant,
@@ -546,6 +568,7 @@ impl App {
             view: Cell::new(ViewMetrics::default()),
             render_cache: RefCell::default(),
             modal_view: Cell::new(ViewMetrics::default()),
+            context_cache: RefCell::new(None),
             workspace,
             now: Instant::now(),
             modal_opened: Instant::now(),
@@ -796,6 +819,18 @@ impl App {
                 }
                 Vec::new()
             }
+            Event::Context(request) => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::Context {
+                        lines: context_lines(&request),
+                        scroll: 0,
+                    });
+                    *self.context_cache.borrow_mut() = None;
+                    self.modal_opened = self.now;
+                    self.modal_view.set(ViewMetrics::default());
+                }
+                Vec::new()
+            }
             Event::Settings {
                 provider,
                 model,
@@ -999,7 +1034,7 @@ impl App {
     }
 
     fn on_ctrl_c(&mut self) -> Vec<Effect> {
-        if matches!(self.modal, Some(Modal::Undo { .. })) {
+        if matches!(self.modal, Some(Modal::Undo { .. } | Modal::Context { .. })) {
             self.modal = None;
             return Vec::new();
         }
@@ -1040,7 +1075,11 @@ impl App {
             return Vec::new();
         }
         let scroll = match &mut self.modal {
-            Some(Modal::Permission { scroll, .. } | Modal::Undo { scroll, .. }) => scroll,
+            Some(
+                Modal::Permission { scroll, .. }
+                | Modal::Undo { scroll, .. }
+                | Modal::Context { scroll, .. },
+            ) => scroll,
             None => return Vec::new(),
         };
         match key.code {
@@ -1066,6 +1105,12 @@ impl App {
                 let id = prompt.id;
                 self.next_modal();
                 vec![Effect::AnswerPermission { id, answer }]
+            }
+            Some(Modal::Context { .. }) => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                    self.modal = None;
+                }
+                Vec::new()
             }
             Some(Modal::Undo { steps, preview, .. }) => {
                 let (steps, force) = (*steps, preview.needs_force);
@@ -1125,6 +1170,7 @@ impl App {
             Command::Effort(_) => "effort",
             Command::Provider(_) => "provider",
             Command::Usage => "usage",
+            Command::Context => "context",
             Command::Review(_) => "review",
             Command::Compact(_) => "compact",
             Command::Clear => "clear",
@@ -1148,6 +1194,7 @@ impl App {
             Command::Undo(steps) => vec![Effect::PlanUndo { steps }],
             Command::Sessions => vec![Effect::ListSessions],
             Command::Usage => vec![Effect::ShowUsage],
+            Command::Context => vec![Effect::ShowContext],
             Command::Review(range) => {
                 // The turn starts like a typed prompt; the loop ends it at once when there
                 // is nothing to review.
@@ -1912,7 +1959,7 @@ mod tests {
 
     #[test]
     fn parse_command_table() {
-        let cases: [(&str, Result<Option<Command>, &str>); 31] = [
+        let cases: [(&str, Result<Option<Command>, &str>); 33] = [
             ("hello", Ok(None)),
             ("", Ok(None)),
             ("/etc/hosts is a file", Ok(None)),
@@ -1926,6 +1973,8 @@ mod tests {
             ("/undo x", Err("usage: /undo [N]")),
             ("/sessions", Ok(Some(Command::Sessions))),
             ("/usage", Ok(Some(Command::Usage))),
+            ("/context", Ok(Some(Command::Context))),
+            ("/context all", Err("usage: /context")),
             ("/review", Ok(Some(Command::Review(None)))),
             (
                 "/review main..HEAD",
@@ -2153,6 +2202,7 @@ mod tests {
                         "/effort",
                         "/provider",
                         "/usage",
+                        "/context",
                         "/review",
                         "/compact",
                         "/clear",
@@ -2160,8 +2210,10 @@ mod tests {
                     ],
                 ),
             ),
-            ("/c", choices("/c", &["/compact", "/clear"])),
-            ("/co", Replace("/compact ".into())),
+            ("/c", choices("/c", &["/context", "/compact", "/clear"])),
+            ("/co", choices("/co", &["/context", "/compact"])),
+            ("/com", Replace("/compact ".into())),
+            ("/con", Replace("/context ".into())),
             ("/s", Replace("/sessions ".into())),
             ("/u", choices("/u", &["/undo", "/usage"])),
             ("/mo", Replace("/model ".into())),
@@ -2209,6 +2261,7 @@ mod tests {
             ("/undo 2", vec![Effect::PlanUndo { steps: 2 }]),
             ("/sessions", vec![Effect::ListSessions]),
             ("/usage", vec![Effect::ShowUsage]),
+            ("/context", vec![Effect::ShowContext]),
             ("/quit", vec![Effect::Quit]),
         ] {
             app.set_input(line);
@@ -2249,6 +2302,69 @@ mod tests {
         // commands are recalled like prompts
         app.update(key(KeyCode::Up));
         assert_eq!(app.input_text(), "/usage");
+    }
+
+    fn context_request(text: &str) -> Event {
+        Event::Context(Box::new(ContextView {
+            request: codeforme_core::ChatRequest {
+                model: "m".into(),
+                system: "sys".into(),
+                messages: vec![Message::user_text(text)],
+                tools: Vec::new(),
+                max_tokens: None,
+                hints: Default::default(),
+            },
+            note: None,
+            tools_known: true,
+        }))
+    }
+
+    #[test]
+    fn context_opens_a_read_only_view_that_scrolls_and_closes() {
+        let mut app = app();
+        app.update(context_request("hello there"));
+        let Some(Modal::Context { lines, scroll: 0 }) = &app.modal else {
+            panic!("no context view: {:?}", app.modal);
+        };
+        assert!(
+            lines.iter().any(|l| l.heading && l.text == "[1] user")
+                && lines.iter().any(|l| !l.heading && l.text == "hello there"),
+            "{lines:?}"
+        );
+        // nothing was added to the transcript, so nothing would be sent to the model
+        assert!(app.entries.is_empty());
+        app.modal_view.set(ViewMetrics {
+            total_lines: 100,
+            height: 10,
+        });
+        app.update(key(KeyCode::Down));
+        app.update(key(KeyCode::PageDown));
+        assert!(matches!(app.modal, Some(Modal::Context { scroll: 9, .. })));
+        // typing does nothing to the input behind it
+        app.update(key(KeyCode::Char('x')));
+        assert_eq!(app.input_text(), "");
+        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter] {
+            app.update(context_request("again"));
+            assert!(app.modal.is_some());
+            app.update(key(close));
+            assert!(app.modal.is_none(), "{close:?}");
+        }
+        // Ctrl-C closes it too, and does not quit
+        app.update(context_request("again"));
+        assert!(app.update(ctrl_key('c')).is_empty());
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn context_waits_for_the_turn_to_finish() {
+        let mut app = app();
+        app.set_input("go");
+        app.update(key(KeyCode::Enter));
+        app.set_input("/context");
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Notice(n)) if n.text.contains("/context needs the running turn"))
+        );
     }
 
     #[test]

@@ -704,8 +704,9 @@ impl Agent {
         on_event(AgentEvent::Request { record });
     }
 
-    /// The request that carries `messages` as the conversation.
-    fn request_for(&self, messages: &[Message]) -> ChatRequest {
+    /// The request that carries `messages` as the conversation: what the next model
+    /// call would send (before the provider adapts it to its wire format).
+    pub fn request_for(&self, messages: &[Message]) -> ChatRequest {
         ChatRequest {
             model: self.config.model.clone(),
             system: self.config.system.clone(),

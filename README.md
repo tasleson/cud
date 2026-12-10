@@ -760,8 +760,20 @@ Keys:
 | Ctrl-D | quit |
 
 Slash commands: `/help`, `/undo [N]` (shows the plan and asks first), `/sessions`,
-`/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/review [RANGE]`,
-`/compact [FOCUS]` (see "Context compaction"), `/clear` (new session) and `/quit`. `/review` runs the review described under Run as
+`/model NAME`, `/effort LEVEL`, `/provider NAME`, `/usage`, `/context`, `/review [RANGE]`,
+`/compact [FOCUS]` (see "Context compaction"), `/clear` (new session) and `/quit`.
+`/context` opens a read-only, scrollable view (arrows and PageUp/PageDown; Esc or `q` closes)
+of what the next request would carry as text: the system prompt, the tools (name, parameters
+and the first line of the description) and every message with its text, thinking, tool calls
+(name and input), tool results and compaction summaries. Nothing is added to the conversation.
+Each block is cut at 4,000 characters (the system prompt at 30,000) with a count of what was
+left out, and control characters are shown escaped. Headings start at the left edge and
+everything else is indented, so output cannot pass as a heading. It needs a session at rest,
+since a running turn owns the conversation. A new session has nothing to show before its first
+prompt; a resumed one shows the system prompt and its messages, without the tool list until
+the first prompt opens the session. The view is
+the request as the agent builds it; a provider may still drop what the model cannot read (see
+`/model`) when it encodes it. `/review` runs the review described under Run as
 an ordinary turn (the transcript shows `/review ...`; the model's review streams in),
 on the uncommitted changes or on a range such as `main..HEAD`. Edits and the shell are
 refused during it, `audit_dependencies` asks as usual, `lint` and the `lsp_*` tools ask on

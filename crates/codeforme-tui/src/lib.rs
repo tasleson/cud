@@ -5,6 +5,7 @@
 //! agent, and [`render`] draws it. The binary owns the I/O loop between the two.
 
 pub mod app;
+pub mod context_view;
 pub mod markdown;
 pub mod prompter;
 pub mod render;

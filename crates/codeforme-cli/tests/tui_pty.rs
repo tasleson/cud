@@ -515,8 +515,18 @@ fn slash_commands_help_effort_undo_and_clear() {
     tui.wait_for("all done", Duration::from_secs(10));
     assert!(ws.join("made.txt").exists());
 
-    // /undo shows the plan in a modal, and y carries it out
+    // the status bar keeps the turn's figures
     tui.wait_idle();
+    tui.wait_for("(2 req, 1 tool)", Duration::from_secs(5));
+
+    // /context shows what the model sees in a modal, and q closes it
+    tui.send(b"/context\r");
+    let screen = tui.wait_for("Context (what the model sees)", Duration::from_secs(5));
+    assert!(screen.contains("== system prompt"), "{screen}");
+    tui.send(b"q");
+    tui.wait_idle();
+
+    // /undo shows the plan in a modal, and y carries it out
     tui.send(b"/undo\r");
     let screen = tui.wait_for("Undo the last 1 turn?", Duration::from_secs(5));
     assert!(screen.contains("made.txt"), "{screen}");

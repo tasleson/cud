@@ -7,14 +7,19 @@ use crate::report::run_summary;
 use crate::review::{Prepared as ReviewPrepared, prepare_here};
 use crate::run::signal_exit_code;
 use crate::sessions_cmd::{DEFAULT_SESSION_LIMIT, format_plan, format_sessions, open_store};
-use crate::setup::{Prepared, Requested, Resume, Session, SessionOptions, choose, prepare};
+use crate::setup::{
+    Prepared, Requested, Resume, Session, SessionOptions, choose, prepare, system_prompt,
+};
 use crate::terminal::{Terminal, TerminalGuard, restore};
 use crate::usage_cmd::usage_text;
 use anyhow::{Result, bail};
-use codeforme_core::{CancellationToken, CompactError, FinishReason, plural};
+use codeforme_core::{
+    CancellationToken, ChatRequest, CompactError, FinishReason, Message, RequestHints, plural,
+};
 use codeforme_perm::{LintAccess, Mode};
 use codeforme_providers::anthropic::Effort;
 use codeforme_tui::app::{App, Effect, Event, Notice, NoticeLevel, UndoPreview};
+use codeforme_tui::context_view::ContextView;
 use codeforme_tui::prompter::{Emit, Replies, TuiPrompter};
 use codeforme_tui::ratatui::crossterm::event::{self, Event as TermEvent};
 use codeforme_tui::render;
@@ -63,6 +68,30 @@ enum Slot {
     Running,
     /// Nothing usable (a start failed); the next prompt starts a new session.
     Empty,
+}
+
+/// `/context` before anything was sent in a new session.
+const NO_CONTEXT_YET: &str =
+    "the context is available once the first prompt of this session has been sent";
+/// `/context` on a resumed session that has not been prompted yet.
+const RESUMED_CONTEXT_NOTE: &str =
+    "Resumed session, not started yet: the tool list is shown once the first prompt is sent.";
+
+/// The `/context` view of a resumed session that is not open yet; `None` when it has no
+/// messages (nothing would show but the system prompt).
+fn resumed_context(model: &str, messages: &[Message]) -> Option<ContextView> {
+    (!messages.is_empty()).then(|| ContextView {
+        request: ChatRequest {
+            model: model.to_string(),
+            system: system_prompt(),
+            messages: messages.to_vec(),
+            tools: Vec::new(),
+            max_tokens: None,
+            hints: RequestHints::default(),
+        },
+        note: Some(RESUMED_CONTEXT_NOTE.into()),
+        tools_known: false,
+    })
 }
 
 struct Chat {
@@ -519,11 +548,38 @@ impl Chat {
                 Ok(text) => app.push_notice(NoticeLevel::Info, text),
                 Err(e) => app.push_notice(NoticeLevel::Error, format!("{e:#}")),
             },
+            Effect::ShowContext => match self.context_view() {
+                Ok(view) => {
+                    app.update(Event::Context(Box::new(view)));
+                }
+                Err(why) => app.push_notice(NoticeLevel::Info, why),
+            },
             Effect::SetModel(m) => self.switch(app, None, Some(m), None),
             Effect::SetEffort(e) => self.switch(app, None, None, Some(e)),
             Effect::SetProvider(p) => self.switch(app, Some(p), None, None),
             Effect::NewSession => self.new_session(app),
             Effect::Quit => *quit = true,
+        }
+    }
+
+    /// What `/context` shows, or why there is nothing to show. A resumed session that has
+    /// not been prompted yet is not open (opening starts its servers), so its view has the
+    /// system prompt and the loaded messages but not the tools.
+    fn context_view(&self) -> Result<ContextView, &'static str> {
+        match &self.slot {
+            Slot::Ready(s) => Ok(ContextView {
+                request: s.agent.request_for(&s.messages),
+                note: None,
+                tools_known: true,
+            }),
+            Slot::Prepared(p) => {
+                let messages = p.previous.as_ref().map_or(&[][..], |(_, m)| m.as_slice());
+                resumed_context(&p.choice.model, messages).ok_or(NO_CONTEXT_YET)
+            }
+            Slot::Empty => Err(NO_CONTEXT_YET),
+            Slot::Running => {
+                Err("the running turn owns the conversation; try again when it finishes")
+            }
         }
     }
 
@@ -917,6 +973,16 @@ mod tests {
 
     const ANTH: &str = "anthropic";
     const LOCAL: &str = "local";
+
+    #[test]
+    fn a_resumed_session_shows_its_messages_in_context_before_it_is_opened() {
+        assert!(resumed_context("m", &[]).is_none());
+        let view = resumed_context("m", &[Message::user_text("earlier")]).unwrap();
+        assert_eq!(view.request.model, "m");
+        assert_eq!(view.request.system, system_prompt());
+        assert_eq!(view.request.messages, vec![Message::user_text("earlier")]);
+        assert!(!view.tools_known && view.note.is_some());
+    }
 
     #[test]
     fn a_panicking_helper_asks_the_loop_to_end_the_session() {
