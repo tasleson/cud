@@ -5,7 +5,7 @@ use crate::config::{Config, resolve_provider};
 use crate::setup::Choice;
 use anyhow::{Result, bail};
 use codeforme_perm::auto::{
-    ApprovalMode, ClassifierConfig, ModelClassifier, ModelSettings, PolicySlots,
+    ApprovalMode, ClassifierConfig, Limits, ModelClassifier, ModelSettings, PolicySlots,
     detect_environment, sanitize, sanitize_note,
 };
 use codeforme_perm::{AutoMode, Mode, PermissionsConfig};
@@ -51,7 +51,12 @@ pub fn settings(config: &ClassifierConfig) -> ModelSettings {
         timeout: config
             .timeout_secs
             .map_or(defaults.timeout, Duration::from_secs),
-        limits: defaults.limits,
+        limits: Limits {
+            transcript: config
+                .transcript_chars
+                .unwrap_or(defaults.limits.transcript),
+            ..defaults.limits
+        },
     }
 }
 
@@ -193,7 +198,7 @@ mod tests {
         let d = settings(&ClassifierConfig::default());
         assert_eq!(d, ModelSettings::default());
         let s = settings(
-            &config("[permissions.classifier]\nstage1_max_tokens = 128\ntimeout_secs = 5")
+            &config("[permissions.classifier]\nstage1_max_tokens = 128\ntimeout_secs = 5\ntranscript_chars = 4000")
                 .permissions
                 .classifier,
         );
@@ -202,6 +207,8 @@ mod tests {
             (128, d.stage2_max_tokens)
         );
         assert_eq!(s.timeout, Duration::from_secs(5));
+        assert_eq!(s.limits.transcript, 4000);
+        assert_eq!(s.limits.script, d.limits.script);
     }
 
     #[test]

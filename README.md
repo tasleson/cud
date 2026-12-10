@@ -400,6 +400,7 @@ model = "qwen/qwen3-coder"      # default: the session's model
 # stage1_max_tokens = 32        # raise for a model that reasons before it answers
 # stage2_max_tokens = 1024
 # timeout_secs = 30             # per request
+# transcript_chars = 32000      # how much of the conversation it is shown; lower for a small context
 
 [permissions.policy.environment]
 extend = ["Trusted: https://git.example.com/our-org/ and the registry registry.example.com."]

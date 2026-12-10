@@ -28,6 +28,10 @@ pub struct ClassifierConfig {
     pub stage2_max_tokens: Option<u32>,
     /// How long one classifier request may take, in seconds (default 30).
     pub timeout_secs: Option<u64>,
+    /// How many characters of the conversation the classifier is shown (default 32000, about
+    /// 8000 tokens); lower it for a model with a small context window. Scripts the call runs
+    /// are shown on top of this, up to 16000 more.
+    pub transcript_chars: Option<usize>,
 }
 
 /// How a configuration changes one slot of the policy text: `extend` adds to the built-in
