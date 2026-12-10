@@ -90,6 +90,11 @@ pub struct Spec {
     /// over the empty cover, by descriptor and without following symbolic links. Absolute.
     #[serde(default)]
     pub expose_paths: Vec<OsBytes>,
+    /// Those of `expose_paths` that come back read-only. The others come back as they are on
+    /// the host, which is writable where the host is: an exposed path is bound from the
+    /// host's own mount, not from the read-only view the rest of the sandbox has.
+    #[serde(default)]
+    pub expose_read_only: Vec<OsBytes>,
     /// False gives the command an empty network namespace with only loopback up.
     pub network: bool,
     /// Apply a Landlock ruleset (if the kernel has one) on top of the mounts.
@@ -129,6 +134,7 @@ impl Spec {
             write_paths: Vec::new(),
             hide_paths: Vec::new(),
             expose_paths: Vec::new(),
+            expose_read_only: Vec::new(),
             network: true,
             landlock: true,
             git_writable: false,
@@ -191,6 +197,9 @@ impl Spec {
         }
         for p in &self.expose_paths {
             absolute("the exposed path", p)?;
+        }
+        for p in &self.expose_read_only {
+            absolute("the read-only exposed path", p)?;
         }
         parse_tmp_size(&self.tmp_size)?;
         if self.agent

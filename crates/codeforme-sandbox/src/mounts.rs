@@ -582,10 +582,21 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
             Ok(fd) => {
                 let is_dir = ctx("cannot examine an exposed path", fstat(&fd))
                     .map(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)?;
+                let clone = ctx("cannot clone an exposed path", clone_tree(fd.as_fd(), true))?;
+                if spec
+                    .expose_read_only
+                    .iter()
+                    .any(|r| r.to_path_buf() == path)
+                {
+                    ctx(
+                        format!("cannot make {} read-only", path.display()),
+                        sys::set_readonly(clone.as_fd(), true),
+                    )?;
+                }
                 exposed.push(Exposed {
                     path,
                     is_dir,
-                    clone: ctx("cannot clone an exposed path", clone_tree(fd.as_fd(), true))?,
+                    clone,
                 });
             }
             Err(e) if is_enoent(&e) => {}

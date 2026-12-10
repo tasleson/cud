@@ -1375,3 +1375,37 @@ fn an_agent_keeps_the_network_and_its_environment_and_the_commands_it_runs_get_a
     assert!(report.starts_with("net-ok\n0\n"), "{report}");
     assert!(report.contains("home="), "{report}");
 }
+
+#[test]
+fn an_exposed_directory_comes_back_read_only_when_asked_to() {
+    require_namespaces!();
+    let w = World::new();
+    let keep = w.home.join(".ssh/keep");
+    std::fs::create_dir_all(&keep).unwrap();
+    std::fs::write(keep.join("conf"), "A\n").unwrap();
+    let k = keep.display();
+    let script = format!(
+        "cat {k}/conf; echo B >> {k}/conf 2>/dev/null && echo writable || echo read-only; \
+         ls -A {h}/.ssh",
+        h = w.home.display()
+    );
+    for (read_only, want) in [
+        (true, "A\nread-only\nkeep\n"),
+        (false, "A\nwritable\nkeep\n"),
+    ] {
+        std::fs::write(keep.join("conf"), "A\n").unwrap();
+        let mut spec = w.spec(&script);
+        // without Landlock's rules, as for an agent, which would hide the difference
+        spec.landlock = false;
+        spec.expose_paths = vec![keep.as_path().into()];
+        if read_only {
+            spec.expose_read_only = vec![keep.as_path().into()];
+        }
+        let o = run(&spec);
+        assert_eq!(
+            o.stdout, want,
+            "read-only {read_only}: {} {:?}",
+            o.stderr, o.report
+        );
+    }
+}
