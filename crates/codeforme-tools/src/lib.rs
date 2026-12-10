@@ -78,7 +78,7 @@ pub use path::resolve_in_workspace;
 pub use read_file::ReadFile;
 pub use sandbox::{
     BackendReport, SandboxConfig, SandboxMode, SandboxTuning, backend_report, namespaces_supported,
-    supported as landlock_supported,
+    resolve_hide_and_expose, supported as landlock_supported,
 };
 pub use scan_secrets::ScanSecrets;
 pub use session::{

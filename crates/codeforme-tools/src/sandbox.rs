@@ -115,7 +115,7 @@ pub struct NamespacePlan {
 /// it points to, so the real path is the one that is hidden (the sandbox never follows a
 /// link). A path that is exposed is not hidden, and neither is anything below an exposed
 /// directory; an exposed path inside a hidden one is left for the sandbox to bind back.
-pub(crate) fn resolve_hide_and_expose(
+pub fn resolve_hide_and_expose(
     hide: &[PathBuf],
     expose: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
