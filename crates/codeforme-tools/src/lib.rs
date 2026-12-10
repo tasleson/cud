@@ -81,6 +81,7 @@ pub use sandbox::{
     namespaces_supported, resolve_hide_and_expose, supported as landlock_supported,
 };
 pub use scan_secrets::ScanSecrets;
+pub use secrets::redact_secrets;
 pub use session::{
     Checkpoints, SessionError, SessionMeta, SessionStore, SessionSummary, UndoAction, UndoFile,
     UndoPlan, UndoReport,

@@ -148,6 +148,8 @@ pub(crate) struct Finding {
     pub line: usize,
     /// First characters and length only; never the whole secret.
     pub preview: String,
+    /// Where the secret lies in the line (byte offsets).
+    pub span: Range<usize>,
 }
 
 /// Shannon entropy of `s` in bits per character.
@@ -254,6 +256,7 @@ fn scan_line(line: &str) -> Vec<Finding> {
                 rule: rule.id,
                 line: 0,
                 preview: redact(secret, rule.id != GENERIC_RULE_ID),
+                span: m.range(),
             });
         }
     }
@@ -289,6 +292,23 @@ pub(crate) fn scan_lines<'a>(lines: impl IntoIterator<Item = (usize, &'a str)>) 
         .collect()
 }
 
+/// `text` with every suspected secret replaced by `[REDACTED:<rule>]`, and the rule of each
+/// replacement. For text that is about to leave the conversation (an export of it).
+pub fn redact_secrets(text: &str) -> (String, Vec<&'static str>) {
+    let (mut out, mut rules) = (String::with_capacity(text.len()), Vec::new());
+    for line in text.split_inclusive('\n') {
+        let mut found = scan_line(line);
+        found.sort_by_key(|f| std::cmp::Reverse(f.span.start));
+        let mut redacted = line.to_string();
+        for f in &found {
+            redacted.replace_range(f.span.clone(), &format!("[REDACTED:{}]", f.rule));
+            rules.push(f.rule);
+        }
+        out.push_str(&redacted);
+    }
+    (out, rules)
+}
+
 /// Scan a whole text.
 #[cfg(test)]
 pub(crate) fn scan_text(text: &str) -> Vec<Finding> {
@@ -310,6 +330,17 @@ mod tests {
 
     fn rules_found(line: &str) -> Vec<&'static str> {
         scan_text(line).into_iter().map(|f| f.rule).collect()
+    }
+
+    #[test]
+    fn redacting_replaces_each_secret_and_keeps_the_rest() {
+        let token = join(&["gh", "p_", BODY36]);
+        let text = format!("export A=1\ncurl -H \"Authorization: token {token}\" x\nplain\n");
+        let (out, rules) = redact_secrets(&text);
+        assert_eq!(rules, ["github-token"]);
+        assert!(!out.contains(BODY36), "{out}");
+        assert!(out.contains("[REDACTED:github-token]\" x\nplain\n"), "{out}");
+        assert_eq!(redact_secrets("nothing here\n"), ("nothing here\n".into(), vec![]));
     }
 
     #[test]
