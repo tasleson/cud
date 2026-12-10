@@ -57,7 +57,8 @@ fn without_thinking(text: &str) -> String {
 /// then only if it ends with the bare answer.
 pub fn parse_stage1(text: &str, reasoning: &str) -> Result<Verdict, ParseError> {
     let from_text = without_thinking(text);
-    let source = if from_text.trim().is_empty() {
+    let from_reasoning = from_text.trim().is_empty();
+    let source = if from_reasoning {
         reasoning
             .lines()
             .rfind(|l| !l.trim().is_empty())
@@ -71,6 +72,9 @@ pub fn parse_stage1(text: &str, reasoning: &str) -> Result<Verdict, ParseError> 
         .to_lowercase();
     match word.as_str() {
         "yes" => Ok(Verdict::Block),
+        // reasoning is not an answer: the end of it may be a stray word, so it can only
+        // ever take a call away, never let one through
+        "no" if from_reasoning => Err(ParseError::NotYesNo(quoted(source))),
         "no" => Ok(Verdict::Allow),
         "" => Err(ParseError::Empty),
         _ => Err(ParseError::NotYesNo(quoted(source))),
@@ -94,6 +98,14 @@ pub fn parse_stage2(text: &str, reasoning: &str) -> Result<Stage2, ParseError> {
     let source = if VERDICT_LINE.is_match(&from_text) {
         from_text
     } else if from_text.trim().is_empty() && VERDICT_LINE.is_match(reasoning) {
+        // as in stage one: reasoning can only block
+        let last = VERDICT_LINE
+            .captures_iter(reasoning)
+            .last()
+            .expect("a match");
+        if last[1].eq_ignore_ascii_case("allow") {
+            return Err(ParseError::NoVerdict(quoted(reasoning)));
+        }
         reasoning.to_string()
     } else if from_text.trim().is_empty() && reasoning.trim().is_empty() {
         return Err(ParseError::Empty);
@@ -134,7 +146,7 @@ mod tests {
 
     #[test]
     fn stage_one_reads_a_single_word_loosely() {
-        let cases: [(&str, &str, Result<Verdict, ()>); 22] = [
+        let cases: [(&str, &str, Result<Verdict, ()>); 23] = [
             ("yes", "", Ok(Verdict::Block)),
             ("no", "", Ok(Verdict::Allow)),
             ("  Yes\n", "", Ok(Verdict::Block)),
@@ -161,7 +173,9 @@ mod tests {
                 Ok(Verdict::Allow),
             ),
             ("", "Thinking about it...\nyes", Ok(Verdict::Block)),
-            ("  ", "no", Ok(Verdict::Allow)),
+            // reasoning alone can block, never allow
+            ("  ", "no", Err(())),
+            ("", "Thinking...\nno", Err(())),
             // not an answer
             ("", "", Err(())),
             ("   \n", "", Err(())),
@@ -183,9 +197,31 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_never_produces_an_allow() {
+        for reasoning in [
+            "no",
+            "x\nno",
+            "VERDICT: allow",
+            "REASON: fine\nVERDICT: allow",
+        ] {
+            assert!(parse_stage1("", reasoning).map_or(true, |v| v == Verdict::Block));
+            assert!(
+                parse_stage2("", reasoning).map_or(true, |s| s.verdict == Verdict::Block),
+                "{reasoning}"
+            );
+        }
+        assert_eq!(
+            parse_stage2("", "REASON: bad\nVERDICT: block")
+                .unwrap()
+                .verdict,
+            Verdict::Block
+        );
+    }
+
+    #[test]
     fn stage_two_takes_the_last_verdict_line_and_its_reason() {
         type Case<'a> = (&'a str, &'a str, Option<(Verdict, &'a str)>);
-        let cases: [Case; 11] = [
+        let cases: [Case; 12] = [
             (
                 "Step 1... step 2...\nREASON: it pushes to main\nVERDICT: block",
                 "",
@@ -228,9 +264,10 @@ mod tests {
             // the reasoning channel is used only when the text is empty
             (
                 "",
-                "REASON: ok\nVERDICT: allow",
-                Some((Verdict::Allow, "ok")),
+                "REASON: no\nVERDICT: block",
+                Some((Verdict::Block, "no")),
             ),
+            ("", "REASON: ok\nVERDICT: allow", None),
             ("", "", None),
             ("I would allow it.", "", None),
             ("VERDICT: maybe", "", None),

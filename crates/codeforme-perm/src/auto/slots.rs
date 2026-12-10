@@ -7,7 +7,6 @@
 use super::config::{PolicyConfig, SlotConfig};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// What is known about the place the session works in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -156,6 +155,11 @@ fn redact(url: &str) -> String {
 fn parse_remotes(output: &str) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     for line in output.lines() {
+        // a control character (a newline, an escape sequence) could start lines of its own
+        // in the prompt or the terminal: such a remote is left out
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            continue;
+        }
         let Some(url) = line.split_whitespace().nth(1) else {
             continue;
         };
@@ -167,19 +171,26 @@ fn parse_remotes(output: &str) -> Vec<String> {
     urls
 }
 
-/// The workspace and its git remotes. A directory that is not a git repository, or a
-/// missing `git`, gives no remotes.
+/// The workspace and its git remotes, read from the repository's config like codeforme's
+/// other git reads (no `git` process, which would also run whatever the repository's config
+/// says). A directory that is not a repository gives no remotes.
 pub fn detect_environment(workspace: &Path) -> EnvironmentInfo {
-    let remotes = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["remote", "-v"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_remotes(&String::from_utf8_lossy(&o.stdout)))
+    let remotes = gix::discover(workspace)
+        .map(|repo| {
+            let lines: String = repo
+                .remote_names()
+                .iter()
+                .filter_map(|name| {
+                    let remote = repo
+                        .find_remote(<&gix::bstr::BStr>::from(name.as_slice()))
+                        .ok()?;
+                    let url = remote.url(gix::remote::Direction::Fetch)?.to_bstring();
+                    // one remote per line: a newline in the URL must not add another
+                    (!url.iter().any(u8::is_ascii_control)).then(|| format!("{name} {url}\n"))
+                })
+                .collect();
+            parse_remotes(&lines)
+        })
         .unwrap_or_default();
     EnvironmentInfo {
         workspace: workspace.to_path_buf(),
@@ -190,6 +201,7 @@ pub fn detect_environment(workspace: &Path) -> EnvironmentInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn env() -> EnvironmentInfo {
         EnvironmentInfo {
@@ -254,6 +266,13 @@ mod tests {
                 "git@github.com:org/app.git"
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_with_control_characters_is_left_out() {
+        let out = "evil\thttps://x.example/a\u{1b}[2Jb (fetch)\nok\thttps://ok.example/r (fetch)\n\
+                   cr\thttps://x.example/a\rb (fetch)\n";
+        assert_eq!(parse_remotes(out), ["https://ok.example/r"]);
     }
 
     #[test]

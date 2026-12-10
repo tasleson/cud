@@ -422,6 +422,7 @@ dependencies = [
  "codeforme-providers",
  "codeforme-usage",
  "futures",
+ "gix",
  "globset",
  "regex",
  "serde",

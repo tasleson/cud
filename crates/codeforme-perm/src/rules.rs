@@ -494,7 +494,8 @@ pub(crate) const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
     ("node", &["-e", "--eval", "-p", "--print"]),
 ];
 /// Subcommands of `git` that run configured commands.
-const DANGEROUS_GIT_SUBCOMMANDS: &[&str] = &["config", "submodule", "difftool", "mergetool"];
+pub(crate) const DANGEROUS_GIT_SUBCOMMANDS: &[&str] =
+    &["config", "submodule", "difftool", "mergetool"];
 
 pub(crate) fn program_name(word: &str) -> &str {
     word.rsplit('/')

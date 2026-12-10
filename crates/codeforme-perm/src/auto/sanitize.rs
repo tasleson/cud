@@ -7,8 +7,8 @@
 //! left alone.
 
 use crate::rules::{
-    Action, DANGEROUS_FLAGS, EXACT_ONLY_PROGRAMS, PermissionsConfig, Rule, is_dangerous_arg,
-    program_name,
+    Action, DANGEROUS_FLAGS, DANGEROUS_GIT_SUBCOMMANDS, EXACT_ONLY_PROGRAMS, PermissionsConfig,
+    Rule, dangerous_flags, is_dangerous_arg, program_name,
 };
 
 /// Interpreters: they run whatever code or script they are given.
@@ -122,8 +122,51 @@ fn grants_code_execution(rule: &Rule) -> Option<&'static str> {
     if EXACT_ONLY_PROGRAMS.contains(&program) {
         return Some("a shell, wrapper or tool that runs other programs");
     }
+    let second = words.get(1).copied();
+    if let Some((_, subcommands)) = CONTAINER_TOOLS.iter().find(|(name, _)| *name == program) {
+        if second.is_none_or(|s| has_glob(s) || subcommands.contains(&s)) {
+            return Some("a container or cluster tool that runs programs in or on it");
+        }
+        return None;
+    }
+    if !dangerous_flags(program).is_empty() {
+        // git takes such flags before the subcommand only, so `git status *` is safe;
+        // the others take them anywhere in the command line
+        let before_subcommand =
+            program == "git" && second.is_none_or(|s| has_glob(s) || s.starts_with('-'));
+        let subcommand_runs_commands =
+            program == "git" && second.is_some_and(|s| DANGEROUS_GIT_SUBCOMMANDS.contains(&s));
+        if program != "git" || before_subcommand || subcommand_runs_commands {
+            return Some("a tool that a flag turns into a way to run any program");
+        }
+    }
     None
 }
+
+/// Container and orchestration tools, with the subcommands that run something. A rule that
+/// leaves the subcommand open grants a container with the workspace mounted, or a command
+/// in a pod: arbitrary code outside what the classifier would look at.
+const CONTAINER_TOOLS: &[(&str, &[&str])] = &[
+    (
+        "docker",
+        &["run", "exec", "create", "compose", "build", "cp", "buildx"],
+    ),
+    (
+        "podman",
+        &["run", "exec", "create", "compose", "build", "cp", "machine"],
+    ),
+    (
+        "nerdctl",
+        &["run", "exec", "create", "compose", "build", "cp"],
+    ),
+    (
+        "kubectl",
+        &[
+            "run", "exec", "apply", "create", "debug", "cp", "replace", "patch", "edit",
+        ],
+    ),
+    ("helm", &["install", "upgrade", "template", "plugin"]),
+];
 
 fn describe_rule(index: usize, rule: &Rule) -> String {
     match &rule.pattern {
@@ -189,7 +232,7 @@ mod tests {
 
     #[test]
     fn broad_allow_rules_are_ignored_and_narrow_ones_kept() {
-        let cases: [(&str, Option<&str>, bool); 40] = [
+        let cases: [(&str, Option<&str>, bool); 55] = [
             ("bash", None, true),
             ("*", None, true),
             ("bash", Some("*"), true),
@@ -216,6 +259,18 @@ mod tests {
             ("bash", Some("make *"), true),
             ("bash", Some("make test*"), true),
             ("bash", Some("go run *"), true),
+            ("bash", Some("git *"), true),
+            ("bash", Some("git -c *"), true),
+            ("bash", Some("git config *"), true),
+            ("bash", Some("tar *"), true),
+            ("bash", Some("tar -xf *"), true),
+            ("bash", Some("rsync *"), true),
+            ("bash", Some("docker *"), true),
+            ("bash", Some("docker run *"), true),
+            ("bash", Some("podman exec *"), true),
+            ("bash", Some("kubectl *"), true),
+            ("bash", Some("kubectl apply *"), true),
+            ("bash", Some("helm install *"), true),
             // narrow: a named program with a named subcommand or script
             ("bash", Some("cargo build *"), false),
             ("bash", Some("cargo test *"), false),
@@ -226,6 +281,9 @@ mod tests {
             ("bash", Some("npm run build"), false),
             ("bash", Some("make test"), false),
             ("bash", Some("ls *"), false),
+            ("bash", Some("git log *"), false),
+            ("bash", Some("docker ps *"), false),
+            ("bash", Some("kubectl get *"), false),
             // other tools and other actions are not about the shell
             ("edit", Some("src/**"), false),
             ("write", None, false),
