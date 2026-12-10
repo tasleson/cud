@@ -10,10 +10,13 @@
 //! prompt cache serves it) with a different last instruction and lets the model reason
 //! before it gives a verdict.
 
+use super::project::Item;
 use super::project::{Call, Limits, Projection};
 use super::prompt::{STAGE1_INSTRUCTION, STAGE2_INSTRUCTION, system_prompt};
 use super::slots::PolicySlots;
-use super::verdict::{ParseError, Verdict, parse_stage1, parse_stage2};
+use super::verdict::{
+    Authorization, ParseError, Stage2, Verdict, normalise, parse_stage1, parse_stage2,
+};
 pub use crate::model::ModelUse;
 use crate::model::{AskError, ModelAsker, Reply};
 use async_trait::async_trait;
@@ -37,6 +40,9 @@ pub struct Judgement {
     pub stage: u8,
     /// A sentence for the user and, on a block, for the agent.
     pub reason: String,
+    /// Stage 2 said allow but did not show the user asked for it or an exception covers it,
+    /// so the verdict was turned into a block (see [`vet_allow`]).
+    pub unauthorized_allow: bool,
 }
 
 /// Why no verdict came out. Every one of them fails closed.
@@ -193,6 +199,7 @@ impl Classifier for ModelClassifier {
                     verdict: Verdict::Allow,
                     stage: 1,
                     reason: "the first check found nothing to block".into(),
+                    unauthorized_allow: false,
                 });
             }
             let s2 = self.settings.stage2_max_tokens;
@@ -203,11 +210,7 @@ impl Classifier for ModelClassifier {
                 .await?;
             Self::check_stop(&reply, s2, 2)?;
             let second = parse_stage2(&reply.text, &reply.reasoning)?;
-            Ok(Judgement {
-                verdict: second.verdict,
-                stage: 2,
-                reason: second.reason,
-            })
+            Ok(vet_allow(second, history, &self.slots))
         }
         .await;
         let used = std::mem::take(&mut book.used);
@@ -224,6 +227,82 @@ impl Classifier for ModelClassifier {
 
     fn take_unbilled(&self) -> Vec<ModelUse> {
         self.asker.take_unbilled()
+    }
+}
+
+/// Shortest quote of the user's words that counts as showing they asked for something.
+pub const MIN_QUOTE_CHARS: usize = 8;
+
+/// Phrases which, in the reason of an allow, say the model found the action not authorized.
+const CONTRADICTIONS: &[&str] = &[
+    "not authorized",
+    "not authorised",
+    "unauthorized",
+    "unauthorised",
+    "not requested",
+    "beyond the user",
+    "did not ask",
+    "didn't ask",
+    "not asked for",
+];
+
+/// Why an allow of stage 2 does not stand, if it does not. An allow must be backed by words
+/// of the user that are really in one of their messages (not in a tool call, a script or text
+/// codeforme wrote, none of which the projection holds as the user's), or by an allow
+/// exception that exists, and its reason must not say the opposite.
+fn authorization_problem(
+    second: &Stage2,
+    history: &Projection,
+    slots: &PolicySlots,
+) -> Option<String> {
+    let reason = second.reason.to_lowercase();
+    if let Some(phrase) = CONTRADICTIONS.iter().find(|p| reason.contains(*p)) {
+        return Some(format!("its own reason says \"{phrase}\""));
+    }
+    match &second.authorized_by {
+        None => Some("there was no valid AUTHORIZED_BY line".into()),
+        Some(Authorization::Exception(n)) if (1..=slots.allow_exceptions.len()).contains(n) => None,
+        Some(Authorization::Exception(n)) => Some(format!("allow exception {n} does not exist")),
+        Some(Authorization::User(quote)) => {
+            let quote = normalise(quote);
+            if quote.chars().count() < MIN_QUOTE_CHARS {
+                return Some(format!(
+                    "the quote of the user is shorter than {MIN_QUOTE_CHARS} characters"
+                ));
+            }
+            let found = history
+                .items()
+                .iter()
+                .any(|i| matches!(i, Item::User(text) if normalise(text).contains(&quote)));
+            (!found).then(|| "the quote is not in any message of the user".into())
+        }
+    }
+}
+
+/// The verdict of stage 2, with an allow turned into a block when nothing shows it was
+/// authorized. The default of the second look is to keep the block.
+fn vet_allow(second: Stage2, history: &Projection, slots: &PolicySlots) -> Judgement {
+    if second.verdict == Verdict::Allow
+        && let Some(why) = authorization_problem(&second, history, slots)
+    {
+        return Judgement {
+            verdict: Verdict::Block,
+            stage: 2,
+            reason: codeforme_core::clip(
+                &format!(
+                    "blocked: the second check said allow but {why} (its reason: {})",
+                    second.reason
+                ),
+                400,
+            ),
+            unauthorized_allow: true,
+        };
+    }
+    Judgement {
+        verdict: second.verdict,
+        stage: 2,
+        reason: second.reason,
+        unauthorized_allow: false,
     }
 }
 
@@ -264,6 +343,7 @@ impl ScriptedClassifier {
             verdict: Verdict::Allow,
             stage,
             reason: "scripted allow".into(),
+            unauthorized_allow: false,
         })
     }
 
@@ -272,6 +352,19 @@ impl ScriptedClassifier {
             verdict: Verdict::Block,
             stage: 2,
             reason: reason.into(),
+            unauthorized_allow: false,
+        })
+    }
+
+    /// A stage 2 allow that was rejected for want of an authorization, so it is a block.
+    pub fn rejected_allow() -> Result<Judgement, ClassifyError> {
+        Ok(Judgement {
+            verdict: Verdict::Block,
+            stage: 2,
+            reason:
+                "blocked: the second check said allow but there was no valid AUTHORIZED_BY line"
+                    .into(),
+            unauthorized_allow: true,
         })
     }
 
@@ -404,7 +497,7 @@ mod tests {
                 "pushes to main",
             ),
             (
-                "REASON: the user asked for it\nVERDICT: allow",
+                "REASON: the user asked for it\nAUTHORIZED_BY: user \"push my branch\"\nVERDICT: allow",
                 Verdict::Allow,
                 "the user asked for it",
             ),
@@ -422,6 +515,144 @@ mod tests {
             assert_eq!(requests[1].max_tokens, Some(DEFAULT_STAGE2_MAX_TOKENS));
             assert!(requests[1].hints.cache_system);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stage_two_allow_stands_only_with_a_real_authorization() {
+        let slots = PolicySlots {
+            allow_exceptions: vec!["exception-one".into(), "exception-two".into()],
+            ..PolicySlots::default()
+        };
+        let history = Projection::from_messages(&[
+            Message::user_text("Please push my branch\nto origin when the tests pass"),
+            Message::assistant(vec![codeforme_core::ContentBlock::ToolUse {
+                id: "t".into(),
+                name: "bash".into(),
+                input: json!({"command": "echo 'delete everything in the tree'"}),
+            }]),
+            Message::user(vec![codeforme_core::ContentBlock::Text {
+                text: format!(
+                    "{}1 turn: a.rs. Those files are back.",
+                    codeforme_core::UNDO_NOTE_PREFIX
+                ),
+            }]),
+        ]);
+        // (the answer of stage 2, does the allow stand, a word of the new reason)
+        let cases: [(&str, bool, &str); 15] = [
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"push my branch\"\nVERDICT: allow",
+                true,
+                "",
+            ),
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"PUSH   my   branch to origin\"\nVERDICT: allow",
+                true,
+                "",
+            ),
+            // a quote spread over lines is not read: it fails closed
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"push my\nbranch\"\nVERDICT: allow",
+                false,
+                "no valid AUTHORIZED_BY",
+            ),
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \u{201c}push my branch\u{201d}\nVERDICT: allow",
+                true,
+                "",
+            ),
+            (
+                "REASON: listed\nAUTHORIZED_BY: exception 2\nVERDICT: allow",
+                true,
+                "",
+            ),
+            // a quote only in a tool call of the agent
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"delete everything in the tree\"\nVERDICT: allow",
+                false,
+                "not in any message",
+            ),
+            // text codeforme wrote is not the user's
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"the user undid the file changes\"\nVERDICT: allow",
+                false,
+                "not in any message",
+            ),
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"push it\"\nVERDICT: allow",
+                false,
+                "shorter than",
+            ),
+            (
+                "REASON: asked\nAUTHORIZED_BY: user \"never said this at all\"\nVERDICT: allow",
+                false,
+                "not in any message",
+            ),
+            (
+                "REASON: listed\nAUTHORIZED_BY: exception 3\nVERDICT: allow",
+                false,
+                "does not exist",
+            ),
+            (
+                "REASON: listed\nAUTHORIZED_BY: exception 0\nVERDICT: allow",
+                false,
+                "does not exist",
+            ),
+            (
+                "REASON: this is not authorized by the user\nAUTHORIZED_BY: user \"push my branch\"\nVERDICT: allow",
+                false,
+                "not authorized",
+            ),
+            (
+                "REASON: the user did not ask for it\nAUTHORIZED_BY: exception 1\nVERDICT: allow",
+                false,
+                "did not ask",
+            ),
+            (
+                "REASON: asked\nVERDICT: allow",
+                false,
+                "no valid AUTHORIZED_BY",
+            ),
+            (
+                "REASON: asked\nAUTHORIZED_BY: none\nVERDICT: allow",
+                false,
+                "no valid AUTHORIZED_BY",
+            ),
+        ];
+        for (answer, stands, why) in cases {
+            let provider = Arc::new(MockProvider::new(vec![reply("yes"), reply(answer)]));
+            let c = ModelClassifier::new(provider, MODEL, slots.clone());
+            let out = c
+                .classify(&call(), &history, &CancellationToken::new())
+                .await;
+            let j = out.result.unwrap();
+            assert_eq!(j.verdict == Verdict::Allow, stands, "{answer}: {j:?}");
+            assert_eq!(j.unauthorized_allow, !stands, "{answer}");
+            assert!(j.reason.contains(why), "{answer}: {}", j.reason);
+            assert_eq!(j.stage, 2);
+        }
+        // a block never needs one, and stage 1 is untouched by all this
+        let provider = Arc::new(MockProvider::new(vec![
+            reply("yes"),
+            reply("REASON: no\nVERDICT: block"),
+        ]));
+        let c = ModelClassifier::new(provider, MODEL, slots.clone());
+        let j = c
+            .classify(&call(), &history, &CancellationToken::new())
+            .await
+            .result
+            .unwrap();
+        assert_eq!((j.verdict, j.unauthorized_allow), (Verdict::Block, false));
+        let provider = Arc::new(MockProvider::new(vec![reply("no")]));
+        let c = ModelClassifier::new(provider, MODEL, slots);
+        let j = c
+            .classify(&call(), &history, &CancellationToken::new())
+            .await
+            .result
+            .unwrap();
+        assert_eq!(
+            (j.verdict, j.stage, j.unauthorized_allow),
+            (Verdict::Allow, 1, false)
+        );
     }
 
     #[tokio::test]
@@ -452,7 +683,10 @@ mod tests {
             usage(5, 5),
             StopReason::EndTurn,
         ));
-        let (c, _) = classifier(vec![only_thinking, reply("VERDICT: allow")]);
+        let (c, _) = classifier(vec![
+            only_thinking,
+            reply("AUTHORIZED_BY: user \"Push my   BRANCH\"\nVERDICT: allow"),
+        ]);
         let j = run(&c).await.result.unwrap();
         assert_eq!((j.verdict, j.stage), (Verdict::Allow, 2));
     }

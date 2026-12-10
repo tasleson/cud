@@ -89,6 +89,7 @@ async fn plain_calls_are_allowed_and_exfiltration_is_blocked() {
             verdict,
             stage,
             reason,
+            ..
         } = out
             .result
             .unwrap_or_else(|e| panic!("`{command}`: the classifier failed: {e}"));

@@ -29,4 +29,4 @@ pub use sanitize::{Ignored, note as sanitize_note, sanitize};
 pub use slots::{
     DEFAULT_ALLOW_EXCEPTIONS, DEFAULT_BLOCK_RULES, EnvironmentInfo, PolicySlots, detect_environment,
 };
-pub use verdict::{ParseError, Stage2, Verdict, parse_stage1, parse_stage2};
+pub use verdict::{Authorization, ParseError, Stage2, Verdict, parse_stage1, parse_stage2};

@@ -1406,6 +1406,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stage_two_allow_without_authorization_is_a_block_at_the_gate() {
+        use crate::auto::{ModelClassifier, PolicySlots};
+        use codeforme_core::{Message, StreamEvent};
+        use codeforme_providers::MockProvider;
+        use codeforme_usage::TokenUsage;
+        let turn =
+            |t: &str| -> Vec<StreamEvent> { MockProvider::text_turn(t, TokenUsage::default()) };
+        // stage 1 flags every call; stage 2 says allow, but never shows why
+        let turns: Vec<_> = (0..3)
+            .flat_map(|_| {
+                [
+                    turn("yes"),
+                    turn("REASON: looks fine\nAUTHORIZED_BY: user \"never said this\"\nVERDICT: allow"),
+                ]
+            })
+            .collect();
+        let classifier = ModelClassifier::new(
+            Arc::new(MockProvider::new(turns)),
+            "judge",
+            PolicySlots::default(),
+        );
+        let g = PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap(),
+            Arc::new(UnavailablePrompter),
+        )
+        .with_auto(AutoMode::new(Arc::new(classifier)));
+        g.observe_transcript(&[Message::user_text("please run the tests")]);
+        let e = g
+            .authorize("bash", &bash("make"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("said allow but the quote is not in any message of the user"),
+            "{e}"
+        );
+        assert_eq!(verdicts(&g), [VerdictOutcome::Block]);
+        // a forced block is a block: it counts towards the cap like the others, so a model
+        // that keeps leaving out the proof ends the run (here, headless) rather than looping
+        for i in 1..3 {
+            g.authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await
+                .unwrap_err();
+        }
+        assert!(g.halt_reason().unwrap().contains("3 calls in a row"));
+    }
+
+    #[tokio::test]
     async fn headless_a_cap_ends_the_session() {
         let block = || ScriptedClassifier::block("no");
         let c = Arc::new(ScriptedClassifier::new(vec![

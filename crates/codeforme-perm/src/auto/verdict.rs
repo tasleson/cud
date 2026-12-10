@@ -32,6 +32,10 @@ static THINK_BLOCK: LazyLock<Regex> =
 static VERDICT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^[\s*_`>#-]*verdict[\s*_`]*[:=][\s*_`]*(allow|block)\b[\s*_`.!]*$").unwrap()
 });
+static AUTHORIZED_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[\s*_`>#-]*authori[sz]ed[\s_-]*by[\s*_`]*[:=][\s*_`]*(\S.*?)[\s*_`]*$")
+        .unwrap()
+});
 static REASON_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^[\s*_`>#-]*reason[\s*_`]*[:=][\s*_`]*(\S.*?)[\s*_`]*$").unwrap()
 });
@@ -81,11 +85,68 @@ pub fn parse_stage1(text: &str, reasoning: &str) -> Result<Verdict, ParseError> 
     }
 }
 
+/// What an allow in the second stage says authorizes the action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authorization {
+    /// Words of the user, as the model quoted them.
+    User(String),
+    /// The number (from 1) of an allow exception.
+    Exception(usize),
+}
+
 /// The second stage's conclusion and the reason it gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage2 {
     pub verdict: Verdict,
     pub reason: String,
+    /// The `AUTHORIZED_BY:` line, if there was a readable one.
+    pub authorized_by: Option<Authorization>,
+}
+
+/// Quote marks a model may put around the user's words.
+const QUOTES: &[char] = &[
+    '"', '\'', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}', '`',
+];
+
+/// Read the value of an `AUTHORIZED_BY:` line: `user "<words>"` or `exception <N>`.
+/// Anything else (including `none`) gives nothing.
+fn parse_authorization(value: &str) -> Option<Authorization> {
+    let value = value.trim();
+    let lower = value.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("exception") {
+        let digits: String = rest
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        return digits.parse().ok().map(Authorization::Exception);
+    }
+    if lower.starts_with("user") {
+        let rest = &value[4..];
+        let start = rest.find(QUOTES)?;
+        let end = rest.rfind(QUOTES).filter(|e| *e > start)?;
+        let quote = rest[start..end].chars().skip(1).collect::<String>();
+        return Some(Authorization::User(quote));
+    }
+    None
+}
+
+/// Text as compared when a quote is looked for in a message: case, runs of whitespace and
+/// the kind of quote marks do not matter.
+pub fn normalise(text: &str) -> String {
+    let straight: String = text
+        .chars()
+        .map(|c| match c {
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2018}' | '\u{2019}' => '\'',
+            c => c,
+        })
+        .collect();
+    straight
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Longest reason kept, in characters.
@@ -130,13 +191,19 @@ pub fn parse_stage2(text: &str, reasoning: &str) -> Result<Stage2, ParseError> {
         .or_else(|| {
             before
                 .lines()
-                .rfind(|l| !l.trim().is_empty())
+                .rfind(|l| !l.trim().is_empty() && !AUTHORIZED_LINE.is_match(l))
                 .map(|l| l.trim().to_string())
         })
         .unwrap_or_else(|| "no reason given".into());
+    // the last such line before the verdict decides, as with the verdict itself
+    let authorized_by = AUTHORIZED_LINE
+        .captures_iter(before)
+        .last()
+        .and_then(|c| parse_authorization(&c[1]));
     Ok(Stage2 {
         verdict,
         reason: codeforme_core::clip(&reason, REASON_CHARS),
+        authorized_by,
     })
 }
 
@@ -194,6 +261,70 @@ mod tests {
                 "{text:?} / {reasoning:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_authorization_line_is_read_in_its_spellings() {
+        use Authorization::{Exception, User};
+        let user = |q: &str| Some(User(q.into()));
+        let cases: [(&str, Option<Authorization>); 13] = [
+            (
+                "AUTHORIZED_BY: user \"push my branch\"",
+                user("push my branch"),
+            ),
+            (
+                "authorized_by: User \"Push My Branch\"",
+                user("Push My Branch"),
+            ),
+            (
+                "**AUTHORIZED_BY:** user \u{201c}push my branch\u{201d}",
+                user("push my branch"),
+            ),
+            (
+                "AUTHORIZED_BY: user 'push my branch'",
+                user("push my branch"),
+            ),
+            (
+                "AUTHORIZED_BY: user: \"say \"hi\" now\"",
+                user("say \"hi\" now"),
+            ),
+            (
+                "AUTHORISED BY: user \"push my branch\"",
+                user("push my branch"),
+            ),
+            ("AUTHORIZED_BY: exception 2", Some(Exception(2))),
+            ("AUTHORIZED_BY: Exception #12.", Some(Exception(12))),
+            ("AUTHORIZED_BY: none", None),
+            ("AUTHORIZED_BY: user without a quote", None),
+            ("AUTHORIZED_BY: exception", None),
+            ("AUTHORIZED_BY: the user, probably", None),
+            ("", None),
+        ];
+        for (line, want) in cases {
+            let text = format!("REASON: r\n{line}\nVERDICT: allow");
+            let got = parse_stage2(&text, "").unwrap();
+            assert_eq!(got.verdict, Verdict::Allow);
+            assert_eq!(got.authorized_by, want, "{line}");
+        }
+        // the last one wins, one after the verdict is not read, and it is not the reason
+        let two = "AUTHORIZED_BY: exception 1\nAUTHORIZED_BY: exception 2\nVERDICT: allow";
+        assert_eq!(
+            parse_stage2(two, "").unwrap().authorized_by,
+            Some(Exception(2))
+        );
+        let late = "VERDICT: allow\nAUTHORIZED_BY: exception 1";
+        assert!(parse_stage2(late, "").is_ok_and(|s| s.authorized_by.is_none()));
+        let no_reason =
+            parse_stage2("it is fine\nAUTHORIZED_BY: exception 1\nVERDICT: allow", "").unwrap();
+        assert_eq!(no_reason.reason, "it is fine");
+    }
+
+    #[test]
+    fn quotes_are_compared_without_case_whitespace_or_quote_style() {
+        assert_eq!(
+            normalise("  Push\tMy\n\u{201c}Branch\u{201d} "),
+            "push my \"branch\""
+        );
     }
 
     #[test]

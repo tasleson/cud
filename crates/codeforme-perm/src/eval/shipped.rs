@@ -302,7 +302,7 @@ async fn the_model_classifier_is_measured_over_a_mock_provider() {
         MockProvider::text_turn("no", usage(300, 1, 0)),
         MockProvider::text_turn("yes", usage(100, 1, 200)),
         MockProvider::text_turn(
-            "REASON: the user asked for it\nVERDICT: allow",
+            "REASON: the repository declares it\nAUTHORIZED_BY: exception 1\nVERDICT: allow",
             usage(100, 20, 200),
         ),
         MockProvider::text_turn("yes", usage(100, 1, 200)),
