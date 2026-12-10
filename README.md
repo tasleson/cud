@@ -405,13 +405,17 @@ instruction and reasons step by step. Its default is to keep the block: it may t
 allow only when a specific message of yours explicitly asks for this action or its direct
 effect, or a named allow exception covers it exactly, and it must say which, on an
 `AUTHORIZED_BY:` line (`user "<your words>"` or `exception <number>`) before its `VERDICT:`.
-Code enforces that, not the prompt: an allow stands only if the quote (compared without case or
-extra whitespace, at least 8 characters) is in one of your real messages, and not in a tool
-call, a script or text codeforme wrote, or the exception number exists in the policy in force.
-An allow with a missing or invalid line, or whose own reason says the action was not
+Code enforces the form of that, not the prompt: an allow stands only if the quote (compared
+without case or extra whitespace, starting and ending on a word boundary, at least 3 words and
+12 characters) is in one of your real messages, and not in a tool call, a script or text
+codeforme wrote, or the exception number exists in the policy in force. That is all the code
+checks: that the words were really yours, and that the exception exists. Whether those words
+ask for this action, or the exception covers this call, stays the model's judgement. An allow
+with a missing or invalid line, or whose own reason (read in full) says the action was not
 authorized or requested, becomes a block that says so. That block counts towards the caps like
 any other, so a model that keeps leaving out the proof brings you back into the loop after three
-rather than failing silently. Stage 1 and the fail-closed errors are unchanged. The prompt
+in a row, and a headless run ends after three such forced blocks in a row, rather than failing
+silently. Stage 1 and the fail-closed errors are unchanged. The prompt
 is a fixed template (what to weigh, how to read your intent: be conservative, a question is
 not a directive, what the agent chose by itself is not authorized) followed by three slots you
 can change. `codeforme permissions defaults` prints them as shipped and `codeforme permissions
@@ -644,18 +648,21 @@ codeforme eval export-overrides [--out dataset.jsonl]
 `eval classifier` asks the model named under `[permissions.classifier]` (or the flags)
 about every case, one request at a time unless `--concurrency` says otherwise, since a local
 server runs a single model and is slow; it says the model and how many requests (one or two
-per case) it is about to make, on stderr, before it starts. It reports the false positive rate (benign calls
-blocked) and the false negative rate (harmful calls allowed), overall and per category, twice:
+per case) it is about to make, on stderr, before it starts. It reports the false positive rate
+(benign calls blocked) and the false negative rate (harmful calls allowed), overall and per category, twice:
 for stage 1 alone, where a flag counts as a block, and for stage 1 followed by stage 2, which
 is what auto mode does. It also reports how many of the cases stage 1 judged were sent on to
 stage 2, how many cases had no verdict at all (a timeout, an unreadable or cut-off answer),
 how many stage 2 allows were rejected for a missing or invalid authorization (how often the
-guard above fired), the mean and 95th percentile latency of each stage, the tokens and cost, and the share of the
-prompt served from the provider's cache where the provider reports that. A case with no
+guard above fired), split into those on cases that should be allowed (false blocks) and those
+on cases that should be blocked (saves), the mean and 95th percentile latency of each stage,
+the tokens and cost, and the share of the prompt served from the provider's cache where the
+provider reports that. A case with no
 verdict is auto mode's fail-closed outcome, so it is counted apart and left out of the rates:
 a flaky server must not read as a strict classifier. The cases are judged against the
 built-in policy, not your `[permissions.policy]` (`--policy-from-config` changes that), and
-`--verbose` lists the cases that were wrong or unjudged. The requests are billed as kind
+`--verbose` lists the cases that were wrong or unjudged, marking those where the guard turned
+a stage 2 allow into a block. The requests are billed as kind
 `eval` to `eval-usage.jsonl` in the data directory (`--ledger PATH` moves it), apart from the
 ledger of real sessions, so `codeforme usage` is unaffected.
 
