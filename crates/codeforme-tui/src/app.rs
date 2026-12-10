@@ -9,7 +9,7 @@ use crate::render::RenderCache;
 use crate::status::Status;
 use codeforme_core::{
     AgentEvent, ContentBlock, FinishReason, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX,
-    is_summary_ack, is_summary_text, plural,
+    VerdictOutcome, VerdictReport, is_summary_ack, is_summary_text, plural,
 };
 use codeforme_perm::{Answer, describe};
 use codeforme_usage::count;
@@ -488,6 +488,28 @@ fn ctrl(key: &KeyEvent, c: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
 }
 
+/// What the transcript says about a classifier verdict: blocks and trouble, not the many
+/// calls it let through.
+fn verdict_notice(v: &VerdictReport) -> Option<(NoticeLevel, String)> {
+    let what = one_line(&v.summary);
+    let reason = one_line(&v.reason);
+    match v.outcome {
+        VerdictOutcome::Allow => None,
+        VerdictOutcome::Block => Some((
+            NoticeLevel::Warning,
+            format!("auto mode blocked {what}: {reason}"),
+        )),
+        VerdictOutcome::Error => Some((
+            NoticeLevel::Warning,
+            format!("auto mode could not judge {what}: {reason}"),
+        )),
+        VerdictOutcome::Escalated => Some((
+            NoticeLevel::Info,
+            format!("auto mode asks you about {what}: {reason}"),
+        )),
+    }
+}
+
 /// First line of `s`, with newlines flattened and clipped.
 fn one_line(s: &str) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -842,6 +864,11 @@ impl App {
                 ..
             } => self.finish_tool(&id, is_error, &content),
             AgentEvent::Request { record } => self.status.record(&record),
+            AgentEvent::Verdict(v) => {
+                if let Some((level, text)) = verdict_notice(&v) {
+                    self.push_notice(level, text);
+                }
+            }
             AgentEvent::CompactionStarted { .. } => self.compacting = true,
             AgentEvent::Compacted {
                 automatic,
@@ -1941,6 +1968,44 @@ mod tests {
             app.entries.last(),
             Some(Entry::Notice(n)) if n.text.contains("/compact needs the running turn")
         ));
+    }
+
+    #[test]
+    fn classifier_blocks_show_in_the_transcript_and_allows_do_not() {
+        let mut app = App::new(
+            crate::status::Status::new("a", "m", "high", Default::default(), None, None),
+            PathBuf::from("/ws"),
+        );
+        let verdict = |outcome, reason: &str| {
+            Event::Agent(AgentEvent::Verdict(VerdictReport {
+                tool: "bash".into(),
+                summary: "run `git push --force`".into(),
+                outcome,
+                stage: Some(2),
+                reason: reason.into(),
+            }))
+        };
+        app.update(verdict(VerdictOutcome::Allow, "fine"));
+        assert!(app.entries.is_empty());
+        app.update(verdict(VerdictOutcome::Block, "rewrites\nhistory"));
+        app.update(verdict(VerdictOutcome::Error, "timed out"));
+        app.update(verdict(VerdictOutcome::Escalated, "3 blocks in a row"));
+        let texts: Vec<String> = app
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::Notice(n) => n.text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "auto mode blocked run `git push --force`: rewrites history",
+                "auto mode could not judge run `git push --force`: timed out",
+                "auto mode asks you about run `git push --force`: 3 blocks in a row"
+            ]
+        );
     }
 
     #[test]

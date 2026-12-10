@@ -1207,3 +1207,90 @@ async fn a_summary_that_saves_nothing_is_not_applied() {
     // it was asked for, so it is billed
     assert_eq!(kinds(&a), vec![codeforme_usage::RequestKind::Compaction]);
 }
+
+/// Sees the transcript, makes a (billed) request of its own, reports a verdict, and halts.
+struct Judging {
+    seen: std::sync::Mutex<Vec<usize>>,
+    reports: std::sync::Mutex<Vec<codeforme_core::GateReport>>,
+    halt: bool,
+}
+
+#[async_trait::async_trait]
+impl ToolGate for Judging {
+    async fn authorize(&self, tool: &str, _: &Value, _: &ToolContext) -> Result<(), String> {
+        use codeforme_core::{GateReport, VerdictOutcome, VerdictReport};
+        let mut reports = self.reports.lock().unwrap();
+        reports.push(GateReport::Request {
+            provider: "judge".into(),
+            model: MODEL.into(),
+            usage: usage(3),
+        });
+        reports.push(GateReport::Verdict(VerdictReport {
+            tool: tool.into(),
+            summary: "echo".into(),
+            outcome: VerdictOutcome::Block,
+            stage: Some(1),
+            reason: "no".into(),
+        }));
+        Err("permission denied: blocked".into())
+    }
+    fn path_filter(&self, _: &str) -> Arc<dyn PathFilter> {
+        Arc::new(AllowAllPaths)
+    }
+    fn observe_transcript(&self, messages: &[Message]) {
+        self.seen.lock().unwrap().push(messages.len());
+    }
+    fn take_reports(&self) -> Vec<codeforme_core::GateReport> {
+        std::mem::take(&mut *self.reports.lock().unwrap())
+    }
+    fn halt_reason(&self) -> Option<String> {
+        self.halt.then(|| "too many blocks".to_string())
+    }
+}
+
+#[tokio::test]
+async fn a_gate_sees_the_transcript_is_accounted_for_and_can_end_the_run() {
+    use codeforme_usage::RequestKind;
+    for halt in [false, true] {
+        let gate = Arc::new(Judging {
+            seen: Default::default(),
+            reports: Default::default(),
+            halt,
+        });
+        let provider = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_turn(&[("a", "echo", r#"{"text":"hi"}"#)], usage(1)),
+            MockProvider::text_turn("ok", usage(1)),
+        ]));
+        let mut a = agent_gated(provider, None, 10, gate.clone());
+        let (messages, outcome, events) = run(&mut a, "go").await;
+        // the transcript ends with the assistant message whose calls are being judged
+        assert_eq!(*gate.seen.lock().unwrap(), [2]);
+        assert_eq!(
+            results(&messages[2]),
+            vec![("a", "permission denied: blocked", true)]
+        );
+        // the gate's request is billed as a classifier request, ahead of the tool result
+        let kinds: Vec<_> = a.usage().requests().iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [RequestKind::Chat, RequestKind::Classifier]
+                .into_iter()
+                .chain((!halt).then_some(RequestKind::Chat))
+                .collect::<Vec<_>>()
+        );
+        let pos = |f: &dyn Fn(&AgentEvent) -> bool| events.iter().position(f).unwrap();
+        let verdict = pos(&|e| matches!(e, AgentEvent::Verdict(_)));
+        let result = pos(&|e| matches!(e, AgentEvent::ToolResult { .. }));
+        assert!(verdict < result);
+        if halt {
+            assert_eq!(
+                outcome.finish,
+                FinishReason::Halted {
+                    reason: "too many blocks".into()
+                }
+            );
+        } else {
+            assert_eq!(outcome.finish, FinishReason::EndTurn);
+        }
+    }
+}

@@ -34,7 +34,7 @@ pub use provider::{
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;
 pub use tool::{
-    AllowAllGate, AllowAllPaths, PathFilter, Tool, ToolContext, ToolError, ToolGate, ToolOutput,
-    ToolRegistry,
+    AllowAllGate, AllowAllPaths, GateReport, PathFilter, Tool, ToolContext, ToolError, ToolGate,
+    ToolOutput, ToolRegistry, VerdictOutcome, VerdictReport,
 };
 pub use untrusted::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, fence_untrusted, neutralise_close};

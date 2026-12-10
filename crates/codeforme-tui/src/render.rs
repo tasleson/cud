@@ -392,6 +392,9 @@ pub fn status_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         None => ("ready".into(), STYLE_STATUS),
     });
     segments.push((st.model_text(), STYLE_STATUS));
+    if let Some(auto) = st.auto_text() {
+        segments.push((auto.into(), STYLE_STATUS));
+    }
     if let Some((text, level)) = st.context_text() {
         let style = if level == Level::Warning {
             STYLE_STATUS_WARN

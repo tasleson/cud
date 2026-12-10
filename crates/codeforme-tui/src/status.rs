@@ -28,6 +28,8 @@ pub struct Status {
     /// still describes what was sent, to the model that got it.
     last_request: Option<(TokenUsage, Option<u64>)>,
     pricing: PricingTable,
+    /// Auto permission mode is on: a classifier decides the calls that would ask.
+    pub auto: bool,
 }
 
 /// How a figure should be drawn.
@@ -56,7 +58,18 @@ impl Status {
             carried: Cost::ZERO,
             last_request: None,
             pricing,
+            auto: false,
         }
+    }
+
+    pub fn with_auto(mut self, auto: bool) -> Status {
+        self.auto = auto;
+        self
+    }
+
+    /// `auto` while the classifier decides permission questions.
+    pub fn auto_text(&self) -> Option<&'static str> {
+        self.auto.then_some("auto")
     }
 
     /// Count `spend` already made (by a session being resumed) against the budget.
@@ -237,6 +250,13 @@ mod tests {
             (text.as_str(), level),
             ("ctx ~12,000/1,000,000 1%", Level::Normal)
         );
+    }
+
+    #[test]
+    fn the_auto_indicator_follows_the_mode() {
+        let s = status(OPUS, None);
+        assert_eq!(s.auto_text(), None);
+        assert_eq!(s.with_auto(true).auto_text(), Some("auto"));
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Tool abstraction and registry.
 
+use crate::message::Message;
 use crate::provider::ToolSpec;
 use async_trait::async_trait;
+use codeforme_usage::TokenUsage;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -71,6 +74,47 @@ impl ToolContext {
     }
 }
 
+/// How the auto-mode classifier (see `codeforme-perm`) decided about one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictOutcome {
+    /// The call may run.
+    Allow,
+    /// The call was refused; the model was told why and goes on.
+    Block,
+    /// The classifier could not decide (error, timeout, unusable answer), so a person was
+    /// asked, or, with nobody to ask, the call was refused.
+    Error,
+    /// Too many calls were blocked, so a person decides this one instead of the classifier.
+    Escalated,
+}
+
+/// One verdict, for the UIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictReport {
+    pub tool: String,
+    /// One line describing the call.
+    pub summary: String,
+    pub outcome: VerdictOutcome,
+    /// The classifier stage that decided (1 or 2); `None` when none did.
+    pub stage: Option<u8>,
+    pub reason: String,
+}
+
+/// Something a gate wants the agent loop to account for or show.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GateReport {
+    /// A model request the gate made to reach its decision. The loop records it in the
+    /// usage tracker as [`codeforme_usage::RequestKind::Classifier`].
+    Request {
+        provider: String,
+        model: String,
+        usage: TokenUsage,
+    },
+    Verdict(VerdictReport),
+}
+
 /// Policy hook the agent loop consults around tool calls: permission checks, and a
 /// signal at the start of each batch of tool calls (one model message).
 #[async_trait]
@@ -86,6 +130,23 @@ pub trait ToolGate: Send + Sync {
 
     /// A model message with tool calls is about to run; its calls form one turn.
     fn begin_turn(&self) {}
+
+    /// The conversation as it stands, ending with the message whose calls are about to be
+    /// authorized. Lets a gate that judges calls in context (the auto-mode classifier)
+    /// see what was asked and what was done.
+    fn observe_transcript(&self, _messages: &[Message]) {}
+
+    /// Requests made and verdicts reached since the last call, handed to the loop once
+    /// the calls of a turn have been authorized.
+    fn take_reports(&self) -> Vec<GateReport> {
+        Vec::new()
+    }
+
+    /// `Some(why)` ends the run after the current turn: the gate will not authorize
+    /// anything more (auto mode in a headless run that blocked too many calls).
+    fn halt_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A gate that permits every call. Using it is a deliberate choice to run tools without

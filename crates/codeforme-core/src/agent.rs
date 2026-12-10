@@ -7,7 +7,7 @@ use crate::compact::{
 };
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, RequestHints, StreamEvent};
-use crate::tool::{ToolContext, ToolGate, ToolRegistry};
+use crate::tool::{GateReport, ToolContext, ToolGate, ToolRegistry, VerdictReport};
 use codeforme_usage::{RequestKind, RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
 use serde::Serialize;
@@ -97,6 +97,8 @@ pub enum AgentEvent {
     Request {
         record: RequestRecord,
     },
+    /// The auto-mode classifier decided about a call (see `permissions.mode`).
+    Verdict(VerdictReport),
     /// A summary request is about to be made (see [`Agent::compact`]).
     CompactionStarted {
         automatic: bool,
@@ -127,6 +129,11 @@ pub enum FinishReason {
     },
     BudgetExceeded,
     MaxIterations,
+    /// The permission gate ended the run: auto mode blocked too many calls and nobody could
+    /// be asked.
+    Halted {
+        reason: String,
+    },
     /// The caller cancelled (e.g. Ctrl-C); usage of the partial request is still recorded.
     Cancelled,
     /// The model stopped for a reason the loop does not continue from.
@@ -150,6 +157,7 @@ impl FinishReason {
             FinishReason::MaxIterations => {
                 "stopped: maximum number of agent iterations reached".into()
             }
+            FinishReason::Halted { reason } => format!("stopped: {reason}"),
             FinishReason::Other { reason } => format!("stopped: {reason}"),
         })
     }
@@ -432,9 +440,12 @@ impl Agent {
             match assembled.stop {
                 StopReason::ToolUse if !assembled.calls.is_empty() => {
                     let ids: Vec<String> = assembled.calls.iter().map(|c| c.id.clone()).collect();
+                    self.gate.observe_transcript(messages);
+                    let cancel = self.cancel.clone();
                     let results = tokio::select! {
                         biased;
-                        _ = self.cancel.cancelled() => {
+                        _ = cancel.cancelled() => {
+                            self.settle_gate(on_event, false);
                             // Every tool_use needs a result, or the conversation could
                             // not be continued.
                             let interrupted = ids.into_iter().map(|id| ContentBlock::ToolResult {
@@ -448,6 +459,12 @@ impl Agent {
                         r = self.run_tools(assembled.calls, on_event) => r,
                     };
                     self.push(messages, Message::user(results));
+                    if let Some(reason) = self.gate.halt_reason() {
+                        return Ok(RunOutcome {
+                            finish: FinishReason::Halted { reason },
+                            iterations,
+                        });
+                    }
                 }
                 StopReason::ToolUse => {
                     return Ok(RunOutcome {
@@ -781,9 +798,30 @@ impl Agent {
         })
     }
 
+    /// Account for what the gate did on the way to its decisions: its model requests go
+    /// into the usage tracker, and verdicts (when `show` is set) to the UI.
+    fn settle_gate(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send), show: bool) {
+        for report in self.gate.take_reports() {
+            match report {
+                GateReport::Request {
+                    provider,
+                    model,
+                    usage,
+                } => {
+                    let record =
+                        self.usage
+                            .record_kind(&provider, &model, usage, RequestKind::Classifier);
+                    on_event(AgentEvent::Request { record });
+                }
+                GateReport::Verdict(v) if show => on_event(AgentEvent::Verdict(v)),
+                GateReport::Verdict(_) => {}
+            }
+        }
+    }
+
     /// Run all calls concurrently; results come back in call order, all in one list.
     async fn run_tools(
-        &self,
+        &mut self,
         calls: Vec<ToolCall>,
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Vec<ContentBlock> {
@@ -797,6 +835,7 @@ impl Agent {
         self.gate.begin_turn();
         let futs = calls.iter().map(|c| self.run_one(c));
         let results = futures::future::join_all(futs).await;
+        self.settle_gate(on_event, true);
         calls
             .into_iter()
             .zip(results)
