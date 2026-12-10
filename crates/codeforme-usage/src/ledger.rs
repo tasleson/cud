@@ -205,6 +205,12 @@ impl Ledger {
         self.kind_totals(RequestKind::InjectionProbe)
     }
 
+    /// Totals of the requests made by evaluation runs per date (see [`RequestKind::Eval`]);
+    /// they are also part of the totals above.
+    pub fn eval_totals(&self) -> Result<BTreeMap<String, Totals>, LedgerError> {
+        self.kind_totals(RequestKind::Eval)
+    }
+
     fn kind_totals(&self, kind: RequestKind) -> Result<BTreeMap<String, Totals>, LedgerError> {
         let mut days: BTreeMap<String, Totals> = BTreeMap::new();
         for e in self.read_all()?.into_iter().filter(|e| e.kind == kind) {
@@ -317,6 +323,22 @@ mod tests {
         assert_eq!((c.requests, c.usage.output, c.cost), (1, 3, Cost(30)));
         assert!(l.compaction_totals().unwrap().is_empty());
         assert_eq!(l.daily_totals().unwrap()["2026-01-01"].requests, 2);
+    }
+
+    #[test]
+    fn eval_requests_are_tagged_and_counted_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Ledger::at(dir.path().join("u.jsonl"));
+        l.append(&LedgerEntry {
+            kind: RequestKind::Eval,
+            ..entry("2026-01-01", "a", 4, Some(40))
+        })
+        .unwrap();
+        let text = fs::read_to_string(l.path()).unwrap();
+        assert!(text.contains(r#""kind":"eval""#), "{text}");
+        let e = &l.eval_totals().unwrap()["2026-01-01"];
+        assert_eq!((e.requests, e.usage.output, e.cost), (1, 4, Cost(40)));
+        assert!(l.classifier_totals().unwrap().is_empty());
     }
 
     #[test]

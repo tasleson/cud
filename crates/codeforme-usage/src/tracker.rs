@@ -23,6 +23,10 @@ pub enum RequestKind {
     /// injection in a tool result (see `permissions.injection_probe`). Billed like any
     /// request, but kept apart so its cost is visible.
     InjectionProbe,
+    /// A request made by `codeforme eval` while it measures the classifier or the probe.
+    /// Evaluation runs write to a ledger of their own; the kind keeps them apart if one is
+    /// pointed at a ledger that holds real sessions.
+    Eval,
 }
 
 impl RequestKind {
