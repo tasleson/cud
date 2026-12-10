@@ -1468,7 +1468,7 @@ async fn imitated_markers_are_escaped_everywhere_and_that_alone_warns_of_nothing
         codeforme_core::notice_close()
     );
     let ordinary = "vec![codeforme_core::X] and [codeforme-x] and [codeforme review request] ";
-    let input = json!({ "text": format!("{ordinary}{forged}") }).to_string();
+    let input = json!({ "text": format!("{forged} {ordinary}") }).to_string();
     let plain = json!({ "text": ordinary }).to_string();
     let mut tools = ToolRegistry::new();
     tools.register(Echo).register(Leaky);
