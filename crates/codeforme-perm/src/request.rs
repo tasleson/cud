@@ -135,6 +135,10 @@ fn relative_to(root: &Path, path: &Path) -> String {
     }
 }
 
+/// Stands for a path whose links could not be followed to the end. It is absolute and
+/// outside any workspace, so it shows as a path outside it and is refused like one.
+const UNRESOLVABLE_LINK: &str = "/.codeforme-unresolvable-link";
+
 /// Most dangling links followed while resolving one path, as a guard against loops.
 const MAX_LINK_HOPS: usize = 40;
 
@@ -160,10 +164,13 @@ fn resolve(path: &Path, hops: &mut usize) -> PathBuf {
                 match std::fs::symlink_metadata(&cand).and_then(|_| cand.canonicalize()) {
                     Ok(real) => cur = real,
                     Err(_) => {
-                        if *hops < MAX_LINK_HOPS
-                            && let Ok(target) = std::fs::read_link(&cand)
-                        {
+                        if let Ok(target) = std::fs::read_link(&cand) {
                             *hops += 1;
+                            if *hops > MAX_LINK_HOPS {
+                                // a loop or an absurd chain: where it ends cannot be said, so
+                                // it is placed outside every workspace (fail closed)
+                                return PathBuf::from(UNRESOLVABLE_LINK);
+                            }
                             let next = cur.join(target).join(components.as_path());
                             return resolve(&next, hops);
                         }

@@ -374,6 +374,37 @@ mod tests {
         assert_eq!(p.decide(&inside), Decision::Allow);
     }
 
+    /// Links that cannot be followed to an end are refused, not taken for inside paths.
+    #[test]
+    fn link_loops_and_long_chains_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let link = |from: &str, to: &str| {
+            std::os::unix::fs::symlink(to, root.join(from)).unwrap();
+        };
+        link("a", "b");
+        link("b", "a");
+        // a chain one hop past the limit, ending at a file that does not exist
+        for i in 0..45 {
+            link(&format!("c{i}"), &format!("c{}", i + 1));
+        }
+        // a short chain to a missing file inside is still an inside path
+        link("s0", "s1");
+        link("s1", "new.rs");
+        let p = policy(PermissionsConfig::default(), Mode::Normal, CONTAINED);
+        let write = |path: &str| describe("write", &json!({"path": path, "content": "x"}), &root);
+        for path in ["a", "b", "c0", "a/x"] {
+            let r = write(path);
+            assert!(
+                matches!(p.decide(&r), Decision::Deny(_)),
+                "{path}: {:?}",
+                p.decide(&r)
+            );
+        }
+        assert_eq!(p.decide(&write("s0")), Decision::Allow);
+    }
+
     #[test]
     fn configured_rules_and_settings_decide_first() {
         let deny = PermissionsConfig {
