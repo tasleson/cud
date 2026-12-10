@@ -665,6 +665,11 @@ visible secret directories and, if chosen, of the network; it is not a complete 
   readable, including other secrets (other browsers' profiles, `/etc` files, anything in
   your home that is not on the list above). It can also reach services on the host's
   loopback and local network, such as a database or a docker daemon on a TCP port.
+- Only the user, mount and PID (and with `sandbox_network = false`, network) namespaces are
+  new. The IPC, UTS, cgroup and time namespaces are the host's: SysV shared memory,
+  semaphores and message queues of other processes of yours are reachable, and so are
+  POSIX queues. The same goes for the agent, which also keeps the host's network
+  (services on the host's loopback, such as a database).
 - Unix sockets: those under the hidden paths and the paths you expose are the only ones
   dealt with. Every other pathname socket on the read-only host stays connectable, for
   example `/run/systemd/journal/socket`, the resolver's, `/run/pcscd` (smart cards),
@@ -712,9 +717,9 @@ The `sandbox` setting decides, as it does for the shell. With `"auto"` (the defa
 is confined when the namespace backend works here, and otherwise runs unconfined and says so:
 `warning: agent: not confined (...)` on stderr for `run` and `review`, a notice when the TUI
 starts, and a line in the log. With `"namespace"` it refuses to start (exit status 1, with a
-message that names `sandbox_agent = false` and `sandbox = "auto"`), and so it does when
-set-up fails for a security reason, such as a hidden path that turned out to be a symbolic
-link, in any mode that confines. `"landlock"` and `"off"` do not confine the agent. Neither
+message that names `sandbox_agent = false` and `sandbox = "auto"`), and so it does, in any mode
+that confines and with a message that fits, when set-up fails for a security reason such as
+a hidden path that turned out to be a symbolic link (`"auto"` does not get around that). `"landlock"` and `"off"` do not confine the agent. Neither
 does `sandbox_agent = false`, which turns it off whatever `sandbox` says; the commands the
 agent runs stay sandboxed as `sandbox` says. `run --verbose` prints `agent: confined
 (namespace)` or `agent: not confined (reason)` after the `sandbox:` line.
@@ -729,8 +734,10 @@ keys. codeforme's own directories are not hidden from it: the config directory i
 read-only, and the data directory (sessions, undo checkpoints, the usage ledger), the state
 directory (the TUI log) and the cache directory (the web cache, the advisory database) are
 writable; they are made at start-up, with mode 0700, if they do not exist, because the sandbox
-creates nothing on the host. A `sandbox_hide_paths` entry that contains one of them is not
-hidden from the agent, with a warning, and still is from the commands. And whatever the
+creates nothing on the host. A `sandbox_hide_paths` entry that contains some of them (`~/.local`, say) stays hidden from the
+agent too: its own directories are bound back into the empty cover, the config directory
+read-only, and nothing else of the tree is visible. An entry that is one of them is not hidden from the
+agent, with a warning, and still is from the commands. And whatever the
 nested sandbox of a command has to make writable must be writable in the agent's too, since a
 nested user namespace cannot make a read-only mount writable: the workspace and every
 `sandbox_write_paths` entry are. The `sandbox_expose_paths` entries are exposed in the agent's
@@ -755,8 +762,15 @@ What this does not do. The network is on and the keys are in the process, so a t
 subverted can still read anything that is mounted readable, which is most of the host, and
 send it out, including the provider's key. It limits what the in-process tools can write and
 which secret directories they can read, not what they can send. The directories codeforme
-writes are writable, so a subverted tool could tamper with a session or an undo checkpoint
-there. `/tmp` is private to the agent: a file there that you pass to codeforme (a `--config`
+writes are writable, so a subverted tool could tamper with what later runs trust: other
+projects' sessions and undo checkpoints, `usage.jsonl`, the web cache and the advisory
+database. `codeforme undo`, which is not confined, and every later run that is not (with
+`sandbox_agent = false`, or where namespaces are unavailable) read those directories as they
+are. Two guards limit what a forged checkpoint can do to `undo`: every path in it must lie
+inside the workspace the session recorded (and not in `.git`, with symbolic links resolved;
+`check_confined` in `crates/codeforme-tools/src/session.rs`), and an undo started from
+another directory than that workspace needs `--force`. A forged cache entry or ledger line
+is not checked beyond its format. `/tmp` is private to the agent: a file there that you pass to codeforme (a `--config`
 file, for example) is not visible to it, which is noticed for `--config` and treated as above
 (fallback with a note, or a refusal) and not for anything else. Unix sockets that are not
 hidden stay connectable, as for the shell, and on a kernel without Landlock ABI 6 the
