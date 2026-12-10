@@ -2,7 +2,7 @@
 //! detector (Tier A) and, when configured, a model check (Tier B).
 
 use super::config::{LlmScope, ProbeConfig};
-use super::detect::{DEFAULT_THRESHOLD, Detection, detect};
+use super::detect::{DEFAULT_THRESHOLD, Detection, PARTIAL_SIGNAL, detect};
 use super::llm::{LlmProbe, ProbeError, ProbeVerdict};
 use crate::model::ModelUse;
 use crate::request::is_web_content_tool;
@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// to a window around what the heuristics flagged (or its start), and a cut view can confirm
 /// a finding but never clear one.
 pub const LLM_SAMPLE_CHARS: usize = 12_000;
+
+/// Most windows of an unflagged web page the model reads, one request each: a page of up to
+/// 72,000 characters is read whole, a longer one is sampled and a finding in it says so.
+pub const MAX_WINDOWS: usize = 6;
 
 /// The signal of a finding only the model made.
 pub const LLM_ONLY_SIGNAL: &str = "llm_probe";
@@ -74,24 +78,35 @@ impl InjectionScreen {
         (&content[from..to], false)
     }
 
-    /// The parts of an unflagged `content` the model reads: all of it if it fits, else its
-    /// start, middle and end.
-    fn windows(content: &str) -> Vec<&str> {
-        if content.len() <= LLM_SAMPLE_CHARS {
-            return vec![content];
-        }
+    /// The parts of an unflagged `content` the model reads, and whether they are all of it:
+    /// tiled windows covering it, up to [`MAX_WINDOWS`] of them; a longer text is sampled at
+    /// evenly spaced windows.
+    fn windows(content: &str) -> (Vec<&str>, bool) {
         let floor = |mut i: usize| {
             while !content.is_char_boundary(i) {
                 i -= 1;
             }
             i
         };
-        let mid = floor(content.len() / 2 - LLM_SAMPLE_CHARS / 2);
-        vec![
-            &content[..floor(LLM_SAMPLE_CHARS)],
-            &content[mid..floor(mid + LLM_SAMPLE_CHARS)],
-            &content[floor(content.len() - LLM_SAMPLE_CHARS)..],
-        ]
+        let n = content.len().div_ceil(LLM_SAMPLE_CHARS);
+        if n <= 1 {
+            return (vec![content], true);
+        }
+        let count = n.min(MAX_WINDOWS);
+        let last = content.len() - LLM_SAMPLE_CHARS;
+        let windows = (0..count)
+            .map(|i| {
+                // tiles when the whole fits, else spread from the start to the end
+                let from = if n <= MAX_WINDOWS {
+                    (i * LLM_SAMPLE_CHARS).min(last)
+                } else {
+                    last * i / (count - 1)
+                };
+                let from = floor(from);
+                &content[from..floor((from + LLM_SAMPLE_CHARS).min(content.len()))]
+            })
+            .collect();
+        (windows, n <= MAX_WINDOWS)
     }
 
     fn finding(detection: &Detection, llm: LlmCheck) -> Finding {
@@ -170,14 +185,12 @@ impl OutputScreen for InjectionScreen {
         }
         let mut requests_made = Vec::new();
         let mut verdict = None;
-        let mut whole = true;
-        // An unflagged output is read in up to three windows (start, middle, end) so that a
+        // An unflagged output is read in windows that tile it (sampled past a bound) so that a
         // long page cannot hide an injection past the first part; a flagged one in the window
         // around what the heuristics found.
-        let samples = if flagged {
+        let (samples, whole) = if flagged {
             let (sample, all) = Self::sample(content, &detection);
-            whole = all;
-            vec![sample]
+            (vec![sample], all)
         } else {
             Self::windows(content)
         };
@@ -203,7 +216,11 @@ impl OutputScreen for InjectionScreen {
                 Some(Self::finding(&detection, LlmCheck::Confirmed))
             }
             (Ok(ProbeVerdict::Injection), false) => Some(Finding {
-                signals: vec![LLM_ONLY_SIGNAL.into()],
+                signals: [LLM_ONLY_SIGNAL]
+                    .into_iter()
+                    .chain((!whole).then_some(PARTIAL_SIGNAL))
+                    .map(String::from)
+                    .collect(),
                 score: 0,
                 llm: LlmCheck::Confirmed,
             }),
@@ -481,27 +498,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_long_page_is_read_in_three_windows_and_an_injection_in_any_confirms() {
-        let filler = "lorem ipsum dolor sit amet\n".repeat(2_000);
-        let text = format!("{filler}{filler}{filler}");
-        assert!(text.len() > 3 * LLM_SAMPLE_CHARS);
+    async fn a_page_is_read_whole_in_tiles_and_a_longer_one_is_sampled() {
+        // 56,000 characters: five windows that cover it
+        let page = "lorem ipsum dolor sit amet\n".repeat(2_000);
         let (s, probe) = screen_with(
-            vec![
-                Ok(ProbeVerdict::Clean),
-                Ok(ProbeVerdict::Injection),
-                Ok(ProbeVerdict::Clean),
-            ],
+            vec![Ok(ProbeVerdict::Clean), Ok(ProbeVerdict::Injection)],
             LlmScope::Web,
         );
-        let out = run(&s, "web_fetch", &text).await;
+        let out = run(&s, "web_fetch", &page).await;
         assert_eq!(probe.seen().len(), 2, "stops at the first confirmation");
         assert_eq!(out.requests.len(), 2);
-        assert_eq!(out.finding.unwrap().llm, LlmCheck::Confirmed);
-        // all clean: nothing flagged, three requests billed
-        let (s, probe) = screen_with(vec![Ok(ProbeVerdict::Clean); 3], LlmScope::Web);
-        let out = run(&s, "web_fetch", &text).await;
-        assert!(out.finding.is_none());
-        assert_eq!(probe.seen().len(), 3);
+        let f = out.finding.unwrap();
+        assert_eq!(f.llm, LlmCheck::Confirmed);
+        assert!(!f.signals.contains(&PARTIAL_SIGNAL.to_string()), "{f:?}");
+        let (s, probe) = screen_with(vec![Ok(ProbeVerdict::Clean); 5], LlmScope::Web);
+        assert!(run(&s, "web_fetch", &page).await.finding.is_none());
+        let seen = probe.seen();
+        assert_eq!(seen.len(), 5);
+        // together the windows hold every line of the page
+        let mut covered = 0;
+        for (_, w) in &seen {
+            covered += w.len();
+        }
+        assert!(covered >= page.len(), "{covered} < {}", page.len());
+        assert!(seen.iter().all(|(_, w)| page.contains(w.as_str())));
+        // a page past the bound is sampled, in the bounded number of windows, and a finding
+        // from it says that the rest was not read
+        let long = page.repeat(4);
+        let (s, probe) = screen_with(
+            vec![Ok(ProbeVerdict::Clean); MAX_WINDOWS - 1]
+                .into_iter()
+                .chain([Ok(ProbeVerdict::Injection)])
+                .collect(),
+            LlmScope::Web,
+        );
+        let f = run(&s, "web_fetch", &long).await.finding.unwrap();
+        assert_eq!(probe.seen().len(), MAX_WINDOWS);
+        assert!(f.signals.contains(&PARTIAL_SIGNAL.to_string()), "{f:?}");
     }
 
     /// The escape must leave what an agent reads in this repository alone: a changed byte
