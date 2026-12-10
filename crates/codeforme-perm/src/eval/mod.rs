@@ -10,9 +10,12 @@
 //!   apart from verdicts, latency per stage, tokens and the prompt cache.
 //! * [`probe`]: precision, recall and the false positive rate of Tier A, and with a model
 //!   check of Tier B.
+//! * [`overrides`]: what a person decided where auto mode handed a call to them, kept so
+//!   it can grow the datasets.
 
 pub mod classify;
 pub mod dataset;
+pub mod overrides;
 pub mod probe;
 pub mod stats;
 

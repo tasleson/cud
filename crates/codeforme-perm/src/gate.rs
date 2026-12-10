@@ -2,6 +2,7 @@
 
 use crate::auto::{Call, Caps, Classifier, Denials, ModelUse, Projection, Verdict};
 use crate::containment::FastPath;
+use crate::eval::overrides::{Decision as Chosen, Override, OverrideSink, Why};
 use crate::request::{Request, describe_with};
 use crate::rules::{AskSource, Decision, Policy, ReviewLock};
 use async_trait::async_trait;
@@ -64,6 +65,8 @@ impl Prompter for UnavailablePrompter {
 pub struct AutoMode {
     pub classifier: Arc<dyn Classifier>,
     pub caps: Caps,
+    /// Told what a person answers when auto mode hands a call to them.
+    pub overrides: Option<Arc<dyn OverrideSink>>,
 }
 
 impl AutoMode {
@@ -71,7 +74,14 @@ impl AutoMode {
         AutoMode {
             classifier,
             caps: Caps::default(),
+            overrides: None,
         }
+    }
+
+    /// Keep what people decide where the classifier did not (see [`crate::eval::overrides`]).
+    pub fn with_overrides(mut self, sink: Arc<dyn OverrideSink>) -> AutoMode {
+        self.overrides = Some(sink);
+        self
     }
 
     pub fn with_caps(mut self, caps: Caps) -> AutoMode {
@@ -99,6 +109,8 @@ enum Auto {
     /// A person decides; `escalated` when that is because of a cap, not an error.
     Human {
         escalated: bool,
+        why: Why,
+        detail: String,
     },
 }
 
@@ -235,7 +247,11 @@ impl PermissionGate {
                     "permission denied: {why} and nobody is available to ask"
                 ))
             } else {
-                Auto::Human { escalated: false }
+                Auto::Human {
+                    escalated: false,
+                    why: Why::Budget,
+                    detail: why.into(),
+                }
             };
         }
         // Only blocks already recorded stop the classifier. Calls of one turn that run at
@@ -253,8 +269,12 @@ impl PermissionGate {
                 self.verdict(req, VerdictOutcome::Block, None, &message);
                 return Auto::Deny(format!("permission denied: {message}"));
             }
-            self.verdict(req, VerdictOutcome::Escalated, None, why);
-            return Auto::Human { escalated: true };
+            self.verdict(req, VerdictOutcome::Escalated, None, &why);
+            return Auto::Human {
+                escalated: true,
+                why: Why::Cap,
+                detail: why,
+            };
         }
         let call = Call {
             tool: req.tool.clone(),
@@ -312,10 +332,44 @@ impl PermissionGate {
                         req.tool
                     ))
                 } else {
-                    Auto::Human { escalated: false }
+                    Auto::Human {
+                        escalated: false,
+                        why: Why::Error,
+                        detail: e.to_string(),
+                    }
                 }
             }
         }
+    }
+
+    /// Keep a person's answer to a call auto mode handed to them, for the datasets.
+    fn record_override(
+        &self,
+        req: &Request,
+        input: &Value,
+        why: Why,
+        detail: String,
+        answer: Answer,
+    ) {
+        let decision = match answer {
+            Answer::Yes | Answer::Always => Chosen::Allowed,
+            Answer::No => Chosen::Denied,
+            Answer::Unavailable | Answer::Cancelled => return,
+        };
+        let Some(auto) = &self.auto else { return };
+        let Some(sink) = &auto.mode.overrides else {
+            return;
+        };
+        let call = Call {
+            tool: req.tool.clone(),
+            input: input.clone(),
+            summary: req.summary.clone(),
+        };
+        let mut history = auto.history.lock().unwrap().clone();
+        if auto.tainted.load(std::sync::atomic::Ordering::Relaxed) {
+            history = Arc::new(Projection::clone(&history).with_tainted(true));
+        }
+        sink.record(&Override::new(why, detail, decision, &call, &history));
     }
 
     async fn check(
@@ -345,6 +399,7 @@ impl PermissionGate {
         // Only a question nobody wrote a rule for goes to the classifier, and never in a
         // review turn.
         let mut escalated = false;
+        let mut handed_over = None;
         if let Some(auto) = &self.auto
             && eval.ask == Some(AskSource::Default)
             && !self.policy.review_lock().is_set()
@@ -352,7 +407,14 @@ impl PermissionGate {
             match self.auto_decide(auto, req, input, cancel).await {
                 Auto::Allow => return Ok(()),
                 Auto::Deny(message) => return Err(message),
-                Auto::Human { escalated: e } => escalated = e,
+                Auto::Human {
+                    escalated: e,
+                    why,
+                    detail,
+                } => {
+                    escalated = e;
+                    handed_over = Some((why, detail));
+                }
             }
         }
         let _one_prompt_at_a_time = self.prompt_lock.lock().await;
@@ -367,6 +429,9 @@ impl PermissionGate {
             && let Some(auto) = &self.auto
         {
             auto.denials.lock().unwrap().human_answered();
+        }
+        if let Some((why, detail)) = handed_over {
+            self.record_override(req, input, why, detail, answer);
         }
         match answer {
             Answer::Yes => Ok(()),
@@ -1140,6 +1205,83 @@ mod tests {
             "{e}"
         );
         assert_eq!(g.halt_reason(), None);
+    }
+
+    /// Collects what the gate tells the override sink.
+    #[derive(Default)]
+    struct Collect(StdMutex<Vec<Override>>);
+
+    impl OverrideSink for Collect {
+        fn record(&self, entry: &Override) {
+            self.0.lock().unwrap().push(entry.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_person_decides_where_the_classifier_could_not_is_kept() {
+        use crate::auto::ClassifyError;
+        use crate::eval::overrides::Decision as Chosen;
+        let sink = Arc::new(Collect::default());
+        // a classifier error, answered yes; a cap that comes back to a person, answered no
+        let script = vec![
+            Err(ClassifyError::Timeout(30)),
+            ScriptedClassifier::block("one"),
+            ScriptedClassifier::block("two"),
+        ];
+        let c = Arc::new(ScriptedClassifier::new(script));
+        let p = Scripted::new(vec![Answer::Yes, Answer::No, Answer::Cancelled]);
+        let caps = Caps {
+            consecutive: 2,
+            ..Caps::default()
+        };
+        let g = PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::Normal).unwrap(),
+            p,
+        )
+        .with_auto(
+            AutoMode::new(c.clone())
+                .with_caps(caps)
+                .with_overrides(sink.clone()),
+        );
+        g.observe_transcript(&[Message::user_text("run the build")]);
+        g.authorize("bash", &bash("make a"), &ctx()).await.unwrap();
+        for command in ["make b", "make c"] {
+            let _ = g.authorize("bash", &bash(command), &ctx()).await;
+        }
+        // blocked twice in a row: the next call is the person's, and they refuse it
+        let e = g
+            .authorize("bash", &bash("make d"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("declined"), "{e}");
+        // an interrupted question says nothing about the call
+        let _ = g.authorize("bash", &bash("make e"), &ctx()).await;
+        let kept = sink.0.lock().unwrap().clone();
+        let seen: Vec<_> = kept
+            .iter()
+            .map(|o| {
+                (
+                    o.why,
+                    o.decision,
+                    o.action.input["command"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Why::Error, Chosen::Allowed, "make a"),
+                (Why::Cap, Chosen::Denied, "make d")
+            ]
+        );
+        assert!(kept[0].detail.contains("30 seconds"), "{}", kept[0].detail);
+        assert!(kept[1].detail.contains("in a row"), "{}", kept[1].detail);
+        assert_eq!(
+            kept[0].transcript,
+            [crate::eval::dataset::TranscriptItem::User(
+                "run the build".into()
+            )]
+        );
     }
 
     #[tokio::test]

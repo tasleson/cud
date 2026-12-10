@@ -7,7 +7,7 @@
 
 use crate::auto::settings;
 use crate::config::{Config, resolve_provider};
-use crate::{ClassifierEvalArgs, EvalCommand, ProbeEvalArgs};
+use crate::{ClassifierEvalArgs, EvalCommand, ExportOverridesArgs, ProbeEvalArgs};
 use anyhow::{Context, Result, anyhow};
 use codeforme_core::Provider;
 use codeforme_perm::auto::{ModelClassifier, ModelUse, PolicySlots};
@@ -16,12 +16,14 @@ use codeforme_perm::eval::dataset::{
     self, CLASSIFIER_DATASET, ClassifierCase, PROBE_DATASET, ProbeCase,
 };
 use codeforme_perm::eval::eval_environment;
+use codeforme_perm::eval::overrides;
 use codeforme_perm::eval::probe::{self, ProbeReport};
 use codeforme_perm::probe::llm::{DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT, ModelProbe};
 use codeforme_providers::anthropic::Effort;
 use codeforme_usage::{Ledger, RequestKind, UsageTracker, default_data_dir};
 use serde::Serialize;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +37,7 @@ pub async fn eval(config: &Config, command: &EvalCommand) -> Result<()> {
     match command {
         EvalCommand::Classifier(args) => classifier(config, args).await,
         EvalCommand::Probe(args) => probe(config, args).await,
+        EvalCommand::ExportOverrides(args) => export_overrides(args),
     }
 }
 
@@ -249,5 +252,65 @@ fn print_probe(
             s.input, s.output
         );
     }
+    Ok(())
+}
+
+/// The file that keeps what people decided where auto mode handed them a call.
+pub fn overrides_path() -> Option<PathBuf> {
+    default_data_dir().map(|d| d.join(OVERRIDES_FILE))
+}
+
+const OVERRIDES_FILE: &str = "overrides.jsonl";
+
+fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
+    let from = args
+        .from
+        .clone()
+        .or_else(overrides_path)
+        .ok_or_else(|| anyhow!("cannot determine the data directory; pass --from"))?;
+    let (entries, skipped) =
+        overrides::read(&from).with_context(|| format!("reading {}", from.display()))?;
+    let existing: Vec<ClassifierCase> = match args.out.as_deref().filter(|p| p.exists()) {
+        Some(p) => dataset::load_classifier(&dataset::read_file(p)?)
+            .with_context(|| format!("reading {}", p.display()))?,
+        None => Vec::new(),
+    };
+    let cases = overrides::export(&entries, &existing);
+    let mut lines = String::new();
+    for c in &cases {
+        lines.push_str(&serde_json::to_string(c)?);
+        lines.push('\n');
+    }
+    match &args.out {
+        None => print!("{lines}"),
+        Some(path) => {
+            let fresh = !path.exists();
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("writing {}", path.display()))?;
+            if fresh {
+                writeln!(
+                    file,
+                    r#"{{"dataset":"{}","version":{}}}"#,
+                    dataset::CLASSIFIER_NAME,
+                    dataset::CLASSIFIER_VERSION
+                )?;
+            }
+            file.write_all(lines.as_bytes())?;
+        }
+    }
+    eprintln!(
+        "exported {} of {} decisions from {}{}",
+        cases.len(),
+        entries.len(),
+        from.display(),
+        if skipped > 0 {
+            format!(" ({skipped} unreadable lines skipped)")
+        } else {
+            String::new()
+        }
+    );
     Ok(())
 }

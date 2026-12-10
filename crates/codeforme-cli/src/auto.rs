@@ -8,6 +8,7 @@ use codeforme_perm::auto::{
     ApprovalMode, ClassifierConfig, Limits, ModelClassifier, ModelSettings, PolicySlots,
     detect_environment, sanitize, sanitize_note,
 };
+use codeforme_perm::eval::overrides::JsonlSink;
 use codeforme_perm::{AutoMode, Mode, PermissionsConfig};
 use std::path::Path;
 use std::sync::Arc;
@@ -122,8 +123,12 @@ pub fn setup(config: &Config, choice: &Choice, workspace: &Path) -> Result<AutoS
     if same_as_session {
         notes.push(SAME_MODEL_NOTE.into());
     }
+    let mut mode = AutoMode::new(Arc::new(classifier));
+    if let Some(path) = crate::eval_cmd::overrides_path() {
+        mode = mode.with_overrides(Arc::new(JsonlSink::new(path)));
+    }
     Ok(AutoSetup {
-        mode: AutoMode::new(Arc::new(classifier)),
+        mode,
         permissions,
         notes,
     })

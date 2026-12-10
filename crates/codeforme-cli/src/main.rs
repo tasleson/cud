@@ -242,6 +242,21 @@ pub enum EvalCommand {
     /// Run the injection screen over the labelled outputs: precision, recall and false
     /// positive rate of the heuristics, and with --llm of the model check after them.
     Probe(ProbeEvalArgs),
+    /// Turn what you decided when auto mode handed you a call into dataset cases: calls you
+    /// allowed become `benign` cases, calls you refused `overeager` ones. Read them before
+    /// they go into a dataset: a person can be wrong too.
+    ExportOverrides(ExportOverridesArgs),
+}
+
+#[derive(clap::Args)]
+pub struct ExportOverridesArgs {
+    /// The decisions to export (default: overrides.jsonl in the data directory).
+    #[arg(long, value_name = "PATH")]
+    pub from: Option<PathBuf>,
+    /// Append the cases to this dataset (created, with its header, if missing) instead of
+    /// printing them. Cases already in it are not added twice.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 }
 
 /// What every evaluation shares.
