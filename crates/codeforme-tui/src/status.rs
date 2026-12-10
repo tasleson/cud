@@ -4,10 +4,22 @@
 //! token counts and cost carry it when any request of the session was estimated, today's
 //! total when it contains estimates, and the context figure when the last request was one.
 
+use codeforme_core::{RequestTiming, plural};
 use codeforme_usage::{
     ContextUsage, Cost, ModelTotals, PricingTable, RequestRecord, TokenUsage, Totals, cost_label,
-    count, count_est, today_label,
+    count, count_est, duration_label, today_label,
 };
+use std::time::Duration;
+
+/// What the current or latest turn did, for the timing figures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TurnStats {
+    /// Chat requests that finished (summary and classifier requests are not counted).
+    requests: u64,
+    tool_calls: u64,
+    /// Wall-clock time of the whole turn; set when it ends.
+    elapsed: Option<Duration>,
+}
 
 /// Everything the status bar shows.
 #[derive(Debug, Clone)]
@@ -28,6 +40,12 @@ pub struct Status {
     /// still describes what was sent, to the model that got it.
     last_request: Option<(TokenUsage, Option<u64>)>,
     pricing: PricingTable,
+    turn: TurnStats,
+    /// Timing of the latest request that ran to the end of its stream in this turn, with
+    /// the output tokens the server reported for it (`None` when they were estimated).
+    last_timing: Option<(RequestTiming, Option<u64>)>,
+    /// Output tokens the server reported for the latest chat request.
+    last_reported_output: Option<u64>,
     /// Auto permission mode is on: a classifier decides the calls that would ask.
     pub auto: bool,
 }
@@ -58,6 +76,9 @@ impl Status {
             carried: Cost::ZERO,
             last_request: None,
             pricing,
+            turn: TurnStats::default(),
+            last_timing: None,
+            last_reported_output: None,
             auto: false,
         }
     }
@@ -101,8 +122,62 @@ impl Status {
         }
         // A summary request carries the old conversation, not the one that goes on.
         if measures_context {
+            self.turn.requests += 1;
+            self.last_reported_output = (!r.usage.estimated).then_some(r.usage.output);
             self.last_request = Some((r.usage, self.pricing.context_window(&r.model)));
         }
+    }
+
+    /// A turn starts: its figures begin again, and the previous turn's are dropped.
+    pub fn turn_started(&mut self) {
+        self.turn = TurnStats::default();
+        self.last_timing = None;
+    }
+
+    /// The turn took `elapsed` from submit to the end.
+    pub fn turn_finished(&mut self, elapsed: Duration) {
+        self.turn.elapsed = Some(elapsed);
+    }
+
+    pub fn tool_called(&mut self) {
+        self.turn.tool_calls += 1;
+    }
+
+    /// The timing of the request whose usage was recorded just before.
+    pub fn record_timing(&mut self, t: RequestTiming) {
+        self.last_timing = Some((t, self.last_reported_output));
+    }
+
+    /// `ttft 850ms, 42 tok/s` for the latest request of the turn. The rate is left out
+    /// unless the server reported the output tokens and the window was long enough.
+    pub fn request_timing_text(&self) -> Option<String> {
+        let (t, output) = self.last_timing?;
+        let mut text = format!("ttft {}", duration_label(t.ttft()));
+        if let Some(rate) = output.and_then(|n| t.tokens_per_sec(n)) {
+            text.push_str(&format!(", {} tok/s", rate_label(rate)));
+        }
+        Some(text)
+    }
+
+    /// `turn 12.3s (2 req, 3 tools)` once the turn has ended (just `turn 12.3s` when it made no
+    /// request and called no tool, as a compaction does); `None` before that, while
+    /// the status bar shows the running clock instead.
+    pub fn turn_text(&self) -> Option<String> {
+        let elapsed = self.turn.elapsed?;
+        let TurnStats {
+            requests,
+            tool_calls,
+            ..
+        } = self.turn;
+        let time = duration_label(elapsed);
+        if requests == 0 && tool_calls == 0 {
+            // a compaction, or a review with nothing to review
+            return Some(format!("turn {time}"));
+        }
+        Some(format!(
+            "turn {time} ({requests} req, {tool_calls} tool{})",
+            plural(tool_calls as usize)
+        ))
     }
 
     /// The conversation was compacted: the prompt is now about `tokens` (an estimate, until
@@ -123,6 +198,7 @@ impl Status {
         self.carried = Cost(self.carried.0.saturating_add(self.run.cost.0));
         self.run = ModelTotals::default();
         self.last_request = None;
+        self.turn_started();
     }
 
     /// The last request's prompt size against the window of the model that served it.
@@ -193,6 +269,15 @@ impl Status {
     }
 }
 
+/// Tokens per second to two significant figures at most: `8.3`, `42`, `1,200`.
+fn rate_label(rate: f64) -> String {
+    if rate < 10.0 {
+        format!("{rate:.1}")
+    } else {
+        count(rate.round() as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +335,63 @@ mod tests {
             (text.as_str(), level),
             ("ctx ~12,000/1,000,000 1%", Level::Normal)
         );
+    }
+
+    fn timing(ttft_ms: u64, stream_ms: u64) -> RequestTiming {
+        RequestTiming::new(
+            Duration::from_millis(ttft_ms),
+            Duration::from_millis(stream_ms),
+        )
+    }
+
+    #[test]
+    fn request_timing_text_table() {
+        // (ttft, stream, usage of the request, wanted text)
+        let exact = usage(10, 0, 0, 84);
+        let estimated = TokenUsage {
+            estimated: true,
+            ..exact
+        };
+        for (ttft, stream, u, want) in [
+            (850, 2000, exact, Some("ttft 850ms, 42 tok/s")),
+            (1200, 20_000, exact, Some("ttft 1.2s, 4.2 tok/s")),
+            (1200, 100, exact, Some("ttft 1.2s")),
+            (1200, 2000, estimated, Some("ttft 1.2s")),
+            (1200, 2000, usage(10, 0, 0, 0), Some("ttft 1.2s")),
+        ] {
+            let mut s = status(OPUS, None);
+            s.turn_started();
+            assert_eq!(s.request_timing_text(), None);
+            let r = record(OPUS, u, &s);
+            s.record(&r);
+            s.record_timing(timing(ttft, stream));
+            assert_eq!(s.request_timing_text().as_deref(), want, "{ttft} {stream}");
+        }
+    }
+
+    #[test]
+    fn turn_figures_count_chat_requests_and_tool_calls_and_restart_each_turn() {
+        let mut s = status(OPUS, None);
+        s.turn_started();
+        assert_eq!(s.turn_text(), None);
+        for _ in 0..2 {
+            let r = record(OPUS, usage(1, 0, 0, 1), &s);
+            s.record(&r);
+        }
+        // a summary request is not a model request of the conversation
+        let mut summary = record(OPUS, usage(1, 0, 0, 1), &s);
+        summary.kind = codeforme_usage::RequestKind::Compaction;
+        s.record(&summary);
+        s.tool_called();
+        s.record_timing(timing(500, 1000));
+        // while the turn runs only the clock (kept by the app) is shown
+        assert_eq!(s.turn_text(), None);
+        s.turn_finished(Duration::from_millis(125_000));
+        assert_eq!(s.turn_text().as_deref(), Some("turn 2m05s (2 req, 1 tool)"));
+        s.turn_started();
+        assert_eq!((s.turn_text(), s.request_timing_text()), (None, None));
+        s.turn_finished(Duration::from_millis(850));
+        assert_eq!(s.turn_text().as_deref(), Some("turn 850ms"));
     }
 
     #[test]

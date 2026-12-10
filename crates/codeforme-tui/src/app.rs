@@ -449,6 +449,8 @@ pub struct App {
     pub status: Status,
     pub modal: Option<Modal>,
     pub busy: Option<Busy>,
+    /// When the running turn was submitted (the time of the event that did it).
+    turn_started: Option<Instant>,
     /// A summary request is running (compaction), which the status bar says.
     pub compacting: bool,
     pub show_thinking: bool,
@@ -534,6 +536,7 @@ impl App {
             status,
             modal: None,
             busy: None,
+            turn_started: None,
             compacting: false,
             show_thinking: false,
             expand_tools: false,
@@ -556,6 +559,20 @@ impl App {
 
     pub fn is_busy(&self) -> bool {
         self.busy.is_some()
+    }
+
+    /// A turn (or a compaction or review, which run like one) begins.
+    fn begin_turn(&mut self) {
+        self.busy = Some(Busy::default());
+        self.turn_started = Some(self.now);
+        self.status.turn_started();
+    }
+
+    /// How long the running turn has been going, as of the latest event (the spinner's
+    /// tick keeps it moving).
+    pub fn turn_elapsed(&self) -> Option<Duration> {
+        self.busy?;
+        Some(self.now.saturating_duration_since(self.turn_started?))
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
@@ -794,6 +811,10 @@ impl App {
                 Vec::new()
             }
             Event::TurnFinished(result) => {
+                if let Some(start) = self.turn_started.take() {
+                    self.status
+                        .turn_finished(self.now.saturating_duration_since(start));
+                }
                 self.busy = None;
                 self.compacting = false;
                 self.modal = None;
@@ -854,6 +875,7 @@ impl App {
             AgentEvent::Text { text } => self.append_assistant(&text),
             AgentEvent::Thinking { text } => self.append_thinking(&text),
             AgentEvent::ToolCall { id, name, input } => {
+                self.status.tool_called();
                 let entry = self.tool_entry(&id, &name, &input);
                 self.entries.push(Entry::Tool(entry));
             }
@@ -864,7 +886,7 @@ impl App {
                 ..
             } => self.finish_tool(&id, is_error, &content),
             AgentEvent::Request { record } => self.status.record(&record),
-            AgentEvent::Timing(_) => {}
+            AgentEvent::Timing(t) => self.status.record_timing(t),
             AgentEvent::Verdict(v) => {
                 if let Some((level, text)) = verdict_notice(&v) {
                     self.push_notice(level, text);
@@ -1130,14 +1152,14 @@ impl App {
                 // The turn starts like a typed prompt; the loop ends it at once when there
                 // is nothing to review.
                 self.entries.push(Entry::User(text.trim().to_string()));
-                self.busy = Some(Busy::default());
+                self.begin_turn();
                 self.scroll_top = None;
                 vec![Effect::Review { range }]
             }
             Command::Compact(focus) => {
                 // Busy like a turn, so that Ctrl-C cancels the summary request.
                 self.entries.push(Entry::User(text.trim().to_string()));
-                self.busy = Some(Busy::default());
+                self.begin_turn();
                 self.scroll_top = None;
                 vec![Effect::Compact { focus }]
             }
@@ -1181,7 +1203,7 @@ impl App {
         self.recall = None;
         self.scroll_top = None;
         self.entries.push(Entry::User(text.clone()));
-        self.busy = Some(Busy::default());
+        self.begin_turn();
         vec![Effect::SendPrompt(text)]
     }
 

@@ -7,6 +7,7 @@ use crate::app::{
 };
 use crate::markdown::{self, STYLE_DIM, hard_split, wrap_plain};
 use crate::status::Level;
+use codeforme_usage::duration_label;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -374,7 +375,8 @@ fn fit(text: &str, width: usize) -> String {
         .unwrap_or_default()
 }
 
-/// The status bar: busy state, model, context, tokens, cost, today and budget, flowed
+/// The status bar: busy state with the turn's clock, model, context, tokens, cost, today,
+/// budget and the timings of the latest request and turn, flowed
 /// over as many rows as the width needs (at most [`STATUS_MAX_ROWS`]), each padded to
 /// `width`.
 pub fn status_lines(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -382,13 +384,18 @@ pub fn status_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let st = &app.status;
     let mut segments: Vec<(String, Style)> = Vec::new();
     segments.push(match app.busy_label() {
-        Some(label) => (
-            format!(
-                "{} {label}",
-                SPINNER_FRAMES[app.spinner % SPINNER_FRAMES.len()]
-            ),
-            STYLE_BUSY,
-        ),
+        Some(label) => {
+            let clock = app
+                .turn_elapsed()
+                .map_or(String::new(), |d| format!(" {}", duration_label(d)));
+            (
+                format!(
+                    "{} {label}{clock}",
+                    SPINNER_FRAMES[app.spinner % SPINNER_FRAMES.len()]
+                ),
+                STYLE_BUSY,
+            )
+        }
         None => ("ready".into(), STYLE_STATUS),
     });
     segments.push((st.model_text(), STYLE_STATUS));
@@ -411,6 +418,13 @@ pub fn status_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     if let Some(b) = st.budget_text() {
         segments.push((b, STYLE_STATUS));
     }
+    // Last, so that on a narrow terminal the timings are what gives way first.
+    segments.extend(
+        [st.request_timing_text(), st.turn_text()]
+            .into_iter()
+            .flatten()
+            .map(|t| (t, STYLE_STATUS)),
+    );
 
     let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(" ", STYLE_STATUS)]];
     let mut used = 1usize;
@@ -685,7 +699,7 @@ mod tests {
     use super::*;
     use crate::app::{Event, Modal};
     use crate::status::Status;
-    use codeforme_core::AgentEvent;
+    use codeforme_core::{AgentEvent, FinishReason};
     use codeforme_usage::{Cost, PricingTable, RequestRecord, TokenUsage};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1197,6 +1211,75 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert!(screen(&app).contains("thinking\u{2026}"));
+    }
+
+    fn status_text(app: &App, width: u16) -> Vec<String> {
+        status_lines(app, width)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_bar_times_the_turn_and_keeps_the_timings_after_it() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut app = app();
+        app.input.insert_str("go");
+        app.update_at(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            at(0),
+        );
+        // the clock follows the ticks while the turn runs
+        app.update_at(Event::Tick, at(1_200));
+        assert!(status_text(&app, 200)[0].contains("thinking\u{2026} 1.2s"));
+        app.update_at(Event::Tick, at(2_500));
+        assert!(status_text(&app, 200)[0].contains("thinking\u{2026} 2.5s"));
+        app.update_at(
+            request(TokenUsage {
+                input: 10,
+                output: 84,
+                ..Default::default()
+            }),
+            at(2_600),
+        );
+        app.update_at(
+            Event::Agent(AgentEvent::Timing(codeforme_core::RequestTiming::new(
+                Duration::from_millis(850),
+                Duration::from_millis(2_000),
+            ))),
+            at(2_600),
+        );
+        app.update_at(
+            Event::Agent(AgentEvent::ToolCall {
+                id: "t1".into(),
+                name: "read_file".into(),
+                input: json!({"path": "a"}),
+            }),
+            at(2_700),
+        );
+        let running = status_text(&app, 200).join(" ");
+        assert!(running.contains("ttft 850ms, 42 tok/s"), "{running}");
+        assert!(!running.contains("turn 1"), "{running}");
+        app.update_at(Event::TurnFinished(Ok(FinishReason::EndTurn)), at(3_400));
+        let done = status_text(&app, 200).join(" ");
+        assert!(done.starts_with(" ready"), "{done}");
+        assert!(
+            done.contains("ttft 850ms, 42 tok/s \u{2502} turn 3.4s (1 req, 1 tool)"),
+            "{done}"
+        );
+        // a narrow terminal drops the timings (the last segments) first, never the rest
+        let narrow = status_text(&app, 40);
+        assert!(narrow.len() <= STATUS_MAX_ROWS, "{narrow:?}");
+        assert!(narrow[0].starts_with(" ready"), "{narrow:?}");
     }
 
     #[test]

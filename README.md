@@ -728,7 +728,21 @@ its result, with a colored diff for edits), a multi-line input, and a status bar
   in the config file. After a compaction it shows the estimated new size (with a `~`)
   until the next request reports the real one;
 - the budget remaining when `--budget` is set (see "Budget"), and a spinner with what
-  the agent is doing.
+  the agent is doing and a clock for how long the turn has been running;
+- timings, last in the bar so a narrow terminal drops them first. `ttft 850ms, 42 tok/s`
+  describes the latest request that streamed to its end in the turn: time to first token
+  is measured from just before the request is sent to the first text, thinking or
+  tool-call event (a usage snapshot does not count; a retry after a 429 or 5xx, with its
+  backoff wait, happens inside the request and is part of it), and the rate is the output tokens
+  the server reported divided by the time from that first token to the end of the
+  stream. The rate is left out when the output count was estimated, or the stream was
+  under 250 ms, and it counts reasoning tokens, so a server that reasons without
+  streaming it overstates the rate. After the turn, `turn 12.3s (2 req, 3 tools)` gives
+  its wall-clock time from submit to the end (a permission question waited on is part of
+  it), the model requests it made and its tool calls (just the time for a turn with neither,
+  such as a compaction). Cancelled or failed requests have
+  no `ttft`. `run --verbose` prints a `[timing]` line per request, and `run --json` has a
+  `timing` event with `ttft_ms` and `stream_ms`.
 
 Keys:
 
