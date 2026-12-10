@@ -171,7 +171,7 @@ their permission bits, so `100600` is `0600`).
 
 Each tool call is checked before it runs. Order: hard denies, `--read-only`,
 configured `deny` rules, session grants ("always"), the other configured rules
-(first match wins), the tool default, and finally `--yes`. A `deny` rule therefore
+(first match wins), containment (below), the tool default, and finally `--yes`. A `deny` rule therefore
 beats every allow, including an "always" you answered earlier. Read-only tools
 (`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
 `outline`, `find_symbol`, `find_risky_code`, `find_todos`, `spell_check`,
@@ -192,6 +192,24 @@ until a rule (`tool = "audit_dependencies"`, `action = "allow"`) or an "always" 
 says otherwise. An "always" answer for `audit_dependencies` covers every later call, including `refresh = true`, which forces a download. The prompt names what is fetched and from where and that an unpacked copy is written to the user cache directory, and `--read-only`
 leaves them available since they change nothing in the workspace.
 
+Containment lets the sandbox stand in for a question. It applies when the shell sandbox is
+the namespace backend and the agent process itself is confined (see "Confining the agent
+itself"), and only to a call that matched no rule, so `deny` and `ask` rules, hard denies,
+`--read-only` and review turns decide first. Then `bash`, `lint` and the `lsp_*` tools are
+allowed without a prompt, compound commands included, provided the sandbox gives the command
+no network (`sandbox_network = false`), no `sandbox_write_paths` and no writable `.git`
+(`sandbox_git_writable`): whatever such a command does stays inside the workspace, which
+the namespace sandbox keeps from reaching anything else. `edit`, `multi_edit`, `write` and
+`apply_patch` on files inside the workspace are allowed too, since the checkpoints can undo them
+(shell changes cannot be undone, so the shell needs the stricter condition). With the network on, which is
+the default, shell commands still ask. Landlock and `sandbox = "off"` never qualify, and neither
+does an agent that is not confined, and the network tools (`audit_dependencies`,
+`web_fetch`, `web_search`) always ask. Inside a review turn nothing changes: `lint` and the
+`lsp_*` tools keep the handling described below. `default = "deny"` is still honoured. Set
+`permissions.trust_containment = false` to ask as if there were no sandbox. Each prompt names
+the sandbox the call would run under, and `run --verbose` prints a `[sandbox]` line for every
+call that was allowed this way (it is also logged at debug level).
+
 The web tools put one more thing in front of a rule: for `web_fetch` the URL's host (lower
 case, without user, port or trailing dot) is the call's "path", so a rule can name a site
 (see "Web research" for the examples). The prompt shows the whole URL, since that is what
@@ -201,6 +219,7 @@ leaves the machine. An "always" answer for `web_fetch` covers that host only; fo
 ```toml
 [permissions]
 default = "ask"                 # allow | ask | deny, for non-read-only tools
+trust_containment = true        # false: ask even where the sandbox makes a call low-risk
 
 [[permissions.rules]]
 tool = "bash"
@@ -1273,10 +1292,18 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      Linux 6.12 and later; the file rules of Landlock are not applied to the agent (they
      would forbid the nested sandbox); `usage`, `sessions` and `undo` are not confined; and
      a file in `/tmp` that is passed to codeforme is not seen by the agent.
-   - Not started: the permission engine using the containment. With it active, shell
-     commands with no network and no writes outside the workspace could become low-risk
-     and need not prompt, while prompts concentrate on what still escapes (network access,
-     `sandbox_write_paths`, git history changes). Prompts do not yet state the backend.
+   - Completed: the permission engine uses the containment (see Permissions). With the
+     namespace backend and a confined agent, shell commands, `lint` and the language servers
+     with no network, no `sandbox_write_paths` and a read-only `.git` are allowed without a
+     prompt, and so are in-workspace edits, unless a rule, a review turn or
+     `permissions.trust_containment = false` says otherwise. Prompts state the sandbox, and
+     `run --verbose` lists what was let through. Known limits: the decision looks at the
+     settings of the sandbox, not at the command, so a command that deletes workspace files
+     that are not in git is let through (only the hard-deny list stops the worst of them);
+     the network tools and everything that still asks are left to the user.
+   - Not started: prompts for what still escapes the containment (network access,
+     `sandbox_write_paths`, git history changes) could be narrowed further, for example by
+     a classifier that judges them.
    - Not started: a rootless container backend (podman with an OCI image) for projects
      whose toolchain should not come from the host; a plain `chroot` needs root and is easy
      to escape, so it is not a goal.
