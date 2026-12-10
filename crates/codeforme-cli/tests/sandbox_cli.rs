@@ -1276,3 +1276,45 @@ fn the_resolver_socket_is_not_exposed_when_the_network_is_off() {
     let results = on.tool_results();
     assert!(results.contains("resolve-visible\n"), "network: {results}");
 }
+
+/// Other host daemons that answer name lookups over a socket are hidden with the network off
+/// (and only then: with it on they are what makes lookups work).
+#[test]
+fn name_service_daemons_are_hidden_when_the_network_is_off() {
+    require_namespaces!();
+    let present: Vec<&str> = ["/run/nscd", "/run/avahi-daemon", "/var/lib/sss/pipes"]
+        .into_iter()
+        .filter(|p| {
+            std::fs::read_dir(p)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
+        })
+        .collect();
+    if present.is_empty() {
+        eprintln!("SKIP: this host runs none of nscd, avahi or sssd");
+        return;
+    }
+    let script = present
+        .iter()
+        .map(|p| format!("echo \"{p} $(ls -A {p} 2>/dev/null | wc -l)\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let off = Rig::new("sandbox_network = false\n");
+    off.run(&[(&script, None)], &[]);
+    let results = off.tool_results();
+    for p in &present {
+        assert!(
+            results.contains(&format!("{p} 0\n")),
+            "{p} hidden: {results}"
+        );
+    }
+    let on = Rig::new("");
+    on.run(&[(&script, None)], &[]);
+    let results = on.tool_results();
+    for p in &present {
+        assert!(
+            !results.contains(&format!("{p} 0\n")),
+            "{p} visible: {results}"
+        );
+    }
+}

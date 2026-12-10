@@ -588,9 +588,9 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   systemd machine. The system bus is hidden because polkit, systemd and NetworkManager are
   all reached through it, and name resolution does not use it. With `sandbox_network = false`
   `/run/systemd/resolve` is hidden too, because its socket would still answer DNS queries
-  for the host: "no network" then means no lookups either, and the permission engine relies
-  on that. `/run/systemd/userdb` is
-  hidden with the rest, so users that only systemd knows (systemd-homed, `DynamicUser=`
+  for the host, and so are nscd's, avahi's and sssd's sockets: "no network" then means no
+  lookups either, and the permission engine relies on that. `/run/systemd/userdb` is hidden
+  with the rest, so users that only systemd knows (systemd-homed, `DynamicUser=`
   accounts) are not found by name lookups inside the sandbox; users from the usual files
   and from services reached over the network are. A path that is needed stays visible when
   `sandbox_expose_paths` lists it, for example
@@ -698,12 +698,13 @@ visible secret directories and, if chosen, of the network; it is not a complete 
   POSIX queues. The same goes for the agent, which also keeps the host's network
   (services on the host's loopback, such as a database).
 - Unix sockets: those under the hidden paths and the paths you expose are the only ones
-  dealt with. Every other pathname socket on the read-only host stays connectable, for
-  example `/run/systemd/journal/socket`, the resolver's, `/run/pcscd` (smart cards),
-  `/run/cups`, `/run/avahi-daemon`, `/run/abrt`, `/run/nscd`, the system's
-  `ssh-unix-local` socket, a socket in your home or in a project directory, and anything you
-  put in `sandbox_expose_paths`. Add any of those to `sandbox_hide_paths` if you do not want
-  the command to reach it. Abstract sockets of the host (the X11 and D-Bus ones) are
+  dealt with. `sandbox_network = false` removes the network namespace, host DNS (the
+  resolver's socket) and the known name-service daemons (`/run/nscd`, `/run/avahi-daemon`,
+  sssd's `/var/lib/sss/pipes`), but every other pathname socket on the read-only host
+  stays connectable, for example `/run/systemd/journal/socket`, `/run/pcscd` (smart
+  cards), `/run/cups`, `/run/abrt`, the system's `ssh-unix-local` socket, a socket in your home or in a project directory, and anything you
+  put in `sandbox_expose_paths`. That is why `sandbox_hide_paths` exists: add any of those
+  to it if you do not want the command to reach it. Abstract sockets of the host (the X11 and D-Bus ones) are
   reachable on a kernel without Landlock ABI 6 (before Linux 6.12) unless
   `sandbox_network = false`, which gives the command an empty network namespace with none of
   them. The private `/tmp` hides `/tmp/.X11-unix`.

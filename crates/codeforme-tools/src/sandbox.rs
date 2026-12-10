@@ -187,7 +187,14 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         .filter(|p| config.network || !is_resolver_runtime(p))
         .cloned()
         .collect();
-    let (hide_paths, expose_paths) = resolve_hide_and_expose(&config.hide_paths, &expose);
+    // The same goes for the other host daemons that resolve names for their clients over a
+    // pathname socket: nscd (hosts cache), avahi (mDNS) and sssd's pipes. With the network
+    // on they are what makes lookups work, so they are hidden only without it.
+    let mut hide = config.hide_paths.clone();
+    if !config.network {
+        hide.extend(NO_NETWORK_HIDDEN.iter().map(PathBuf::from));
+    }
+    let (hide_paths, expose_paths) = resolve_hide_and_expose(&hide, &expose);
     Ok(NamespacePlan {
         helper: helper.clone(),
         write_paths: config.extra_write_paths.clone(),
@@ -205,6 +212,10 @@ pub const RESOLVER_RUNTIME_DIR: &str = "/run/systemd/resolve";
 fn is_resolver_runtime(path: &Path) -> bool {
     path.starts_with(RESOLVER_RUNTIME_DIR)
 }
+
+/// Sockets of host daemons that answer name lookups, hidden while the network is off so
+/// that "no network" also means no way to send data out in a query.
+pub const NO_NETWORK_HIDDEN: &[&str] = &["/run/nscd", "/run/avahi-daemon", "/var/lib/sss/pipes"];
 
 /// The refusal for a pinned backend that no longer works.
 fn pinned_refusal(why: &str) -> String {
