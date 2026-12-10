@@ -8,14 +8,17 @@ use crate::setup::{Requested, Resume, SessionOptions, prepare};
 use crate::wiring::TtyPrompter;
 use crate::{AgentArgs, RunArgs};
 use anyhow::Result;
-use codeforme_core::{AgentEvent, CancellationToken, FinishReason, VerdictOutcome, clip, plural};
+use codeforme_core::{
+    AgentEvent, CancellationToken, FinishReason, RequestTiming, VerdictOutcome, clip, plural,
+};
 use codeforme_perm::{LintAccess, Mode, Prompter, UnavailablePrompter};
-use codeforme_usage::{Cost, count};
+use codeforme_usage::{Cost, count, duration_label};
 use serde_json::json;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 pub const EXIT_NOT_FINISHED: u8 = 2;
 /// Conventional exit status for termination by SIGINT.
@@ -175,6 +178,8 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
     let mut wrote_text = false;
     let mut in_thinking = false;
     let mut written = String::new();
+    // output tokens the server reported for the latest chat request (not an estimate)
+    let mut reported_output = None;
     let mut on_event = |event: AgentEvent| {
         if let AgentEvent::Text { text } = &event {
             written.push_str(text);
@@ -216,6 +221,17 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
                 } else {
                     eprintln!("[tool] {name}");
                 }
+            }
+            AgentEvent::Request { record } => {
+                reported_output = (record.kind.is_chat() && !record.usage.estimated)
+                    .then_some(record.usage.output);
+            }
+            AgentEvent::Timing(t) if verbose => {
+                if wrote_text {
+                    println!();
+                    wrote_text = false;
+                }
+                eprintln!("{}", timing_line(&t, reported_output));
             }
             AgentEvent::Compacted {
                 tokens_before,
@@ -345,4 +361,36 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         code,
         text: written,
     })
+}
+
+/// `[timing] first token 850ms, streamed 4.2s, 42 tok/s`
+fn timing_line(t: &RequestTiming, reported_output: Option<u64>) -> String {
+    let mut line = format!(
+        "[timing] first token {}, streamed {}",
+        duration_label(t.ttft()),
+        duration_label(Duration::from_millis(t.stream_ms))
+    );
+    if let Some(rate) = reported_output.and_then(|n| t.tokens_per_sec(n)) {
+        line.push_str(&format!(", {rate:.0} tok/s"));
+    }
+    line
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn timing_line_shows_the_rate_only_for_reported_output() {
+        let t = RequestTiming::new(Duration::from_millis(850), Duration::from_millis(4000));
+        for (output, want) in [
+            (
+                Some(168),
+                "[timing] first token 850ms, streamed 4.0s, 42 tok/s",
+            ),
+            (None, "[timing] first token 850ms, streamed 4.0s"),
+        ] {
+            assert_eq!(timing_line(&t, output), want);
+        }
+    }
 }

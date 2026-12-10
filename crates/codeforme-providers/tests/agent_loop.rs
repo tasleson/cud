@@ -1642,3 +1642,77 @@ async fn a_screening_cut_short_by_cancellation_is_still_billed() {
         "{events:?}"
     );
 }
+
+#[tokio::test]
+async fn every_completed_request_reports_its_timing_after_its_usage() {
+    let provider = Arc::new(MockProvider::new(vec![
+        MockProvider::tool_turn(&[("t1", "echo", r#"{"text":"a"}"#)], usage(5)),
+        MockProvider::text_turn("done", usage(7)),
+    ]));
+    let mut a = agent(provider, None, 10);
+    let (_, _, events) = run(&mut a, "go").await;
+    let order: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Request { .. } => Some("request"),
+            AgentEvent::Timing(_) => Some("timing"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["request", "timing", "request", "timing"]);
+}
+
+fn timing_count(events: &[AgentEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Timing(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn a_cancelled_request_reports_no_timing() {
+    let provider =
+        Arc::new(MockProvider::new(vec![vec![StreamEvent::TextDelta("partial".into())]]).hanging());
+    let token = CancellationToken::new();
+    let mut a = agent(provider, None, 10).with_cancel(token.clone());
+    let mut messages = vec![Message::user_text("go")];
+    let mut events = Vec::new();
+    tokio::spawn({
+        let token = token.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            token.cancel();
+        }
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        a.run(&mut messages, &mut |e| events.push(e)),
+    )
+    .await
+    .expect("cancellation did not stop the run")
+    .unwrap();
+    assert_eq!(outcome.finish, FinishReason::Cancelled);
+    // the request was still accounted for, just not timed
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Request { .. }))
+    );
+    assert_eq!(timing_count(&events), 0);
+}
+
+#[tokio::test]
+async fn failed_requests_report_no_timing() {
+    // a stream that ends without a stop reason, and a provider that fails to start one
+    for script in [
+        vec![vec![StreamEvent::TextDelta("cut off".into())]],
+        Vec::new(),
+    ] {
+        let mut a = agent(Arc::new(MockProvider::new(script)), None, 10);
+        let mut messages = vec![Message::user_text("go")];
+        let mut events = Vec::new();
+        let result = a.run(&mut messages, &mut |e| events.push(e)).await;
+        assert!(result.is_err());
+        assert_eq!(timing_count(&events), 0, "{events:?}");
+    }
+}

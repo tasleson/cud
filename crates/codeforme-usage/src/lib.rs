@@ -12,7 +12,7 @@ mod tracker;
 
 pub use context::{CONTEXT_WARN_PCT, ContextUsage};
 pub use cost::{Cost, TokenUsage};
-pub use format::{cost_label, count, count_est, today_label};
+pub use format::{cost_label, count, count_est, duration_label, today_label};
 pub use ledger::{Ledger, LedgerEntry, LedgerError, Totals, default_data_dir, today};
 pub use pricing::{ModelPrice, PricingError, PricingTable};
 pub use tracker::{ModelTotals, RequestKind, RequestRecord, UsageTracker};

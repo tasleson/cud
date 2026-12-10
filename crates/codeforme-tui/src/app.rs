@@ -864,6 +864,7 @@ impl App {
                 ..
             } => self.finish_tool(&id, is_error, &content),
             AgentEvent::Request { record } => self.status.record(&record),
+            AgentEvent::Timing(_) => {}
             AgentEvent::Verdict(v) => {
                 if let Some((level, text)) = verdict_notice(&v) {
                     self.push_notice(level, text);

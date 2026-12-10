@@ -2,6 +2,7 @@
 
 use crate::cost::Cost;
 use crate::ledger::Totals;
+use std::time::Duration;
 
 /// Shown in place of a today figure that cannot be priced but contains estimates.
 const TODAY_UNKNOWN_ESTIMATED: &str = "unknown (includes estimates)";
@@ -17,6 +18,25 @@ pub fn count(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// A duration for people: `850ms`, `1.2s`, `2m05s`, `1h02m`.
+pub fn duration_label(d: Duration) -> String {
+    let ms = d.as_millis();
+    // 59.95s and up would round to "60.0s", so it switches to minutes there
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    if ms < 59_950 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    let secs = (ms + 500) / 1000;
+    let (mins, secs) = (secs / 60, secs % 60);
+    if mins < 60 {
+        format!("{mins}m{secs:02}s")
+    } else {
+        format!("{}h{:02}m", mins / 60, mins % 60)
+    }
 }
 
 /// `count` with a `~` prefix for estimated figures.
@@ -59,6 +79,24 @@ mod tests {
             assert_eq!(count(n), want);
         }
         assert_eq!(count_est(1500, true), "~1,500");
+    }
+
+    #[test]
+    fn duration_label_table() {
+        for (ms, want) in [
+            (0, "0ms"),
+            (850, "850ms"),
+            (999, "999ms"),
+            (1000, "1.0s"),
+            (1234, "1.2s"),
+            (59_949, "59.9s"),
+            (59_950, "1m00s"),
+            (125_000, "2m05s"),
+            (3_599_000, "59m59s"),
+            (3_720_000, "1h02m"),
+        ] {
+            assert_eq!(duration_label(Duration::from_millis(ms)), want, "{ms}");
+        }
     }
 
     #[test]

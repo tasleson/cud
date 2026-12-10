@@ -17,6 +17,7 @@ use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Heuristic for estimates when the server reports no usage: about 4 characters per
@@ -101,6 +102,10 @@ pub enum AgentEvent {
     Request {
         record: RequestRecord,
     },
+    /// How long a model request that ran to the end of its stream took. Sent after the
+    /// request's [`AgentEvent::Request`]; not sent for a cancelled or failed request, or
+    /// one that streamed no content.
+    Timing(RequestTiming),
     /// The auto-mode classifier decided about a call (see `permissions.mode`).
     Verdict(VerdictReport),
     /// A tool result looked like a prompt injection and got a notice appended (see
@@ -129,6 +134,45 @@ pub enum AgentEvent {
     CompactionFailed {
         error: String,
     },
+}
+
+/// Output rates over a shorter window than this are noise (one chunk can hold many tokens).
+const MIN_RATE_WINDOW_MS: u64 = 250;
+
+/// Wall-clock timing of one streamed model request, measured with a monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RequestTiming {
+    /// Time to first token: from just before the request was sent to the first streamed
+    /// content event (text, thinking or the start of a tool call). Usage snapshots and
+    /// signatures do not count, since a server may send those before generating anything.
+    pub ttft_ms: u64,
+    /// From the first content event to the end of the stream.
+    pub stream_ms: u64,
+}
+
+impl RequestTiming {
+    pub fn new(ttft: Duration, stream: Duration) -> RequestTiming {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        RequestTiming {
+            ttft_ms: ms(ttft),
+            stream_ms: ms(stream),
+        }
+    }
+
+    pub fn ttft(&self) -> Duration {
+        Duration::from_millis(self.ttft_ms)
+    }
+
+    /// Output tokens per second over the streaming window, given the output tokens the
+    /// server reported for the request. `None` when the window is too short to mean
+    /// anything. It counts every output token (reasoning included), so a server that
+    /// thinks before it streams, without showing it, overstates the rate.
+    pub fn tokens_per_sec(&self, output_tokens: u64) -> Option<f64> {
+        if self.stream_ms < MIN_RATE_WINDOW_MS || output_tokens == 0 {
+            return None;
+        }
+        Some(output_tokens as f64 * 1000.0 / self.stream_ms as f64)
+    }
 }
 
 /// Why the loop stopped.
@@ -383,6 +427,7 @@ impl Agent {
                 finish: FinishReason::Cancelled,
                 iterations,
             };
+            let sent_at = Instant::now();
             let mut stream = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
@@ -395,6 +440,7 @@ impl Agent {
             };
             let mut asm = Assembler::new();
             let mut stream_err = None;
+            let mut first_content: Option<Instant> = None;
             loop {
                 let next = tokio::select! {
                     biased;
@@ -417,6 +463,17 @@ impl Agent {
                 let Some(ev) = next else { break };
                 match ev {
                     Ok(ev) => {
+                        if first_content.is_none()
+                            && matches!(
+                                ev,
+                                StreamEvent::TextDelta(_)
+                                    | StreamEvent::ThinkingDelta(_)
+                                    | StreamEvent::RedactedThinking(_)
+                                    | StreamEvent::ToolUseStart { .. }
+                            )
+                        {
+                            first_content = Some(Instant::now());
+                        }
                         match &ev {
                             StreamEvent::TextDelta(t) => {
                                 on_event(AgentEvent::Text { text: t.clone() })
@@ -434,6 +491,7 @@ impl Agent {
                     }
                 }
             }
+            let stream_ended = Instant::now();
             if let Some(e) = stream_err {
                 // Tokens were still spent; account for them before failing.
                 self.record_settled(&asm, &sent, true, on_event);
@@ -456,6 +514,12 @@ impl Agent {
                 false,
                 on_event,
             );
+            if let Some(first) = first_content {
+                on_event(AgentEvent::Timing(RequestTiming::new(
+                    first.saturating_duration_since(sent_at),
+                    stream_ended.saturating_duration_since(first),
+                )));
+            }
 
             let mut message = assembled.message;
             if assembled.stop != StopReason::ToolUse {
@@ -1005,6 +1069,26 @@ impl Ran {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_rate_needs_a_real_window_and_tokens() {
+        let t = |stream_ms| {
+            RequestTiming::new(Duration::from_millis(900), Duration::from_millis(stream_ms))
+        };
+        assert_eq!(t(900).ttft_ms, 900);
+        for (stream_ms, tokens, want) in [
+            (2000, 100, Some(50.0)),
+            (250, 10, Some(40.0)),
+            (249, 10, None),
+            (2000, 0, None),
+        ] {
+            assert_eq!(
+                t(stream_ms).tokens_per_sec(tokens),
+                want,
+                "{stream_ms}ms {tokens}"
+            );
+        }
+    }
 
     #[test]
     fn finish_notice_table() {
