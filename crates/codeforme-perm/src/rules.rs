@@ -3,6 +3,7 @@
 use crate::auto::{ApprovalMode, ClassifierConfig, PolicyConfig};
 use crate::containment::{Containment, FastPath};
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
+use crate::probe::ProbeConfig;
 use crate::request::{Request, ToolClass, is_lsp_tool, is_web_fetch, runs_project_code};
 use crate::shell;
 use codeforme_core::{AllowAllPaths, PathFilter};
@@ -64,6 +65,9 @@ pub struct PermissionsConfig {
     /// `[permissions.policy]`: what the classifier is told to block and to allow.
     #[serde(default)]
     pub policy: PolicyConfig,
+    /// `[permissions.injection_probe]`: screening tool output for prompt injection.
+    #[serde(default)]
+    pub injection_probe: ProbeConfig,
 }
 
 fn default_trust_containment() -> bool {
@@ -79,6 +83,7 @@ impl Default for PermissionsConfig {
             mode: ApprovalMode::default(),
             classifier: ClassifierConfig::default(),
             policy: PolicyConfig::default(),
+            injection_probe: ProbeConfig::default(),
         }
     }
 }

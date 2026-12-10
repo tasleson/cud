@@ -72,6 +72,11 @@ pub fn is_lsp_tool(tool: &str) -> bool {
     LSP_TOOLS.contains(&tool)
 }
 
+/// Whether `tool` returns the text of web pages or search results.
+pub fn is_web_content_tool(tool: &str) -> bool {
+    tool == WEB_FETCH_TOOL || tool == WEB_SEARCH_TOOL
+}
+
 pub fn classify(tool: &str) -> ToolClass {
     if READ_ONLY_TOOLS.contains(&tool) {
         ToolClass::ReadOnly
