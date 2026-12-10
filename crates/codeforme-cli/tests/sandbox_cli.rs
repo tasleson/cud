@@ -1183,3 +1183,72 @@ fn a_linked_own_directory_under_a_hidden_tree_is_seen_at_its_configured_name() {
             .is_some()
     );
 }
+
+/// `run` without `--yes` and with no terminal to ask on, so only what is allowed without a
+/// question goes through. The scripted model runs a command and writes a file.
+fn run_without_yes(rig: &Rig, extra: &[&str]) -> Output {
+    let turns = serde_json::json!([
+        {"tools": [["t0", "bash", r#"{"command":"echo shell > from-shell.txt; ls | wc -l"}"#]]},
+        {"tools": [["t1", "write", r#"{"path":"from-write.txt","content":"hi"}"#]]},
+        {"text": "finished"}
+    ]);
+    let script = rig.home.join("script.json");
+    std::fs::write(&script, turns.to_string()).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args(["run", "-p", "go", "--verbose"])
+        .args(extra)
+        .arg("--mock-script")
+        .arg(&script)
+        .current_dir(&rig.ws)
+        .stdin(Stdio::null());
+    rig.env(&mut cmd);
+    cmd.output().expect("run codeforme")
+}
+
+#[test]
+fn contained_calls_run_without_a_question_and_are_reported_by_verbose() {
+    require_namespaces!();
+    let rig = Rig::new("sandbox_network = false\n");
+    let out = run_without_yes(&rig, &[]);
+    let (stderr, results) = (text(&out.stderr), rig.tool_results());
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("agent: confined"), "{stderr}");
+    assert!(
+        stderr.contains("[sandbox] allowed without asking: bash")
+            && stderr.contains("[sandbox] allowed without asking: write from-write.txt"),
+        "{stderr}"
+    );
+    assert!(!results.contains("permission denied"), "{results}");
+    assert_eq!(
+        std::fs::read_to_string(rig.ws.join("from-write.txt")).unwrap(),
+        "hi"
+    );
+    assert!(rig.ws.join("from-shell.txt").exists());
+}
+
+#[test]
+fn the_shell_still_asks_with_the_network_on_but_edits_do_not() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let out = run_without_yes(&rig, &[]);
+    let (stderr, results) = (text(&out.stderr), rig.tool_results());
+    assert!(
+        results.contains("`bash` needs the user's approval"),
+        "{results}"
+    );
+    assert!(!rig.ws.join("from-shell.txt").exists());
+    assert!(rig.ws.join("from-write.txt").exists(), "{stderr}");
+    assert!(!stderr.contains("allowed without asking: bash"), "{stderr}");
+}
+
+#[test]
+fn trust_containment_false_asks_for_everything() {
+    require_namespaces!();
+    let rig = Rig::new("sandbox_network = false\n[permissions]\ntrust_containment = false\n");
+    let out = run_without_yes(&rig, &[]);
+    let (stderr, results) = (text(&out.stderr), rig.tool_results());
+    assert!(results.contains("needs the user's approval"), "{results}");
+    assert!(!rig.ws.join("from-shell.txt").exists());
+    assert!(!rig.ws.join("from-write.txt").exists());
+    assert!(!stderr.contains("allowed without asking"), "{stderr}");
+}
