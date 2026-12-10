@@ -45,7 +45,7 @@ async fn one_tool_using_turn() {
         eprintln!("skipping: set {ENV_BASE_URL} and {ENV_MODEL}");
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     std::fs::write(
         dir.path().join("fixture.txt"),
         format!("The magic word is {MAGIC}.\n"),
@@ -109,7 +109,7 @@ async fn grep_then_edit_then_undo() {
         eprintln!("skipping: set {ENV_BASE_URL} and {ENV_MODEL}");
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let ws = dir.path().join("ws");
     std::fs::create_dir(&ws).unwrap();
     let original = "fn greeting() -> &'static str {\n    \"hello\"\n}\n";
@@ -201,4 +201,15 @@ async fn grep_then_edit_then_undo() {
         std::fs::read_to_string(ws.join("lib.rs")).unwrap(),
         original
     );
+}
+
+/// A throwaway directory below the target directory and not `/tmp`: the agent's sandbox
+/// replaces `/tmp` by an empty one, so a script or a config file there would not be found.
+fn scratch_dir() -> tempfile::TempDir {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("cfm-")
+        .tempdir_in(base)
+        .unwrap()
 }

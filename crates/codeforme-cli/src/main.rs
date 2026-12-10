@@ -1,5 +1,6 @@
 //! codeforme: an agentic coding CLI.
 
+mod agent_sandbox;
 mod chat;
 mod config;
 #[cfg(feature = "test-support")]
@@ -53,6 +54,10 @@ enum Command {
     Sessions(SessionsArgs),
     /// Restore files to their state before the agent's last turns.
     Undo(UndoArgs),
+    /// Report what this process can see and do (tests only).
+    #[cfg(feature = "test-support")]
+    #[command(hide = true)]
+    AgentProbe(agent_sandbox::ProbeArgs),
 }
 
 #[derive(clap::Args)]
@@ -254,11 +259,16 @@ fn effective_command(command: Option<Command>) -> Result<Command, ExitCode> {
 
 /// The shell sandbox starts a copy of this binary as its helper (see `codeforme-sandbox`).
 /// The helper must be single-threaded when it creates its namespaces, so this check comes
-/// before clap and before the multi-threaded runtime is built.
+/// before clap and before the multi-threaded runtime is built. The same goes for confining
+/// the agent itself, which starts that helper (see `agent_sandbox`).
 fn main() -> ExitCode {
     if let Some(source) = codeforme_sandbox::helper_source(std::env::args_os().skip(1)) {
         let code = codeforme_sandbox::helper_main(source);
         return ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX));
+    }
+    // Also before the runtime: the confined copy is started from a single thread.
+    if let Some(code) = agent_sandbox::confine() {
+        return code;
     }
     run_cli()
 }
@@ -281,6 +291,8 @@ async fn run_cli() -> ExitCode {
             Command::Usage(args) => usage_cmd::usage(&args).map(|()| ExitCode::SUCCESS),
             Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),
             Command::Undo(args) => sessions_cmd::undo(&args).map(|()| ExitCode::SUCCESS),
+            #[cfg(feature = "test-support")]
+            Command::AgentProbe(args) => Ok(agent_sandbox::probe(&args)),
         }
     }
     .await;

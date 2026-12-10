@@ -14,7 +14,7 @@
 //! without them it fails on purpose, so skip it (`--skip live_one_prompt`) for the offline
 //! suite.
 
-use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,7 @@ struct Tui {
     writer: Box<dyn Write + Send>,
     screen: Arc<Mutex<vt100::Parser>>,
     raw: Arc<Mutex<Vec<u8>>>,
+    master: Box<dyn MasterPty + Send>,
 }
 
 impl Tui {
@@ -63,6 +64,7 @@ impl Tui {
         cmd.env("XDG_DATA_HOME", home.join("data"));
         cmd.env("XDG_STATE_HOME", home.join("state"));
         cmd.env("XDG_CONFIG_HOME", home.join("config"));
+        cmd.env("XDG_CACHE_HOME", home.join("cache"));
         let child = pty.slave.spawn_command(cmd).expect("spawn codeforme");
         let mut reader = pty.master.try_clone_reader().expect("pty reader");
         let writer = pty.master.take_writer().expect("pty writer");
@@ -83,14 +85,31 @@ impl Tui {
                 r.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        // keep the master alive for as long as the test runs
-        std::mem::forget(pty.master);
         Tui {
             child,
             writer,
             screen,
             raw,
+            // kept for as long as the test runs, and for resizing
+            master: pty.master,
         }
+    }
+
+    /// Change the size of the terminal, as a user dragging a window corner does: the kernel
+    /// sends SIGWINCH to the foreground process group of the terminal.
+    fn resize(&self, rows: u16, cols: u16) {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize the pty");
+        self.screen.lock().unwrap().screen_mut().set_size(
+            std::num::NonZero::new(rows).unwrap(),
+            std::num::NonZero::new(cols).unwrap(),
+        );
     }
 
     fn contents(&self) -> String {
@@ -144,7 +163,7 @@ fn assert_restored(tui: &Tui, exit: &str) {
 #[test]
 #[ignore = "needs a pty"]
 fn types_a_prompt_gets_a_scripted_answer_and_restores_the_terminal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     let script = dir.path().join("script.json");
@@ -173,7 +192,7 @@ fn types_a_prompt_gets_a_scripted_answer_and_restores_the_terminal() {
 #[test]
 #[ignore = "needs a pty"]
 fn ctrl_c_on_an_empty_prompt_quits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     let script = dir.path().join("script.json");
@@ -216,7 +235,7 @@ fn external_signals_restore_the_terminal() {
         ("INT", "EXIT=130"),
         ("QUIT", "EXIT=131"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch_dir();
         let (mut tui, _ws) = start_with_script(dir.path(), "[]");
         tui.wait_for("ready", Duration::from_secs(20));
         let pid = codeforme_pid(&tui);
@@ -237,7 +256,7 @@ fn external_signals_restore_the_terminal() {
 #[test]
 #[ignore = "needs a pty"]
 fn two_signals_in_a_row_still_restore_the_terminal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, _ws) = start_with_script(dir.path(), "[]");
     tui.wait_for("ready", Duration::from_secs(20));
     let pid = codeforme_pid(&tui);
@@ -255,7 +274,7 @@ fn two_signals_in_a_row_still_restore_the_terminal() {
 #[test]
 #[ignore = "needs a pty"]
 fn a_panicking_turn_keeps_the_screen_and_the_session() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, _ws) = start_with_script(
         dir.path(),
         r#"[{"panic": true}, {"text": "second answer"}]"#,
@@ -305,7 +324,7 @@ fn start_with_script(dir: &Path, script: &str) -> (Tui, std::path::PathBuf) {
 #[test]
 #[ignore = "needs a pty"]
 fn permission_modal_is_answered_with_a_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
     tui.wait_for("ready", Duration::from_secs(20));
     tui.send(b"make a file\r");
@@ -333,7 +352,7 @@ fn permission_modal_is_answered_with_a_key() {
 #[test]
 #[ignore = "needs a pty"]
 fn esc_denies_and_ctrl_c_closes_the_modal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
     tui.wait_for("ready", Duration::from_secs(20));
     tui.send(b"make a file\r");
@@ -348,7 +367,7 @@ fn esc_denies_and_ctrl_c_closes_the_modal() {
     let _ = tui.child.wait();
 
     // Ctrl-C while the question is open cancels the turn and closes the modal
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
     tui.wait_for("ready", Duration::from_secs(20));
     tui.send(b"make a file\r");
@@ -365,7 +384,7 @@ fn esc_denies_and_ctrl_c_closes_the_modal() {
 #[test]
 #[ignore = "needs a pty"]
 fn slash_commands_help_effort_undo_and_clear() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let (mut tui, ws) = start_with_script(dir.path(), WRITE_SCRIPT);
     tui.wait_for("ready", Duration::from_secs(20));
 
@@ -413,11 +432,107 @@ fn slash_commands_help_effort_undo_and_clear() {
     let _ = tui.child.wait();
 }
 
+/// The agent runs inside the sandbox (its log line says so), keeps its terminal, and follows
+/// a resize: the kernel's SIGWINCH reaches it because it stays in the terminal's foreground
+/// group, and the screen is drawn again at the new size.
+#[test]
+#[ignore = "needs a pty"]
+fn the_confined_tui_follows_a_resize() {
+    let helper =
+        codeforme_sandbox::launch::Helper::open(Path::new(env!("CARGO_BIN_EXE_codeforme")))
+            .unwrap();
+    if let Err(why) = codeforme_sandbox::launch::probe(&helper) {
+        eprintln!("SKIP: the namespace sandbox is unavailable here: {why}");
+        return;
+    }
+    let dir = scratch_dir();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let file = dir.path().join("script.json");
+    std::fs::write(&file, r#"[{"text": "all done"}]"#).unwrap();
+    let mut tui = Tui::start(
+        &["-v", "chat", "--mock-script", file.to_str().unwrap()],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    // the number of the last row that shows anything
+    let bottom = |tui: &Tui| {
+        let parser = tui.screen.lock().unwrap();
+        let cols = parser.screen().size().1.get();
+        let rows: Vec<String> = parser.screen().rows(0, cols).collect();
+        rows.iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map_or(0, |r| r as u16 + 1)
+    };
+    assert_eq!(bottom(&tui), ROWS, "{}", tui.contents());
+    tui.resize(ROWS + 10, COLS + 20);
+    let end = Instant::now() + Duration::from_secs(5);
+    while bottom(&tui) != ROWS + 10 {
+        assert!(
+            Instant::now() < end,
+            "the screen was not drawn again at the new size:\n{}",
+            tui.contents()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tui.send(b"hello\r");
+    tui.wait_for("all done", Duration::from_secs(10));
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
+    let log = std::fs::read_to_string(dir.path().join("state/codeforme/tui.log")).unwrap();
+    assert!(
+        log.contains("agent confinement: confined (namespace)"),
+        "{log}"
+    );
+}
+
+/// Ctrl-C on the terminal of `run` reaches the confined agent (the terminal sends it to the
+/// foreground group it is in, and the wrappers around it leave it alone, not passing it on a
+/// second time) and ends the run with the status of SIGINT.
+#[test]
+#[ignore = "needs a pty"]
+fn ctrl_c_ends_a_confined_run() {
+    let dir = scratch_dir();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let file = dir.path().join("script.json");
+    let script = format!(
+        r#"[{{"tools": [["b1", "bash", {}]]}}, {{"text": "all done"}}]"#,
+        serde_json::to_string(
+            &serde_json::json!({ "command": "echo started; sleep 60" }).to_string()
+        )
+        .unwrap()
+    );
+    std::fs::write(&file, script).unwrap();
+    let mut tui = Tui::start(
+        &[
+            "run",
+            "-p",
+            "go",
+            "-y",
+            "--mock-script",
+            file.to_str().unwrap(),
+        ],
+        None,
+        &workspace,
+        dir.path(),
+    );
+    tui.wait_for("[tool] bash", Duration::from_secs(20));
+    std::thread::sleep(Duration::from_millis(500));
+    tui.send(&[0x03]);
+    let screen = tui.wait_for("EXIT=", Duration::from_secs(15));
+    assert!(screen.contains("EXIT=130"), "{screen}");
+    let _ = tui.child.wait();
+}
+
 /// A command that writes to /dev/tty must not draw on the screen of the UI.
 #[test]
 #[ignore = "needs a pty"]
 fn shell_output_to_dev_tty_does_not_reach_the_screen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     let file = dir.path().join("script.json");
@@ -449,7 +564,7 @@ fn shell_output_to_dev_tty_does_not_reach_the_screen() {
 #[test]
 #[ignore = "needs a pty"]
 fn review_cannot_edit_but_the_next_prompt_can() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     gix::init(&workspace).unwrap();
@@ -508,7 +623,7 @@ fn live_one_prompt() {
              CODEFORME_PTY_LIVE_ARGS (the offline suite runs with `--skip live_one_prompt`)"
         );
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     // ARGS is a whitespace separated list of flags, e.g. `--provider lm --model m`
@@ -528,7 +643,7 @@ fn live_one_prompt() {
 #[test]
 #[ignore = "needs a pty"]
 fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     // long answers, so that a summary of the first turn is shorter than the turn
     let pad = "padding ".repeat(60);
     let script = format!(
@@ -584,4 +699,15 @@ fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
     for kept in ["p1", "answer-one", "p4", "THE SUMMARY"] {
         assert!(saved.contains(kept), "{kept}");
     }
+}
+
+/// A throwaway directory below the target directory and not `/tmp`: the agent's sandbox
+/// replaces `/tmp` by an empty one, so a script or a config file there would not be found.
+fn scratch_dir() -> tempfile::TempDir {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("cfm-")
+        .tempdir_in(base)
+        .unwrap()
 }

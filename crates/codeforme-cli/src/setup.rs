@@ -1,6 +1,7 @@
 //! Everything needed to start or resume a conversation: provider and model choice, the
 //! usage tracker, tools and permissions, the saved conversation, and the agent.
 
+use crate::agent_sandbox;
 use crate::config::{Config, resolve_provider};
 use crate::sessions_cmd::sessions_dir;
 use crate::wiring::{WiringOptions, wire};
@@ -434,6 +435,8 @@ impl Prepared {
         })?;
         // a fallback or a refusal is something the user must see, not only the log
         warnings.extend(wiring.sandbox.warning.clone());
+        tracing::info!("agent confinement: {}", agent_sandbox::summary());
+        warnings.extend(agent_sandbox::warnings(config));
         let sink_writer = wiring.conversation.clone();
         let compaction_writer = wiring.conversation.clone();
         let agent = Agent::new(

@@ -100,6 +100,11 @@ pub struct Config {
     /// example `["GH_TOKEN"]` to let `gh` work. `lint` and the language servers never get them.
     #[serde(default)]
     pub sandbox_keep_env: Vec<String>,
+    /// Confine the agent process itself, not only the commands it runs (default true): it is
+    /// started again inside the namespace sandbox, so that the file tools, the web tools and
+    /// the git tools are held to the same view of the host. Follows `sandbox`: only `"auto"`
+    /// and `"namespace"` confine it.
+    pub sandbox_agent: Option<bool>,
     /// `[lsp.<name>]`: changes to the built-in language servers (rust-analyzer, pyright,
     /// pylsp, typescript-language-server, gopls, clangd) and new ones.
     #[serde(default)]
@@ -119,6 +124,39 @@ pub struct Config {
     /// Model facts such as the context window, keyed by model id.
     #[serde(default)]
     pub models: BTreeMap<String, ModelEntry>,
+}
+
+/// The directories codeforme itself uses, which the agent process needs and the commands it
+/// runs must not see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDirs {
+    /// Settings: only read.
+    pub config: PathBuf,
+    /// Sessions, undo checkpoints and the usage ledger.
+    pub data: PathBuf,
+    /// The TUI log.
+    pub state: PathBuf,
+    /// The web cache and the advisory database.
+    pub cache: PathBuf,
+}
+
+impl OwnDirs {
+    pub fn locate() -> Option<OwnDirs> {
+        let d = ProjectDirs::from("", "", "codeforme")?;
+        Some(OwnDirs {
+            config: d.config_dir().to_path_buf(),
+            data: d.data_dir().to_path_buf(),
+            state: d
+                .state_dir()
+                .map_or_else(|| d.data_dir().to_path_buf(), Path::to_path_buf),
+            cache: d.cache_dir().to_path_buf(),
+        })
+    }
+
+    /// The ones that are written.
+    pub fn writable(&self) -> [&Path; 3] {
+        [&self.data, &self.state, &self.cache]
+    }
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -228,6 +266,12 @@ fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
 }
 
 impl Config {
+    /// Whether the agent process itself is confined when the namespace sandbox is in use
+    /// (default true).
+    pub fn sandbox_agent(&self) -> bool {
+        self.sandbox_agent.unwrap_or(true)
+    }
+
     /// Whether sandboxed shell commands may use the network (default true).
     pub fn sandbox_network(&self) -> bool {
         self.sandbox_network.unwrap_or(true)
@@ -262,7 +306,17 @@ impl Config {
     /// hold its settings and sessions. Which of them exist is decided for every command
     /// (see `SandboxConfig::hide_paths`).
     pub fn sandbox_hide_paths(&self) -> Vec<PathBuf> {
-        let dirs = ProjectDirs::from("", "", "codeforme");
+        self.hide_paths(true)
+    }
+
+    /// The same for the agent process itself, which needs its own directories: without
+    /// those of codeforme.
+    pub fn agent_hide_paths(&self) -> Vec<PathBuf> {
+        self.hide_paths(false)
+    }
+
+    fn hide_paths(&self, codeforme_dirs: bool) -> Vec<PathBuf> {
+        let dirs = ProjectDirs::from("", "", "codeforme").filter(|_| codeforme_dirs);
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
         let mut wanted: Vec<PathBuf> = home
             .iter()

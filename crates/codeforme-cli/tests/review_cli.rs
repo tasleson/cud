@@ -16,7 +16,7 @@ struct Rig {
 impl Rig {
     /// A fresh repository (no commits) with `files` in it, untracked.
     fn new(files: &[(&str, &str)]) -> Rig {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch_dir();
         std::fs::create_dir(dir.path().join("ws")).unwrap();
         gix::init(dir.path().join("ws")).unwrap();
         let rig = Rig { dir };
@@ -252,4 +252,15 @@ fn a_bad_range_is_an_error() {
             text(&out.stderr)
         );
     }
+}
+
+/// A throwaway directory below the target directory and not `/tmp`: the agent's sandbox
+/// replaces `/tmp` by an empty one, so a script or a config file there would not be found.
+fn scratch_dir() -> tempfile::TempDir {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("cfm-")
+        .tempdir_in(base)
+        .unwrap()
 }

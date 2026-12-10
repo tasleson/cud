@@ -1,5 +1,6 @@
 //! `codeforme run`.
 
+use crate::agent_sandbox;
 use crate::config::Config;
 use crate::report::run_summary;
 use crate::sessions_cmd::open_store;
@@ -138,6 +139,7 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
     }
     if args.verbose && !args.json {
         eprintln!("sandbox: {}", session.sandbox_summary);
+        eprintln!("agent: {}", agent_sandbox::summary());
     }
     let session_id = session.id.clone();
     if session.resumed_messages > 0 && !args.json {

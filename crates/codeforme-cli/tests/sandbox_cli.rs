@@ -5,6 +5,7 @@
 
 use codeforme_sandbox::Spec;
 use codeforme_sandbox::launch::{Helper, launch, probe};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -224,7 +225,7 @@ fn a_session_escaper_is_dead_when_the_command_returns_and_nothing_lingers() {
     assert!(!results.contains("kept output open"), "{results}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
     assert!(
-        !host_has_process_with("sleep\098821"),
+        !host_has_process_with("sleep\x0098821"),
         "the escaper survived"
     );
 }
@@ -410,7 +411,11 @@ fn systemd_runtime_is_hidden_but_the_resolver_the_journal_and_the_boot_marker_st
 /// cannot get its id maps written, so the namespace backend is unavailable to the inner
 /// process, which is exactly a machine without the feature.
 fn run_inside_sandbox(rig: &Rig, commands: &[(&str, Option<u64>)]) -> Output {
-    let args = rig.args(commands, &[]);
+    run_inside_sandbox_with(rig, commands, &[])
+}
+
+fn run_inside_sandbox_with(rig: &Rig, commands: &[(&str, Option<u64>)], extra: &[&str]) -> Output {
+    let args = rig.args(commands, extra);
     let mut spec = Spec::new(OsStr::new(BIN), &args, &rig.ws, &rig.ws);
     spec.write_paths = vec![
         rig.home.join("data").as_path().into(),
@@ -457,7 +462,8 @@ fn the_namespace_mode_refuses_to_run_commands_where_it_cannot_work() {
         eprintln!("SKIP: Landlock is not available here");
         return;
     }
-    let rig = Rig::new("sandbox = \"namespace\"");
+    // the agent itself is left alone here: its own refusal has a test of its own
+    let rig = Rig::new("sandbox = \"namespace\"\nsandbox_agent = false");
     let out = run_inside_sandbox(&rig, &[("touch ran", None)]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let results = rig.tool_results();
@@ -485,4 +491,548 @@ fn the_landlock_and_off_modes_still_work() {
         // neither mode is a fallback, so no note is added to the output
         assert!(!rig.tool_results().contains("[sandbox:"), "{mode}");
     }
+}
+
+// ---- the agent process itself ----
+
+impl Rig {
+    /// `codeforme agent-probe ARGS` as the agent would run it: the same environment and
+    /// directory as `run`.
+    fn probe_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("agent-probe")
+            .args(args)
+            .current_dir(&self.ws)
+            .stdin(Stdio::null());
+        self.env(&mut cmd);
+        cmd
+    }
+
+    fn probe(&self, args: &[&str]) -> Probe {
+        let out = self.probe_command(args).output().expect("run codeforme");
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        Probe(
+            text(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once(": "))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+}
+
+/// What the probe said, by label (`uid_map`, `write /path`, ...).
+struct Probe(HashMap<String, String>);
+
+impl Probe {
+    fn get(&self, key: &str) -> &str {
+        self.0
+            .get(key)
+            .unwrap_or_else(|| panic!("no {key:?} in {:?}", self.0))
+    }
+}
+
+/// The user namespace map of a process that is not in a namespace of its own.
+const INITIAL_UID_MAP: &str = "0 0 4294967295";
+
+fn own_ns(kind: &str) -> String {
+    std::fs::read_link(format!("/proc/self/ns/{kind}"))
+        .unwrap()
+        .display()
+        .to_string()
+}
+
+#[test]
+fn the_agent_runs_in_namespaces_of_its_own_and_is_held_to_the_same_view_as_its_commands() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let h = rig.home.display().to_string();
+    let outside = format!("{h}/outside");
+    let inside = rig.ws.join("made").display().to_string();
+    let git = rig.ws.join(".git/made").display().to_string();
+    let config = rig.home.join("config/codeforme/made").display().to_string();
+    let data = rig.home.join("data/codeforme/made").display().to_string();
+    let ssh = format!("{h}/.ssh");
+    let tmp = "/tmp/cfm-agent-private";
+    let p = rig.probe(&[
+        "--list",
+        &ssh,
+        "--write",
+        &outside,
+        "--write",
+        &inside,
+        "--write",
+        &git,
+        "--write",
+        &config,
+        "--write",
+        &data,
+        "--write",
+        tmp,
+        "--read",
+        &format!("{h}/.ssh/id_rsa"),
+        "--env",
+        "GH_TOKEN",
+        "--env",
+        "SSH_AUTH_SOCK",
+    ]);
+    assert_eq!(p.get("agent"), "confined (namespace)");
+    assert_eq!(p.get("env"), "namespace");
+    // its own user, mount and PID namespaces (the PID one has init as 1 and it as 2)
+    let ids = std::fs::read_to_string("/proc/self/uid_map").unwrap();
+    assert_eq!(
+        ids.split_whitespace().collect::<Vec<_>>().join(" "),
+        INITIAL_UID_MAP
+    );
+    assert_ne!(p.get("uid_map"), INITIAL_UID_MAP);
+    assert_eq!(p.get("uid_map").split(' ').nth(2), Some("1"));
+    for kind in ["user", "mnt", "pid"] {
+        assert_ne!(p.get(&format!("ns_{kind}")), own_ns(kind), "{kind}");
+    }
+    assert_eq!(p.get("nspid"), "2");
+    // no privileges, none to gain
+    assert_eq!(p.get("capeff"), "0000000000000000");
+    assert_eq!(p.get("nonewprivs"), "1");
+    // what the file tools could reach if their own checks were bypassed: the secret
+    // directory is empty, the host and the settings are read-only, the workspace, the
+    // data directory and the private /tmp are not
+    assert!(rig.home.join(".ssh/id_rsa").exists());
+    assert_eq!(p.get(&format!("list {ssh}")), "0");
+    assert!(p.get(&format!("read {h}/.ssh/id_rsa")).starts_with("error"));
+    for denied in [&outside, &git, &config] {
+        assert!(
+            p.get(&format!("write {denied}"))
+                .contains("Read-only file system"),
+            "{denied}: {:?}",
+            p.0
+        );
+    }
+    for allowed in [inside.as_str(), data.as_str(), tmp] {
+        assert_eq!(p.get(&format!("write {allowed}")), "ok", "{allowed}");
+    }
+    assert!(!rig.home.join("outside").exists());
+    assert!(!Path::new(tmp).exists(), "/tmp is private to the agent");
+    assert!(rig.ws.join("made").exists() && !rig.ws.join(".git/made").exists());
+    // the agent keeps its environment: it needs the provider's key and the like
+    assert_eq!(p.get("var GH_TOKEN"), "ghp_secret");
+    assert_ne!(p.get("var SSH_AUTH_SOCK"), "unset");
+}
+
+#[test]
+fn the_agent_is_not_confined_when_the_settings_say_so() {
+    require_namespaces!();
+    for (config, why) in [
+        ("sandbox_agent = false", "sandbox_agent = false"),
+        ("sandbox = \"landlock\"", "sandbox = \"landlock\""),
+        ("sandbox = \"off\"", "sandbox = \"off\""),
+        (
+            "sandbox = \"namespace\"\nsandbox_agent = false",
+            "sandbox_agent = false",
+        ),
+    ] {
+        let rig = Rig::new(config);
+        let outside = rig.home.join("outside").display().to_string();
+        let p = rig.probe(&["--write", &outside]);
+        assert!(
+            p.get("agent").starts_with("not confined ("),
+            "{config}: {:?}",
+            p.0
+        );
+        assert!(p.get("agent").contains(why), "{config}: {:?}", p.0);
+        assert_eq!(p.get("uid_map"), INITIAL_UID_MAP, "{config}");
+        assert_eq!(p.get("env"), "", "{config}");
+        assert_eq!(p.get(&format!("write {outside}")), "ok", "{config}");
+        assert!(rig.home.join("outside").exists(), "{config}");
+    }
+}
+
+#[test]
+fn the_agent_cannot_reach_the_abstract_sockets_of_the_host() {
+    require_namespaces!();
+    if !codeforme_sandbox::confine::abstract_sockets_scoped() {
+        eprintln!("SKIP: this kernel cannot scope abstract unix sockets (Landlock ABI 6)");
+        return;
+    }
+    use std::os::linux::net::SocketAddrExt;
+    let name = format!("cfm-agent-test-{}", std::process::id());
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+    let _server = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+    for (config, reachable) in [("", false), ("sandbox_agent = false", true)] {
+        let rig = Rig::new(config);
+        let p = rig.probe(&["--abstract-socket", &name]);
+        let got = p.get(&format!("abstract {name}"));
+        assert_eq!(got == "connected", reachable, "{config}: {got}");
+        if !reachable {
+            assert!(got.contains("Operation not permitted"), "{got}");
+        }
+    }
+}
+
+#[test]
+fn a_confined_agent_saves_its_session_and_it_can_be_resumed() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let (out, _) = rig.run(&[("echo first > one.txt", None)], &["--verbose"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("agent: confined (namespace)"), "{stderr}");
+    let sessions = rig.home.join("data/codeforme/sessions");
+    let id = std::fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(id.path().join("conversation.jsonl").exists());
+    assert!(rig.ws.join("one.txt").exists());
+    // the usage ledger lives in the data directory too
+    assert!(
+        std::fs::read_dir(rig.home.join("data/codeforme"))
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains("usage")),
+        "no usage ledger"
+    );
+    let (out, _) = rig.run(&[("echo second > two.txt", None)], &["--continue"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("resuming session"), "{stderr}");
+    assert!(rig.ws.join("two.txt").exists());
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 1);
+    // the `sessions` command (not confined) reads what the confined agent wrote
+    let listed = Command::new(BIN)
+        .args(["sessions"])
+        .current_dir(&rig.ws)
+        .envs([
+            ("XDG_DATA_HOME", rig.home.join("data")),
+            ("XDG_STATE_HOME", rig.home.join("state")),
+            ("XDG_CONFIG_HOME", rig.home.join("config")),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        text(&listed.stdout).contains("2 turns"),
+        "{}",
+        text(&listed.stdout)
+    );
+}
+
+#[test]
+fn commands_inside_the_confined_agent_get_a_nested_sandbox_without_a_terminal_or_secrets() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let script = "echo gh=${GH_TOKEN-gone} confined=${CODEFORME_CONFINED-gone}; \
+                  (: </dev/tty) 2>/dev/null && echo has-tty || echo no-tty; \
+                  echo x > /nope 2>/dev/null || echo ro; \
+                  echo x >> .git/config 2>/dev/null || echo git-ro; \
+                  ls -A ~/.ssh | wc -l";
+    let (out, _) = rig.run(&[(script, None)], &["--verbose"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("agent: confined (namespace)"), "{stderr}");
+    assert!(stderr.contains("sandbox: namespace ("), "{stderr}");
+    let results = rig.tool_results();
+    assert!(
+        results.contains("stdout:\ngh=gone confined=gone\nno-tty\nro\ngit-ro\n0\n"),
+        "{results}"
+    );
+    assert!(!results.contains("[sandbox:"), "{results}");
+}
+
+/// The processes of the host whose command line contains `marker`, with their `NSpid`
+/// fields (one pid per PID namespace they are in, outermost first).
+fn host_pids_of(marker: &str) -> Vec<Vec<u32>> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&cmd).contains(marker)
+        })
+        .filter_map(|e| {
+            let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+            let nspid = status.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
+            Some(
+                nspid
+                    .split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_command_of_the_confined_agent_is_in_a_namespace_nested_in_the_agents() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let mut cmd = Command::new(BIN);
+    cmd.args(rig.args(&[("sleep 98831", Some(30))], &[]))
+        .current_dir(&rig.ws)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    rig.env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(15);
+    let found = loop {
+        let found = host_pids_of("sleep\x0098831");
+        if !found.is_empty() || Instant::now() > end {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+    // host pid, pid in the agent's PID namespace, pid in the command's own
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].len(), 3, "{found:?}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while host_has_process_with("sleep\x0098831") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !host_has_process_with("sleep\x0098831"),
+        "the command survived"
+    );
+}
+
+/// Wait for the probe to say it is ready (it prints `ready` when the agent is running).
+fn spawn_waiting_probe(rig: &Rig, seconds: &str) -> std::process::Child {
+    let mut cmd = rig.probe_command(&["--sleep", seconds]);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    use std::io::BufRead;
+    while !line.starts_with("ready") {
+        line.clear();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "the probe ended early"
+        );
+    }
+    // keep the pipe open: a closed one would end the probe by SIGPIPE at its next print
+    std::mem::forget(out);
+    child
+}
+
+#[test]
+fn the_exit_status_of_the_agent_is_the_status_of_codeforme() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let out = rig.probe_command(&["--exit", "7"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+    for (signal, status) in [
+        (libc::SIGTERM, 143),
+        (libc::SIGINT, 130),
+        (libc::SIGHUP, 129),
+    ] {
+        let mut child = spawn_waiting_probe(&rig, "62711");
+        let start = Instant::now();
+        unsafe { libc::kill(child.id() as i32, signal) };
+        let code = child.wait().unwrap().code();
+        assert_eq!(code, Some(status), "signal {signal}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            !host_has_process_with("--sleep\x0062711"),
+            "the probe survived"
+        );
+    }
+}
+
+#[test]
+fn nothing_of_the_agent_outlives_a_wrapper_that_is_killed() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let mut child = spawn_waiting_probe(&rig, "62717");
+    assert!(host_has_process_with("--sleep\x0062717"));
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    let _ = child.wait();
+    let end = Instant::now() + Duration::from_secs(10);
+    while host_has_process_with("--sleep\x0062717") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !host_has_process_with("--sleep\x0062717"),
+        "the agent survived its wrapper"
+    );
+}
+
+#[test]
+fn without_namespaces_the_agent_runs_unconfined_with_a_note_when_the_setting_is_auto() {
+    require_namespaces!();
+    if !codeforme_tools::landlock_supported() {
+        eprintln!("SKIP: Landlock is not available here");
+        return;
+    }
+    let rig = Rig::new("");
+    let out = run_inside_sandbox_with(&rig, &[("echo hi", None)], &["--verbose"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("warning: agent: not confined (cannot"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("with all your rights"), "{stderr}");
+    assert!(stderr.contains("\nagent: not confined ("), "{stderr}");
+    assert!(rig.tool_results().contains("stdout:\nhi\n"));
+}
+
+#[test]
+fn the_namespace_mode_refuses_to_start_an_agent_it_cannot_confine() {
+    require_namespaces!();
+    if !codeforme_tools::landlock_supported() {
+        eprintln!("SKIP: Landlock is not available here");
+        return;
+    }
+    let rig = Rig::new("sandbox = \"namespace\"");
+    let out = run_inside_sandbox(&rig, &[("touch ran", None)]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the agent cannot be confined"), "{stderr}");
+    assert!(stderr.contains("sandbox_agent = false"), "{stderr}");
+    assert!(stderr.contains("sandbox = \"auto\""), "{stderr}");
+    assert!(!rig.ws.join("ran").exists());
+    assert!(
+        !rig.home.join("data/codeforme/sessions").exists()
+            || std::fs::read_dir(rig.home.join("data/codeforme/sessions"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "a session was started"
+    );
+}
+
+#[test]
+fn a_hidden_path_that_holds_the_agents_own_directories_is_not_hidden_from_it() {
+    require_namespaces!();
+    // `~/config` holds the settings (`~/config/codeforme`): hiding it from the agent would
+    // hide its settings and the directories its sessions are in from the agent itself
+    let rig = Rig::new("sandbox_hide_paths = [\"~/config\"]");
+    let (out, _) = rig.run(&[("ls -A ~/config | wc -l", None)], &[]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("is hidden from commands but not from the agent"),
+        "{stderr}"
+    );
+    // the commands still do not see it
+    assert!(rig.tool_results().contains("stdout:\n0\n"));
+}
+
+#[test]
+fn the_git_tools_work_in_the_confined_agent_and_leave_dot_git_alone() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&rig.ws)
+            .output()
+    };
+    // a real repository, which the fake one the rig made is not
+    std::fs::remove_dir_all(rig.ws.join(".git")).unwrap();
+    if !matches!(git(&["init", "-q", "-b", "main"]), Ok(o) if o.status.success()) {
+        eprintln!("SKIP: no git to make a repository with");
+        return;
+    }
+    std::fs::write(rig.ws.join("a.txt"), "a\n").unwrap();
+    git(&["add", "a.txt"]).unwrap();
+    assert!(
+        git(&["commit", "-q", "-m", "init"])
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::write(rig.ws.join("a.txt"), "a\nb\n").unwrap();
+    std::fs::write(rig.ws.join("new.txt"), "c\n").unwrap();
+    let index = || std::fs::read(rig.ws.join(".git/index")).unwrap();
+    let before = index();
+    let turns = serde_json::json!([
+        { "tools": [
+            ["t0", "git_status", "{}"],
+            ["t1", "git_diff", "{}"],
+            ["t2", "git_log", "{}"],
+            ["t3", "git_blame", "{\"path\":\"a.txt\"}"],
+        ] },
+        { "text": "finished" },
+    ]);
+    let script = rig.home.join("git-script.json");
+    std::fs::write(&script, turns.to_string()).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args(["run", "-p", "go", "--yes", "--verbose", "--mock-script"])
+        .arg(&script)
+        .current_dir(&rig.ws);
+    rig.env(&mut cmd);
+    let out = cmd.output().unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("agent: confined (namespace)"), "{stderr}");
+    let results = rig.tool_results();
+    for want in ["M a.txt", "? new.txt", "+b", "init", "a.txt"] {
+        assert!(results.contains(want), "{want:?} missing in {results}");
+    }
+    assert!(!results.contains("\"is_error\":true"), "{results}");
+    assert_eq!(index(), before, "a git tool rewrote the index");
+}
+
+#[test]
+fn a_config_file_in_tmp_is_noticed_because_the_agents_tmp_is_empty() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let path = PathBuf::from(format!("/tmp/cfm-agent-config-{}.toml", std::process::id()));
+    for (config, refused) in [("", false), ("sandbox = \"namespace\"", true)] {
+        std::fs::write(&path, config).unwrap();
+        let out = rig
+            .probe_command(&["--config", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        if refused {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("is in /tmp"), "{stderr}");
+        } else {
+            assert!(
+                stdout.contains("agent: not confined (the config file")
+                    && stdout.contains("is in /tmp"),
+                "{stdout}{stderr}"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_language_server_inside_the_confined_agent_runs_in_a_nested_namespace() {
+    require_namespaces!();
+    if !matches!(Command::new("clangd").arg("--version").output(), Ok(o) if o.status.success()) {
+        eprintln!("SKIP: no clangd to start as the language server");
+        return;
+    }
+    let rig = Rig::new("");
+    std::fs::write(
+        rig.ws.join("m.c"),
+        "int add(int a,int b){return a+b;}\nint main(){return add(1,2);}\n",
+    )
+    .unwrap();
+    let turns = serde_json::json!([
+        { "tools": [["t0", "lsp_definition", "{\"path\":\"m.c\",\"line\":2,\"column\":20}"]] },
+        { "text": "finished" },
+    ]);
+    let script = rig.home.join("lsp-script.json");
+    std::fs::write(&script, turns.to_string()).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args(["run", "-p", "go", "--yes", "--verbose", "--mock-script"])
+        .arg(&script)
+        .current_dir(&rig.ws);
+    rig.env(&mut cmd);
+    let out = cmd.output().unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("agent: confined (namespace)"), "{stderr}");
+    let results = rig.tool_results();
+    assert!(results.contains("m.c:1:5: int add"), "{results}");
+    assert!(!results.contains("[sandbox:"), "{results}");
 }

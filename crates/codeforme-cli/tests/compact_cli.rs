@@ -14,7 +14,7 @@ struct Rig {
 
 impl Rig {
     fn new(config: &str) -> Rig {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch_dir();
         std::fs::create_dir(dir.path().join("ws")).unwrap();
         let cfg = dir.path().join("config/codeforme");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -181,4 +181,15 @@ fn bad_compaction_settings_are_refused_with_the_key_name() {
         assert_ne!(out.status.code(), Some(0));
         assert!(text(&out.stderr).contains(key), "{}", text(&out.stderr));
     }
+}
+
+/// A throwaway directory below the target directory and not `/tmp`: the agent's sandbox
+/// replaces `/tmp` by an empty one, so a script or a config file there would not be found.
+fn scratch_dir() -> tempfile::TempDir {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("cfm-")
+        .tempdir_in(base)
+        .unwrap()
 }
