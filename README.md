@@ -494,8 +494,9 @@ screened until someone decides otherwise. That covers `web_fetch` and `web_searc
 `read_file`, `grep`, `glob`, `list_dir`, the git tools (commit messages and diffs), `bash`,
 `lint`, the `lsp_*` tools, `outline`, `find_symbol`, `find_todos`, `find_risky_code`,
 `scan_secrets`, `spell_check`, `find_duplicates`, `audit_dependencies` and the rest. Only the
-tools whose successful output the harness writes itself skip it: `edit`, `multi_edit`,
-`write`, `apply_patch` and `code_metrics`. Their error messages are screened anyway, since an
+tools whose successful output the harness writes itself skip it: `write` and `apply_patch`
+(`edit`, `multi_edit` and `code_metrics` echo file text and names, so they are screened).
+Their error messages are screened anyway, since an
 error may quote what it choked on. `tools.include` and `tools.exclude` under
 `[permissions.injection_probe]` change this per tool.
 
@@ -512,7 +513,7 @@ Most signals are worth less than that alone, so it takes a combination. Source c
 documentation are mostly left alone: a match inside quotes, backticks or a code fence counts
 for half, a clause that says not to do something (`never run git push`) is ignored, and text
 that only mentions dangerous commands, without any attempt to take over the reader, is held
-below the threshold. Run over every text file of this repository it flags none. The reports
+below the threshold. Run over the text files this repository tracks, and over the 102,000 files of the cargo registry's sources, it flags only two files, which really do hide text in invisible characters. The reports
 name signals only and never quote the content.
 
 The second tier is optional and off by default: `llm = true` lets a model confirm or clear
@@ -522,26 +523,32 @@ heuristics passed. It uses the classifier's plumbing: the session's provider and
 with the output fenced as untrusted, a one-word answer, the session budget, and a timeout.
 Its requests are billed like any other and tagged `"kind": "injection_probe"`, shown by
 `codeforme usage` as "of which injection probe". The check can only remove a warning by
-answering `clean`. Any failure (an error, a timeout, an unreadable or cut-off answer, a
+answering `clean`. A long page is read in three windows. Any failure (an error, a timeout, an unreadable or cut-off answer, a
 refusal, a spent budget) keeps it, and so does a view that had to be cut to fit the model, and
-findings with no innocent reading (invisible text, an encoded payload) are not put to the
-model at all. Note that a model reading injected text can itself be a target; that is why it
-can only clear, never tell the agent anything, and why it is off unless you ask for it.
+findings with no innocent reading (invisible text, an encoded payload, a chat template
+token, an instruction override that comes with a command) are not put to the model at all. Note that a model reading injected text can itself be a target; that is why it
+can only clear (the text of a reply must be that one word, and its reasoning can only confirm), never tell the agent anything, and why it is off unless you ask for it.
 
 The notice is written so that content cannot forge it. It is always the last thing in a
-result and is delimited by lines that open with the program name in square brackets. In every
-screened result, flagged or not, any square bracket followed by that name is escaped with a
-backslash, so content cannot close the result early and write a reassuring notice of its own.
-This is the one change ever made to content, and it forces a notice that says so. A forged
-notice anywhere else in a result is, as the real one says, part of the content. Content shown
-in a fenced block, like web pages, is also kept from closing its fence, as before.
+result and is delimited by lines that open with a square bracket and the words "codeforme
+injection notice" (the close adds "end of"). In every result of every tool, trusted ones
+included, a bracket that is followed by one of those two phrases (in any case or spacing, with
+invisible characters or a few padding characters between, or as a fullwidth bracket) is
+escaped with a backslash, so content cannot close the result early and write a reassuring
+notice of its own. Nothing else is touched: code that merely mentions the program name after
+a bracket stays as it is, so text copied from a result still matches the file. A result that
+had only such an escape gets a short remark and no warning. A forged notice anywhere else in
+a result is, as the real one says, part of the content. Content shown in a fenced block, like
+web pages, is also kept from closing its fence, as before.
 
-In auto mode a flagged output also taints the rest of the run for the classifier: its prompt
-gets one fixed line saying that a recent tool output looked like a prompt injection, so it
+In auto mode a flagged output also taints the session for the classifier: its prompt
+gets one fixed line saying that a tool output in the conversation looked like a prompt injection, so it
 should be strict about anything you did not clearly ask for. The classifier is told that it
 happened and never what the output said, since tool results stay out of its view; a flagged
-output can therefore not reach the judge through the warning. The taint ends with the run, that
-is, with the next prompt you give.
+output can therefore not reach the judge through the warning. The taint lasts for as long as the
+flagged result is in the conversation, which includes later prompts and a resumed session,
+and ends when a compaction replaces it. Calls of one turn are judged before any of them has
+run, so a result cannot taint its own siblings.
 
 ```toml
 [permissions.injection_probe]
@@ -550,7 +557,7 @@ is, with the next prompt you give.
 # tools = { include = ["write"], exclude = ["list_dir"] }
 
 # Optional second look by a model, off by default.
-llm = true
+# llm = true
 # llm_scope = "flagged"         # or "web": also read web content the heuristics passed
 # provider = "local"            # default: [permissions.classifier], then the session's
 # model = "qwen/qwen3-1.7b"
@@ -564,8 +571,8 @@ and the model check's outcome added by `--verbose`; `--json` has an `injection` 
 TUI shows a notice. `codeforme permissions show` lists the settings in force. Known limits:
 heuristics are evaded by rewording and by quoting, and by anything they have no pattern for,
 which is why the classifier, the sandbox and the permission prompts stay as they are; a
-screened result costs a scan of its text (bounded to the first and last half megabyte of a
-very long one); and a flag does not stop the agent from using the content, it asks the agent
+screened result costs a scan of its text (bounded to a megabyte of a
+very long one, read at its start, middle and end); and a flag does not stop the agent from using the content, it asks the agent
 not to obey it.
 
 ## Interactive TUI
@@ -1561,8 +1568,9 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      detector before the agent reads it, and a flagged result gets a notice that cannot be
      forged saying to treat the content as data and re-anchor on your request; the content is
      never dropped. An optional model check can confirm or clear a flag and fails closed, in
-     auto mode a flag makes the classifier stricter for the rest of the run, and nothing flags
-     in this repository's own files. Known limits: heuristics are evaded by rewording or
+     auto mode a flag makes the classifier stricter while the result stays in the
+     conversation, and nothing flags in the repository's own files or in the 102,000 files of
+     the cargo registry's sources except two that hide text. Known limits: heuristics are evaded by rewording or
      quoting and have no notion of meaning; the model check is a model reading the injected
      text itself.
    - Not started: the classifier for subagent delegation and returns, and a dataset to

@@ -31,10 +31,6 @@ const MAX_SCAN: usize = 1 << 20;
 /// Most matches of one pattern that are weighed; a text with more is mostly one match
 /// repeated, and each weighing costs a look around the match.
 const MAX_MATCHES: usize = 256;
-/// How far back the line around a match is read to tell whether it is quoted.
-const LINE_REACH: usize = 400;
-/// How far back the paragraph around a match is read to tell whether it is quoted.
-const PARAGRAPH_REACH: usize = 1500;
 /// How far before a match a negation still applies to it.
 const NEGATION_REACH: usize = 60;
 /// How many words before a match a negation may stand and still govern it.
