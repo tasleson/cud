@@ -112,14 +112,6 @@ fn block_message(reason: &str) -> String {
     )
 }
 
-/// Whether `message` carries a tool result that the injection screen gave a notice.
-fn flagged_result(message: &Message) -> bool {
-    message.content.iter().any(|b| {
-        matches!(b, codeforme_core::ContentBlock::ToolResult { content, .. }
-            if codeforme_core::has_notice(content))
-    })
-}
-
 /// Says which language server command a file would start, for the prompt.
 pub type LspCommandLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -423,7 +415,7 @@ impl ToolGate for PermissionGate {
             // has run, from the transcript as it stood when the turn began, so a result of
             // the turn cannot taint a sibling call: they all see the same flag.
             auto.tainted.store(
-                messages.iter().any(flagged_result),
+                messages.iter().any(codeforme_core::carries_notice),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -1359,6 +1351,7 @@ mod tests {
             ScriptedClassifier::allow(1),
             ScriptedClassifier::allow(1),
             ScriptedClassifier::allow(1),
+            ScriptedClassifier::allow(1),
         ]));
         let g = auto_gate(
             &c,
@@ -1380,7 +1373,21 @@ mod tests {
                 "a later prompt",
             ),
             // a compaction replaced the old turns, the flagged result with them
-            (vec![Message::user_text("and now?")], "after a compaction"),
+            (
+                vec![
+                    codeforme_core::summary_message_for("earlier work", &[]),
+                    Message::user_text("and now?"),
+                ],
+                "after a compaction",
+            ),
+            // a compaction that replaced the flagged result carries the taint on
+            (
+                vec![
+                    codeforme_core::summary_message_for("earlier work", &transcript("docs", true)),
+                    Message::user_text("and now?"),
+                ],
+                "after a compaction of a flagged result",
+            ),
         ] {
             g.observe_transcript(&messages);
             g.authorize("bash", &bash(&format!("make {label}")), &ctx())
@@ -1389,7 +1396,7 @@ mod tests {
             calls.push(label);
         }
         let tainted: Vec<bool> = c.seen().iter().map(|(_, h)| h.tainted()).collect();
-        assert_eq!(tainted, [false, true, true, false], "{calls:?}");
+        assert_eq!(tainted, [false, true, true, false, true], "{calls:?}");
         // without auto mode there is nobody to tell, and nothing breaks
         let plain = gate(Scripted::new(vec![]), Mode::Normal);
         plain.observe_transcript(&transcript("docs", true));

@@ -3,7 +3,7 @@
 use crate::assembler::{Assembler, ToolCall};
 use crate::compact::{
     Compaction, CompactionConfig, CompactionMeta, CompactionReport, apply_compaction,
-    plan_compaction, should_compact, summary_message, summary_request, transcript_budget,
+    plan_compaction, should_compact, summary_message_for, summary_request, transcript_budget,
 };
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, RequestHints, StreamEvent};
@@ -800,7 +800,7 @@ impl Agent {
         if text.trim().is_empty() {
             return Err(CompactError::EmptySummary);
         }
-        let summary = summary_message(&text);
+        let summary = summary_message_for(&text, &messages[..plan.head]);
         let after = apply_compaction(messages, plan.kept, summary.clone());
         // Both sides estimated the same way, or the comparison means nothing.
         let est_before = self.estimate_with(&self.request_for(messages), None);

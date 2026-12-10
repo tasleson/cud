@@ -21,8 +21,8 @@ pub use assembler::{Assembled, Assembler, ToolCall, parse_tool_input};
 pub use compact::{
     Compaction, CompactionConfig, CompactionMeta, CompactionPlan, CompactionReport,
     DEFAULT_COMPACT_THRESHOLD_PCT, DEFAULT_KEEP_TURNS, SUMMARY_ACK, SUMMARY_PREFIX, SUMMARY_SYSTEM,
-    apply_compaction, is_summary_ack, is_summary_text, plan_compaction, should_compact,
-    summary_message, summary_request, transcript_budget,
+    apply_compaction, carries_notice, is_summary_ack, is_summary_text, plan_compaction,
+    should_compact, summary_message, summary_message_for, summary_request, transcript_budget,
 };
 pub use guidelines::{REVIEW_CHECKLIST, SYSTEM_GUIDELINES};
 pub use message::{ContentBlock, Message, Role, StopReason};
