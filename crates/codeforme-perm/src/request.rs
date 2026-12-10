@@ -135,12 +135,21 @@ fn relative_to(root: &Path, path: &Path) -> String {
     }
 }
 
+/// Most dangling links followed while resolving one path, as a guard against loops.
+const MAX_LINK_HOPS: usize = 40;
+
 /// Resolve symlinks in the part of `path` that exists; the rest (not created yet) is
-/// appended lexically. `..` after a resolved component steps to its real parent.
+/// appended lexically. `..` after a resolved component steps to its real parent. A dangling
+/// link is followed to where it points, because creating the file writes there.
 fn canonicalize_lossy(path: &Path) -> PathBuf {
+    resolve(path, &mut 0)
+}
+
+fn resolve(path: &Path, hops: &mut usize) -> PathBuf {
     let mut cur = PathBuf::new();
     let mut missing = false;
-    for c in path.components() {
+    let mut components = path.components();
+    while let Some(c) = components.next() {
         match c {
             Component::ParentDir => {
                 cur.pop();
@@ -151,6 +160,13 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
                 match std::fs::symlink_metadata(&cand).and_then(|_| cand.canonicalize()) {
                     Ok(real) => cur = real,
                     Err(_) => {
+                        if *hops < MAX_LINK_HOPS
+                            && let Ok(target) = std::fs::read_link(&cand)
+                        {
+                            *hops += 1;
+                            let next = cur.join(target).join(components.as_path());
+                            return resolve(&next, hops);
+                        }
                         missing = true;
                         cur = cand;
                     }

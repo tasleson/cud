@@ -33,6 +33,10 @@ pub struct Containment {
     pub extra_write_paths: bool,
     /// `.git` is writable from the shell (`sandbox_git_writable`).
     pub git_writable: bool,
+    /// The user made something visible that the sandbox hides by default
+    /// (`sandbox_expose_paths`), such as a container engine's socket, which can start
+    /// a process that writes anywhere on the host.
+    pub exposed_paths: bool,
 }
 
 /// Why a call was allowed without asking, for the log and `run --verbose`.
@@ -66,12 +70,14 @@ impl Containment {
 
     /// Whether a shell command (or `lint`, a language server) can do no more than change
     /// the workspace: no network to send anything out, no directory beyond the workspace
-    /// to write, no way into `.git` to plant a hook that a later, unsandboxed `git` runs.
+    /// to write, no way into `.git` to plant a hook that a later, unsandboxed `git` runs, and no
+    /// exposed host path (a container socket) to reach past the sandbox.
     pub fn shell_is_contained(&self) -> bool {
         self.workspace_confined()
             && !self.shell_network
             && !self.extra_write_paths
             && !self.git_writable
+            && !self.exposed_paths
     }
 
     /// Why `req` needs no question under this containment, if it does not. Callers have
@@ -96,27 +102,37 @@ impl Containment {
 
     /// One line for a prompt: what the call would run under.
     pub fn describe(&self) -> String {
+        let net = if self.shell_network {
+            "network on"
+        } else {
+            "no network"
+        };
         match self.backend {
             SandboxBackend::Namespace => {
-                let net = if self.shell_network {
-                    "network on"
-                } else {
-                    "no network"
-                };
                 let agent = if self.agent_confined {
                     "agent confined"
                 } else {
                     "agent not confined"
                 };
-                let extra = if self.extra_write_paths {
-                    ", extra writable paths"
-                } else {
-                    ""
-                };
-                format!("namespace; {agent}; shell {net}{extra}")
+                let mut line = format!("namespace; {agent}; shell {net}");
+                for (set, what) in [
+                    (self.extra_write_paths, "extra writable paths"),
+                    (self.git_writable, ".git writable"),
+                    (self.exposed_paths, "exposed host paths"),
+                ] {
+                    if set {
+                        line.push_str(", ");
+                        line.push_str(what);
+                    }
+                }
+                line
             }
-            SandboxBackend::Landlock => "landlock (file writes only; no containment)".into(),
-            SandboxBackend::Unrestricted => "none (commands run unrestricted)".into(),
+            SandboxBackend::Landlock => {
+                format!("landlock (file writes only; shell {net}; no containment)")
+            }
+            SandboxBackend::Unrestricted => {
+                format!("none (commands run unrestricted; shell {net})")
+            }
         }
     }
 }
@@ -140,6 +156,7 @@ mod tests {
         shell_network: false,
         extra_write_paths: false,
         git_writable: false,
+        exposed_paths: false,
     };
 
     fn with(f: impl FnOnce(&mut Containment)) -> Containment {
@@ -236,6 +253,12 @@ mod tests {
                 false,
                 true,
             ),
+            (
+                "exposed paths",
+                with(|c| c.exposed_paths = true),
+                false,
+                true,
+            ),
         ];
         for (name, c, shell, writes) in cases {
             let p = policy(PermissionsConfig::default(), Mode::Normal, c);
@@ -311,6 +334,44 @@ mod tests {
         let mut pathless = edit("a.rs");
         pathless.paths.clear();
         assert_eq!(CONTAINED.fast_path(&pathless), None);
+    }
+
+    #[test]
+    fn a_link_out_of_the_workspace_and_a_patch_reaching_out_are_not_waved_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("f"), root.join("filelink")).unwrap();
+        let p = policy(PermissionsConfig::default(), Mode::Normal, CONTAINED);
+        let call = |tool: &str, input: Value| describe(tool, &input, &root);
+        for r in [
+            call(
+                "edit",
+                json!({"path": "link/f", "old_string": "a", "new_string": "b"}),
+            ),
+            call("write", json!({"path": "filelink", "content": "x"})),
+            call(
+                "apply_patch",
+                json!({"patch": "--- a/ok.rs\n+++ b/ok.rs\n@@ -1 +1 @@\n-a\n+b\n--- a/../out.rs\n+++ b/../out.rs\n@@ -1 +1 @@\n-a\n+b\n"}),
+            ),
+        ] {
+            let d = p.decide(&r);
+            assert!(
+                matches!(d, Decision::Deny(_) | Decision::Ask),
+                "{}: {d:?}",
+                r.summary
+            );
+        }
+        // the same shape of patch, all inside, is allowed
+        let inside = call(
+            "apply_patch",
+            json!({"patch": "--- a/ok.rs\n+++ b/ok.rs\n@@ -1 +1 @@\n-a\n+b\n--- a/two.rs\n+++ b/two.rs\n@@ -1 +1 @@\n-a\n+b\n"}),
+        );
+        assert_eq!(inside.paths.len(), 2, "{:?}", inside.paths);
+        assert_eq!(p.decide(&inside), Decision::Allow);
     }
 
     #[test]
@@ -425,9 +486,16 @@ mod tests {
             (with(|c| c.agent_confined = false), "agent not confined"),
             (
                 with(|c| c.backend = SandboxBackend::Landlock),
-                "landlock (file writes only",
+                "landlock (file writes only; shell no network",
             ),
-            (Containment::default(), "none (commands run unrestricted)"),
+            (
+                Containment {
+                    shell_network: true,
+                    ..Containment::default()
+                },
+                "none (commands run unrestricted; shell network on)",
+            ),
+            (Containment::default(), "none (commands run unrestricted"),
         ] {
             assert!(c.describe().contains(needle), "{}", c.describe());
         }
