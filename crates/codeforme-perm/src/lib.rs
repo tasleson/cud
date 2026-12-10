@@ -44,6 +44,7 @@
 
 pub mod auto;
 mod containment;
+pub mod eval;
 mod gate;
 mod hard_deny;
 mod model;
