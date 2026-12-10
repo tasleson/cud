@@ -1,5 +1,6 @@
 //! Human-readable usage reporting.
 
+use codeforme_core::{VerdictOutcome, VerdictReport, clip};
 use codeforme_usage::{ModelTotals, Totals, cost_label, count, count_est, today_label};
 use std::fmt::Write;
 
@@ -51,6 +52,22 @@ pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
     }
     s
 }
+
+/// One line about a classifier verdict, for `run`.
+pub fn verdict_line(v: &VerdictReport) -> String {
+    let what = clip(&v.summary, VERDICT_SUMMARY_CHARS);
+    let stage = v.stage.map_or(String::new(), |s| format!("stage {s}: "));
+    let reason = clip(&v.reason, VERDICT_REASON_CHARS);
+    match v.outcome {
+        VerdictOutcome::Allow => format!("[auto] allow {what} ({stage}{reason})"),
+        VerdictOutcome::Block => format!("[auto] BLOCK {what} ({stage}{reason})"),
+        VerdictOutcome::Error => format!("[auto] could not decide {what}: {reason}"),
+        VerdictOutcome::Escalated => format!("[auto] asking you about {what}: {reason}"),
+    }
+}
+
+const VERDICT_SUMMARY_CHARS: usize = 120;
+const VERDICT_REASON_CHARS: usize = 200;
 
 /// One row of the `usage` table.
 pub fn usage_row(date: &str, model: &str, t: &Totals) -> String {

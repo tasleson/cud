@@ -171,6 +171,8 @@ pub struct SessionOptions {
     /// Where calls the sandbox let through without a question are noted (`run --verbose`);
     /// nothing is shown when `None`.
     pub fast_path_notices: Option<NoticeSink>,
+    /// Auto mode: a classifier decides the calls that would ask (see `auto`).
+    pub auto: bool,
 }
 
 /// A started or resumed conversation, ready for turns.
@@ -417,6 +419,18 @@ impl Prepared {
         meta.model = Some(choice.model.clone());
         meta.provider = Some(choice.provider_name.clone());
         meta.effort = Some(choice.effort.as_str().to_string());
+        let auto = if options.auto {
+            crate::auto::check_mode(true, options.mode)?;
+            let setup = crate::auto::setup(config, &choice, &workspace)?;
+            warnings.extend(setup.notes.iter().cloned());
+            Some(setup)
+        } else {
+            None
+        };
+        let (permissions, auto) = match auto {
+            Some(a) => (a.permissions, Some(a.mode)),
+            None => (config.permissions.clone(), None),
+        };
         let wiring = wire(WiringOptions {
             workspace_root: &workspace,
             sessions_dir: sessions.clone(),
@@ -424,7 +438,8 @@ impl Prepared {
             resume,
             lock,
             mode: options.mode,
-            permissions: config.permissions.clone(),
+            permissions,
+            auto,
             sandbox: config.sandbox,
             sandbox_write_paths: config.sandbox_write_paths.clone(),
             sandbox_network: config.sandbox_network(),
@@ -623,6 +638,7 @@ mod tests {
             lock: None,
             mode: Mode::AutoYes,
             permissions: PermissionsConfig::default(),
+            auto: None,
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             sandbox_network: true,
@@ -931,6 +947,7 @@ mod tests {
             lock: None,
             mode: Mode::AutoYes,
             permissions: PermissionsConfig::default(),
+            auto: None,
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             sandbox_network: true,
@@ -1141,6 +1158,7 @@ mod tests {
             lock,
             mode: Mode::AutoYes,
             permissions: PermissionsConfig::default(),
+            auto: None,
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             sandbox_network: true,

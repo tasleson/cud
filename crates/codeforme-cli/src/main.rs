@@ -1,10 +1,12 @@
 //! codeforme: an agentic coding CLI.
 
 mod agent_sandbox;
+mod auto;
 mod chat;
 mod config;
 #[cfg(feature = "test-support")]
 mod mock_script;
+mod permissions_cmd;
 mod report;
 mod review;
 mod run;
@@ -50,6 +52,8 @@ enum Command {
     Chat(ChatArgs),
     /// Show recorded token usage and cost.
     Usage(UsageArgs),
+    /// Show what auto mode is told to block and allow.
+    Permissions(PermissionsArgs),
     /// List recent sessions with the files they changed.
     Sessions(SessionsArgs),
     /// Restore files to their state before the agent's last turns.
@@ -128,6 +132,10 @@ pub struct RunArgs {
     /// Refuse all write tools and the shell.
     #[arg(long, conflicts_with = "yes")]
     pub read_only: bool,
+    /// Auto mode: a classifier model decides the calls that would ask, instead of you (the
+    /// same as `permissions.mode = "auto"`). Cannot be combined with --yes.
+    #[arg(long, conflicts_with = "yes")]
+    pub auto: bool,
     /// Continue the most recent session of this workspace with a new prompt.
     #[arg(long = "continue", conflicts_with = "resume")]
     pub continue_latest: bool,
@@ -183,6 +191,10 @@ pub struct ChatArgs {
     /// Refuse all write tools and the shell.
     #[arg(long)]
     pub read_only: bool,
+    /// Auto mode: a classifier model decides the calls that would ask, instead of you (the
+    /// same as `permissions.mode = "auto"`). Cannot be combined with --yes.
+    #[arg(long, conflicts_with = "yes")]
+    pub auto: bool,
     /// Continue the most recent session of this workspace.
     #[arg(long = "continue", conflicts_with = "resume")]
     pub continue_latest: bool,
@@ -193,6 +205,22 @@ pub struct ChatArgs {
     #[cfg(feature = "test-support")]
     #[arg(long, hide = true, value_name = "FILE")]
     pub mock_script: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub struct PermissionsArgs {
+    #[command(subcommand)]
+    pub command: PermissionsCommand,
+}
+
+#[derive(Subcommand)]
+pub enum PermissionsCommand {
+    /// Print the built-in policy of auto mode: the trust boundary, the block rules and the
+    /// allow exceptions, before any change from the config file.
+    Defaults,
+    /// Print the policy in force: the built-in slots with the config file's changes applied,
+    /// the classifier model, and the permission rules that auto mode ignores.
+    Show,
 }
 
 #[derive(clap::Args)]
@@ -289,6 +317,9 @@ async fn run_cli() -> ExitCode {
             Command::Review(args) => review::review(config, args).await,
             Command::Chat(args) => chat::chat(config, args).await,
             Command::Usage(args) => usage_cmd::usage(&args).map(|()| ExitCode::SUCCESS),
+            Command::Permissions(args) => {
+                permissions_cmd::permissions(&config, &args.command).map(|()| ExitCode::SUCCESS)
+            }
             Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),
             Command::Undo(args) => sessions_cmd::undo(&args).map(|()| ExitCode::SUCCESS),
             #[cfg(feature = "test-support")]

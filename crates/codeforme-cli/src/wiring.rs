@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{
-    Answer, Containment, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request,
-    ReviewLock, SandboxBackend,
+    Answer, AutoMode, Containment, Mode, PermissionGate, PermissionsConfig, Policy, Prompter,
+    Request, ReviewLock, SandboxBackend,
 };
 use codeforme_sandbox::launch::Helper;
 use codeforme_tools::{
@@ -47,6 +47,8 @@ pub struct WiringOptions<'a> {
     pub lock: Option<SessionLock>,
     pub mode: Mode,
     pub permissions: PermissionsConfig,
+    /// Auto mode: the classifier for the calls that would ask.
+    pub auto: Option<AutoMode>,
     pub sandbox: SandboxMode,
     pub sandbox_write_paths: Vec<PathBuf>,
     /// False gives shell commands an empty network namespace (namespace backend only).
@@ -129,6 +131,18 @@ impl ToolGate for CliGate {
     fn begin_turn(&self) {
         self.checkpoints.begin_turn();
     }
+
+    fn observe_transcript(&self, messages: &[codeforme_core::Message]) {
+        self.permissions.observe_transcript(messages);
+    }
+
+    fn take_reports(&self) -> Vec<codeforme_core::GateReport> {
+        self.permissions.take_reports()
+    }
+
+    fn halt_reason(&self) -> Option<String> {
+        self.permissions.halt_reason()
+    }
 }
 
 pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
@@ -194,6 +208,9 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         let lsp = lsp.clone();
         move |path: &str| lsp.server_command(path)
     }));
+    if let Some(auto) = opts.auto {
+        permissions = permissions.with_auto(auto);
+    }
     if let Some(sink) = opts.fast_path_notices {
         permissions = permissions.with_fast_path_notice(Arc::new(move |req, why| {
             sink(&format!(
@@ -460,6 +477,7 @@ mod tests {
             lock: None,
             mode: Mode::Normal,
             permissions: PermissionsConfig::default(),
+            auto: None,
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             sandbox_network: true,
@@ -635,6 +653,7 @@ mod tests {
                 lock: None,
                 mode: Mode::Normal,
                 permissions: PermissionsConfig::default(),
+                auto: None,
                 sandbox: mode,
                 sandbox_write_paths: vec![],
                 sandbox_network: false,
@@ -739,6 +758,7 @@ mod tests {
             lock: None,
             mode: Mode::Normal,
             permissions: PermissionsConfig::default(),
+            auto: None,
             sandbox: SandboxMode::Off,
             sandbox_write_paths: vec![],
             sandbox_network: true,

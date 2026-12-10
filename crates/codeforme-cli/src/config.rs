@@ -593,6 +593,46 @@ cache_read = 0.0
     }
 
     #[test]
+    fn parses_the_auto_mode_settings() {
+        use codeforme_perm::auto::{ApprovalMode, SlotConfig};
+        let c = Config::parse(
+            r#"
+            [permissions]
+            mode = "auto"
+            [permissions.classifier]
+            provider = "local"
+            model = "judge"
+            stage2_max_tokens = 2048
+            [permissions.policy.block_rules]
+            extend = ["a"]
+            [permissions.policy.environment]
+            replace = ["b"]
+            "#,
+        )
+        .unwrap();
+        let p = &c.permissions;
+        assert_eq!(p.mode, ApprovalMode::Auto);
+        assert_eq!(p.classifier.provider.as_deref(), Some("local"));
+        assert_eq!(p.classifier.stage2_max_tokens, Some(2048));
+        assert_eq!(
+            p.policy.block_rules,
+            SlotConfig {
+                extend: vec!["a".into()],
+                replace: None
+            }
+        );
+        assert_eq!(p.policy.environment.replace, Some(vec!["b".to_string()]));
+        assert_eq!(Config::default().permissions.mode, ApprovalMode::Default);
+        for bad in [
+            "[permissions.classifier]\nmodle = \"x\"",
+            "[permissions.policy]\nblock = []",
+            "[permissions.policy.block_rules]\nadd = [\"x\"]",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_permissions_and_sandbox() {
         let c = Config::parse(
             r#"

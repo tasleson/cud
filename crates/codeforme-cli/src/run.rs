@@ -2,13 +2,13 @@
 
 use crate::agent_sandbox;
 use crate::config::Config;
-use crate::report::run_summary;
+use crate::report::{run_summary, verdict_line};
 use crate::sessions_cmd::open_store;
 use crate::setup::{Requested, Resume, SessionOptions, prepare};
 use crate::wiring::TtyPrompter;
 use crate::{AgentArgs, RunArgs};
 use anyhow::Result;
-use codeforme_core::{AgentEvent, CancellationToken, FinishReason, clip, plural};
+use codeforme_core::{AgentEvent, CancellationToken, FinishReason, VerdictOutcome, clip, plural};
 use codeforme_perm::{LintAccess, Mode, Prompter, UnavailablePrompter};
 use codeforme_usage::{Cost, count};
 use serde_json::json;
@@ -67,6 +67,8 @@ pub struct Job<'a> {
     pub agent: &'a AgentArgs,
     pub mode: Mode,
     pub resume: Resume,
+    /// `--auto`; the config's `permissions.mode` can also turn it on.
+    pub auto: bool,
     /// `Some` makes the turn inspect-only: no edits, no shell, and `lint` as given (see
     /// `ReviewLock`).
     pub review: Option<LintAccess>,
@@ -93,6 +95,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<ExitCode> {
         agent: &args.agent,
         mode,
         resume: Resume::from_flags(args.continue_latest, args.resume.as_deref()),
+        auto: args.auto,
         review: None,
     };
     Ok(ExitCode::from(execute(config, job).await?.code))
@@ -104,8 +107,12 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         agent: args,
         mode,
         resume,
+        auto,
         review,
     } = job;
+    // A review turn cannot run commands, so there is nothing for a classifier to judge.
+    let auto = review.is_none() && crate::auto::wanted(&config, auto);
+    crate::auto::check_mode(auto, mode)?;
     #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
     let mut requested = Requested {
         provider: args.provider.clone(),
@@ -134,6 +141,7 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         fast_path_notices: (args.verbose && !args.json).then(|| {
             Arc::new(|text: &str| eprintln!("[sandbox] {text}")) as codeforme_tools::NoticeSink
         }),
+        auto,
     };
     let mut session = prepared.open(&config, &options, prompt)?;
     session.review_lock.set(review);
@@ -222,6 +230,16 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
             }
             AgentEvent::CompactionFailed { error } => {
                 eprintln!("warning: could not compact the conversation: {error}");
+            }
+            AgentEvent::Verdict(v) => {
+                if wrote_text {
+                    println!();
+                    wrote_text = false;
+                }
+                // what the classifier let through is shown only on request
+                if verbose || v.outcome != VerdictOutcome::Allow {
+                    eprintln!("{}", verdict_line(&v));
+                }
             }
             AgentEvent::ToolResult {
                 name,

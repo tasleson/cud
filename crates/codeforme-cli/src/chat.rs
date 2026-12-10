@@ -143,6 +143,8 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
     } else {
         Mode::Normal
     };
+    let auto = crate::auto::wanted(&config, args.auto);
+    crate::auto::check_mode(auto, mode)?;
     let (tx, rx) = unbounded_channel::<Msg>();
     // Everything that wants the user's attention goes through the event channel, never to
     // stderr: the screen belongs to the TUI.
@@ -164,6 +166,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
             emit(Event::Notice(Notice::new(NoticeLevel::Warning, text)));
         })),
         fast_path_notices: None,
+        auto,
     };
 
     let workspace = std::env::current_dir()?;
@@ -178,6 +181,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         budget,
         today,
     )
+    .with_auto(auto)
     .with_carried(Cost(
         prepared
             .previous

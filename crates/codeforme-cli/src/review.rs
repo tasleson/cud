@@ -372,6 +372,7 @@ pub async fn review(config: Config, args: ReviewArgs) -> Result<ExitCode> {
         agent: &args.agent,
         mode,
         resume: Resume::New,
+        auto: false,
         review: Some(if args.lint {
             LintAccess::ByMode
         } else {
