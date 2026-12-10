@@ -37,6 +37,7 @@ fn request() -> ChatRequest {
         messages: vec![Message::user_text("hi")],
         tools: vec![],
         max_tokens: Some(100),
+        hints: Default::default(),
     }
 }
 

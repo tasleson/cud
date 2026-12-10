@@ -12,7 +12,7 @@
 
 use crate::agent::CHARS_PER_TOKEN;
 use crate::message::{ContentBlock, Message, Role};
-use crate::provider::ChatRequest;
+use crate::provider::{ChatRequest, RequestHints};
 use crate::text::clip;
 use crate::untrusted::fence_untrusted;
 use serde::{Deserialize, Serialize};
@@ -306,6 +306,7 @@ pub fn summary_request(
         messages: vec![Message::user_text(prompt)],
         tools: Vec::new(),
         max_tokens,
+        hints: RequestHints::default(),
     }
 }
 

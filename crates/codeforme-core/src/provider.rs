@@ -28,6 +28,18 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
+/// Optional requests to the provider about how to serve one call. A provider that cannot
+/// act on one ignores it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestHints {
+    /// Mark the system prompt as a cache prefix, so a second request that differs only
+    /// after it (the classifier's second stage) reads it from the cache.
+    pub cache_system: bool,
+    /// No extended thinking: for short calls whose whole answer must fit a small
+    /// `max_tokens`.
+    pub no_thinking: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub model: String,
@@ -38,6 +50,7 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     /// Output cap; `None` lets the provider/server choose its default.
     pub max_tokens: Option<u32>,
+    pub hints: RequestHints,
 }
 
 /// Normalized streaming events.

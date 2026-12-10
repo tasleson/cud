@@ -6,7 +6,7 @@ use crate::compact::{
     plan_compaction, should_compact, summary_message, summary_request, transcript_budget,
 };
 use crate::message::{ContentBlock, Message, StopReason};
-use crate::provider::{ChatRequest, Provider, ProviderError, StreamEvent};
+use crate::provider::{ChatRequest, Provider, ProviderError, RequestHints, StreamEvent};
 use crate::tool::{ToolContext, ToolGate, ToolRegistry};
 use codeforme_usage::{RequestKind, RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
@@ -589,6 +589,7 @@ impl Agent {
             messages: messages.to_vec(),
             tools: self.tools.specs(),
             max_tokens: self.config.max_tokens,
+            hints: RequestHints::default(),
         }
     }
 

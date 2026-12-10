@@ -207,16 +207,29 @@ fn merge_same_role(messages: Vec<Value>) -> Vec<Value> {
 /// `tool_choice` (both rejected by current models); tools are sent in the order given,
 /// which the caller keeps sorted so the cached prefix is byte-stable.
 pub fn build_request_body(req: &ChatRequest, config: &AnthropicConfig) -> Value {
+    let system = if req.hints.cache_system {
+        // an explicit breakpoint: a later request with the same system prompt and another
+        // ending still reads it from the cache
+        json!([{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}])
+    } else {
+        json!(req.system)
+    };
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
-        "system": req.system,
+        "system": system,
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": config.effort.as_str()},
         "cache_control": {"type": "ephemeral"},
         "messages": merge_same_role(req.messages.iter().filter_map(message_json).collect()),
     });
+    if req.hints.no_thinking {
+        // a plain request: nothing may eat into a small `max_tokens`
+        let fields = body.as_object_mut().expect("the body is an object");
+        fields.remove("thinking");
+        fields.remove("output_config");
+    }
     if !req.tools.is_empty() {
         body["tools"] = req
             .tools
@@ -299,6 +312,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: None,
+            hints: Default::default(),
         }
     }
 
@@ -320,6 +334,25 @@ mod tests {
             json!({"type": "thinking", "thinking": "t", "signature": "sig"})
         );
         assert_eq!(body["messages"][2]["content"][0]["is_error"], true);
+    }
+
+    #[test]
+    fn hints_mark_the_system_prompt_and_drop_thinking() {
+        let plain = build_request_body(&req(), &AnthropicConfig::default());
+        assert_eq!(plain["system"], "sys");
+        let mut r = req();
+        r.hints = codeforme_core::RequestHints {
+            cache_system: true,
+            no_thinking: true,
+        };
+        let body = build_request_body(&r, &AnthropicConfig::default());
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}])
+        );
+        assert!(body.get("thinking").is_none() && body.get("output_config").is_none());
+        // the rest of the request is untouched
+        assert_eq!(body["messages"], plain["messages"]);
     }
 
     #[test]

@@ -701,6 +701,7 @@ mod tests {
             messages,
             tools: agent_tools(&r),
             max_tokens: None,
+            hints: Default::default(),
         };
         let before = bodies(&request(messages.clone()));
         assert_eq!(before, bodies(&request(loaded)));
@@ -754,6 +755,7 @@ mod tests {
             messages,
             tools: agent_tools(&r),
             max_tokens: None,
+            hints: Default::default(),
         };
         let before = bodies(&request(messages.clone(), "claude-opus-5-5"));
         let after = bodies(&request(loaded.clone(), "claude-opus-5-5"));
@@ -910,6 +912,7 @@ mod tests {
             messages: sent.messages.clone(),
             tools: agent_tools(&r),
             max_tokens: None,
+            hints: Default::default(),
         });
         assert_no_orphan_results(&anthropic_body, &openai_body);
         // and what the second run saved loads back the same

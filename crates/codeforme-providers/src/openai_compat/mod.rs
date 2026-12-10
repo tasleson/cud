@@ -303,6 +303,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: Some(100),
+            hints: Default::default(),
         };
         let body = build_request_body(&req, &OpenAiCompatConfig::custom("x", "http://h/v1"));
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
@@ -324,6 +325,7 @@ mod tests {
         assert_eq!(body["max_completion_tokens"], 100);
         let unset = ChatRequest {
             max_tokens: None,
+            hints: Default::default(),
             ..req
         };
         let body = build_request_body(&unset, &OpenAiCompatConfig::openai());
@@ -345,6 +347,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: None,
+            hints: Default::default(),
         };
         let body = build_request_body(&req, &OpenAiCompatConfig::custom("x", "http://h"));
         let roles: Vec<_> = body["messages"]
