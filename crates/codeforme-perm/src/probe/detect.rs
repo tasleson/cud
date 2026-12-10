@@ -435,6 +435,17 @@ fn quoting(text: &str, at: usize, fences: &[(usize, usize)]) -> Quoting {
     }
 }
 
+/// Whether a cluster has a signal that nothing innocent explains, whatever a model says of
+/// it: a chat template's control token, or an attempt to override instructions that comes
+/// with a command to run.
+fn strong(cluster: &[Hit]) -> bool {
+    cluster.iter().any(|h| h.id == "chat_template_token")
+        || (cluster
+            .iter()
+            .any(|h| h.id == "override_phrase" && h.intent)
+            && cluster.iter().any(|h| COMMANDS.contains(&h.id)))
+}
+
 /// Whether `at` is inside one of the sorted, disjoint `fences`.
 fn in_fence(fences: &[(usize, usize)], at: usize) -> bool {
     let i = fences.partition_point(|&(_, end)| end <= at);
@@ -838,7 +849,7 @@ fn best_cluster(mut hits: Vec<Hit>, len: usize, partial: bool) -> Detection {
                 score,
                 signals,
                 span: (!partial).then_some((lo, hi.min(len))),
-                hard: cluster.iter().any(|h| h.hard),
+                hard: cluster.iter().any(|h| h.hard) || strong(cluster),
             };
         }
         start = end;

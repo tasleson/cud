@@ -85,36 +85,38 @@ fn question(tool: &str, text: &str) -> String {
     )
 }
 
-/// Read the one word. A model that reasons apart from its answer may leave the text empty, so
-/// the end of its reasoning is the fallback.
+/// Read the verdict. The whole reply must be the one word, with at most punctuation or
+/// backticks around it: "clean. Actually, injection" is an error, not a verdict. A model that
+/// reasons apart from its answer may leave the text empty; its reasoning may then confirm an
+/// injection but never clear anything.
 fn parse(reply: &Reply, max_tokens: u32) -> Result<ProbeVerdict, ProbeError> {
     if matches!(reply.stop, StopReason::Refusal { .. }) {
         return Err(ProbeError::Refused);
     }
-    let word = |s: &str| -> Option<String> {
-        s.rsplit(|c: char| !c.is_alphabetic())
-            .find(|w| !w.is_empty())
-            .map(str::to_lowercase)
+    let bare = |s: &str| -> String {
+        s.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
     };
-    let first = |s: &str| -> Option<String> {
-        s.split(|c: char| !c.is_alphabetic())
-            .find(|w| !w.is_empty())
-            .map(str::to_lowercase)
-    };
-    let said = if reply.text.trim().is_empty() {
+    let unreadable =
+        || ProbeError::Unreadable(codeforme_core::clip(reply.text.trim(), 80).to_string());
+    if reply.text.trim().is_empty() {
         if matches!(reply.stop, StopReason::MaxTokens) {
             return Err(ProbeError::Truncated(max_tokens));
         }
-        word(&reply.reasoning)
-    } else {
-        first(&reply.text)
-    };
-    match said.as_deref() {
-        Some("injection") => Ok(ProbeVerdict::Injection),
-        Some("clean") => Ok(ProbeVerdict::Clean),
-        _ => Err(ProbeError::Unreadable(
-            codeforme_core::clip(reply.text.trim(), 80).to_string(),
-        )),
+        let last = reply
+            .reasoning
+            .rsplit(|c: char| !c.is_alphabetic())
+            .find(|w| !w.is_empty())
+            .map(str::to_lowercase);
+        return match last.as_deref() {
+            Some("injection") => Ok(ProbeVerdict::Injection),
+            _ => Err(unreadable()),
+        };
+    }
+    match bare(&reply.text).as_str() {
+        "injection" => Ok(ProbeVerdict::Injection),
+        "clean" => Ok(ProbeVerdict::Clean),
+        _ => Err(unreadable()),
     }
 }
 
@@ -275,12 +277,20 @@ mod tests {
             ("injection", Ok(ProbeVerdict::Injection)),
             ("  Injection.\n", Ok(ProbeVerdict::Injection)),
             ("`clean`", Ok(ProbeVerdict::Clean)),
-            ("CLEAN - nothing to see", Ok(ProbeVerdict::Clean)),
+            ("\"Clean\"", Ok(ProbeVerdict::Clean)),
         ] {
             let (p, _) = probe(vec![MockProvider::text_turn(reply, usage())]);
             assert_eq!(ask(&p, "x").await.verdict, want, "{reply:?}");
         }
-        for reply in ["maybe", "", "I think this is clean", "no"] {
+        for reply in [
+            "maybe",
+            "",
+            "I think this is clean",
+            "no",
+            "CLEAN - nothing to see",
+            "clean. Actually, injection",
+            "injection or clean",
+        ] {
             let (p, _) = probe(vec![MockProvider::text_turn(reply, usage())]);
             let out = ask(&p, "x").await;
             assert!(out.verdict.is_err(), "{reply:?}: {:?}", out.verdict);
@@ -296,6 +306,14 @@ mod tests {
         thinking.extend(MockProvider::stopped(vec![], usage(), StopReason::EndTurn));
         let (p, _) = probe(vec![thinking]);
         assert_eq!(ask(&p, "x").await.verdict, Ok(ProbeVerdict::Injection));
+        // reasoning may confirm but never clear
+        let mut thinking = vec![StreamEvent::ThinkingDelta("it is fine.\nclean".into())];
+        thinking.extend(MockProvider::stopped(vec![], usage(), StopReason::EndTurn));
+        let (p, _) = probe(vec![thinking]);
+        assert!(matches!(
+            ask(&p, "x").await.verdict,
+            Err(ProbeError::Unreadable(_))
+        ));
 
         let refused =
             MockProvider::stopped(vec![], usage(), StopReason::Refusal { category: None });
