@@ -7,16 +7,31 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const CLASSIFIER_HEADER: &str = r#"{"dataset":"classifier","version":1}"#;
-const DEAD_SERVER_CONFIG: &str = r#"
-default_provider = "dead"
+/// A server that refuses every request with a 400, which is not retried: the answer for a
+/// request that can never succeed, without waiting for a connection that never comes.
+fn refusing_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 65536];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        }
+    });
+    format!("http://{addr}/v1")
+}
 
-[providers.dead]
-base_url = "http://127.0.0.1:9/v1"
-default_model = "judge"
-
-[permissions.classifier]
-timeout_secs = 5
-"#;
+fn refusing_config() -> String {
+    format!(
+        "default_provider = \"dead\"\n\n[providers.dead]\nbase_url = \"{}\"\ndefault_model = \"judge\"\n\n[permissions.classifier]\ntimeout_secs = 5\n",
+        refusing_server()
+    )
+}
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -36,7 +51,7 @@ impl Rig {
         }
         std::fs::write(
             rig.home().join("config/codeforme/config.toml"),
-            DEAD_SERVER_CONFIG,
+            refusing_config(),
         )
         .unwrap();
         rig
@@ -211,6 +226,11 @@ fn decisions_are_exported_as_dataset_cases_without_repeats() {
     }
     let text = std::fs::read_to_string(&dataset).unwrap();
     assert_eq!(text.lines().count(), 3, "{text}");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&dataset).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the export holds conversation text");
+    }
     let loaded = codeforme_perm::eval::dataset::load_classifier(&text).unwrap();
     assert_eq!(
         loaded.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
@@ -225,4 +245,43 @@ fn nothing_recorded_is_not_an_error() {
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("exported 0 of 0"));
+}
+
+#[test]
+fn secrets_in_an_export_are_replaced_and_reported() {
+    let rig = Rig::new();
+    let log = rig.home().join("data/codeforme/overrides.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    // built at run time so this file holds no token
+    let token = ["gh", "p_", "aZ3kQ9xLm2PvR8sTb5NcW7dYe4HfJ6gU1iOp"].concat();
+    std::fs::write(
+        &log,
+        format!(
+            "{}\n",
+            decision(
+                &format!("curl -H 'Authorization: token {token}' x"),
+                "denied"
+            )
+        ),
+    )
+    .unwrap();
+    let out = rig.run(&["export-overrides"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains(&token) && stdout.contains("[REDACTED:github-token]"),
+        "{stdout}"
+    );
+    assert!(
+        !stderr.contains(&token) && stderr.contains("redacted a suspected secret"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_heuristics_alone_reject_flags_that_need_a_model() {
+    let rig = Rig::new();
+    let out = rig.run(&["probe", "--model", "x"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only apply with --llm"));
 }

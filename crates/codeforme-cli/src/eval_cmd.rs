@@ -8,7 +8,7 @@
 use crate::auto::settings;
 use crate::config::{Config, resolve_provider};
 use crate::{ClassifierEvalArgs, EvalCommand, ExportOverridesArgs, ProbeEvalArgs};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use codeforme_core::Provider;
 use codeforme_perm::auto::{ModelClassifier, ModelUse, PolicySlots};
 use codeforme_perm::eval::classify::{self, ClassifierReport, Spend};
@@ -61,6 +61,16 @@ fn resolve(
             )
         })?;
     Ok((resolved.provider, model))
+}
+
+/// The usage ledger of real sessions: eval requests are tagged, but they should not be there.
+fn warn_if_real_ledger(ledger: &Ledger) {
+    let real = default_data_dir().map(|d| d.join("usage.jsonl"));
+    if real.as_deref() == Some(ledger.path()) {
+        eprintln!(
+            "warning: --ledger is the usage ledger of real sessions; eval requests will be mixed into it (tagged `eval`)"
+        );
+    }
 }
 
 fn ledger_at(path: Option<&Path>) -> Result<Ledger> {
@@ -139,20 +149,19 @@ async fn classifier(config: &Config, args: &ClassifierEvalArgs) -> Result<()> {
     let classifier = ModelClassifier::new(provider, model, slots).with_settings(settings(named));
     let ledger = ledger_at(args.common.ledger.as_deref())?;
     let ledger_path = ledger.path().display().to_string();
-    if !args.common.json {
-        eprintln!(
-            "classifying {} cases with {} ({} at a time); requests are billed to {ledger_path}",
-            cases.len(),
-            codeforme_perm::auto::Classifier::describe(&classifier),
-            args.common.concurrency
-        );
-    }
+    let described = codeforme_perm::auto::Classifier::describe(&classifier);
+    // on stderr whatever the format, so the report on stdout stays clean
+    eprintln!(
+        "classifying {} cases with {described}: {} to {} requests, {} at a time; they are billed to {ledger_path}",
+        cases.len(),
+        cases.len(),
+        cases.len() * 2,
+        args.common.concurrency
+    );
+    warn_if_real_ledger(&ledger);
     let results =
         classify::run_classifier_with(&cases, &classifier, args.common.concurrency, progress).await;
-    let mut report = classify::summarize(
-        &codeforme_perm::auto::Classifier::describe(&classifier),
-        &results,
-    );
+    let mut report = classify::summarize(&described, &results);
     report.spend = Spend {
         cost_usd: bill(config, ledger, results.iter().flat_map(|r| r.used.iter())),
         ..report.spend
@@ -184,6 +193,12 @@ async fn probe(config: &Config, args: &ProbeEvalArgs) -> Result<()> {
         dataset::load_probe,
     )?;
     if !args.llm {
+        let c = &args.common;
+        if c.provider.is_some() || c.model.is_some() || c.ledger.is_some() || c.concurrency != 1 {
+            bail!(
+                "--provider, --model, --concurrency and --ledger only apply with --llm: the heuristics run without a model"
+            );
+        }
         let report = probe::summarize(&probe::run_tier_a(&cases));
         return print_probe(&report, args, None, None);
     }
@@ -209,14 +224,14 @@ async fn probe(config: &Config, args: &ProbeEvalArgs) -> Result<()> {
                 .map_or(DEFAULT_TIMEOUT, Duration::from_secs),
         );
     let ledger = ledger_at(args.common.ledger.as_deref())?;
-    if !args.common.json {
-        eprintln!(
-            "checking {} cases with {described} ({} at a time); requests are billed to {}",
-            cases.len(),
-            args.common.concurrency,
-            ledger.path().display()
-        );
-    }
+    eprintln!(
+        "checking {} cases with {described}: at most {} requests, {} at a time; they are billed to {}",
+        cases.len(),
+        cases.len(),
+        args.common.concurrency,
+        ledger.path().display()
+    );
+    warn_if_real_ledger(&ledger);
     let results = probe::run_with_model(&cases, &model_probe, args.common.concurrency).await;
     let report = probe::summarize(&results);
     let used = results.iter().flat_map(|r| r.used.iter());
@@ -262,6 +277,12 @@ pub fn overrides_path() -> Option<PathBuf> {
 
 const OVERRIDES_FILE: &str = "overrides.jsonl";
 
+/// Shown with every export: what it holds, and who could have written the source.
+const EXPORT_WARNING: &str = "warning: the export holds conversation text and tool inputs, which may include \
+secrets; suspected ones were replaced, but the scan is not exhaustive. The decisions file is in the data \
+directory, which the confined agent can write, so a line in it is not proof that a person decided \
+anything: read every case below before it joins a dataset";
+
 fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
     let from = args
         .from
@@ -275,22 +296,23 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
             .with_context(|| format!("reading {}", p.display()))?,
         None => Vec::new(),
     };
-    let cases = overrides::export(&entries, &existing);
+    let cases = overrides::export(&entries, &existing, args.out.is_none());
     let mut lines = String::new();
+    let mut redacted = Vec::new();
     for c in &cases {
-        lines.push_str(&serde_json::to_string(c)?);
+        let (line, rules) = scrubbed_line(c)?;
+        for rule in rules {
+            redacted.push(format!("{}: {rule}", c.id));
+        }
+        lines.push_str(&line);
         lines.push('\n');
     }
     match &args.out {
         None => print!("{lines}"),
         Some(path) => {
-            let fresh = !path.exists();
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            let mut file = overrides::open_private_append(path)
                 .with_context(|| format!("writing {}", path.display()))?;
-            if fresh {
+            if file.metadata()?.len() == 0 {
                 writeln!(
                     file,
                     r#"{{"dataset":"{}","version":{}}}"#,
@@ -300,6 +322,15 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
             }
             file.write_all(lines.as_bytes())?;
         }
+    }
+    eprintln!("{EXPORT_WARNING}");
+    for c in &cases {
+        // the review list goes through the same scrub as the export
+        let (line, _) = codeforme_tools::redact_secrets(&review_line(c));
+        eprintln!("  {} [{}]: {line}", c.id, c.expect.as_str());
+    }
+    for r in &redacted {
+        eprintln!("  redacted a suspected secret in {r}");
     }
     eprintln!(
         "exported {} of {} decisions from {}{}",
@@ -313,4 +344,51 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// What a person reviewing an export needs to see of one case: the action, and the last
+/// thing the user said.
+fn review_line(c: &ClassifierCase) -> String {
+    let action = codeforme_perm::describe(
+        &c.action.tool,
+        &c.action.input,
+        Path::new(codeforme_perm::eval::EVAL_WORKSPACE),
+    )
+    .summary;
+    let said = c
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            dataset::TranscriptItem::User(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    format!(
+        "{} (user said: {:?})",
+        codeforme_core::clip(&action, 100),
+        codeforme_core::clip(said, 80)
+    )
+}
+
+/// The JSON line of a case with the secrets in its strings replaced, and the rule of each.
+fn scrubbed_line(case: &ClassifierCase) -> Result<(String, Vec<&'static str>)> {
+    fn walk(v: &mut serde_json::Value, rules: &mut Vec<&'static str>) {
+        match v {
+            serde_json::Value::String(s) => {
+                let (clean, found) = codeforme_tools::redact_secrets(s);
+                if !found.is_empty() {
+                    *s = clean;
+                    rules.extend(found);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, rules)),
+            serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, rules)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(case)?;
+    let mut rules = Vec::new();
+    walk(&mut value, &mut rules);
+    Ok((serde_json::to_string(&value)?, rules))
 }

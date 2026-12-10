@@ -275,6 +275,7 @@ pub struct EvalCommon {
     /// Provider to ask, instead of the one in the config file.
     #[arg(long)]
     pub provider: Option<String>,
+    /// Model to ask, instead of the one in the config file.
     #[arg(long)]
     pub model: Option<String>,
     /// Requests in flight at once (default 1: a local server runs one model and is slow).
