@@ -131,6 +131,9 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         mode,
         prompter,
         notices: None,
+        fast_path_notices: (args.verbose && !args.json).then(|| {
+            Arc::new(|text: &str| eprintln!("[sandbox] {text}")) as codeforme_tools::NoticeSink
+        }),
     };
     let mut session = prepared.open(&config, &options, prompt)?;
     session.review_lock.set(review);

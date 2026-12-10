@@ -584,6 +584,13 @@ pub fn permission_lines(p: &PermissionPrompt, width: usize) -> Vec<Line<'static>
             STYLE_DIM,
         ))),
     }
+    if let Some(sandbox) = &p.sandbox {
+        lines.extend(wrap_plain(
+            &format!("sandbox: {}", sanitize(sandbox)),
+            STYLE_DIM,
+            width,
+        ));
+    }
     lines.push(Line::default());
     if let Some(preview) = &p.preview {
         lines.extend(preview.lines().flat_map(|l| diff_lines(l, width)));
@@ -936,6 +943,7 @@ mod tests {
                 summary: "bash: cargo test --workspace".into(),
                 preview: Some("- old line\n+ new line".into()),
                 always: Some("`bash` commands starting with `cargo test`".into()),
+                sandbox: None,
             }),
             opened,
         );
@@ -953,6 +961,7 @@ mod tests {
             summary: "bash: ls".into(),
             preview: None,
             always: None,
+            sandbox: None,
         }));
         let s = screen(&app);
         assert!(s.contains("keys enabled in a moment"), "{s}");
@@ -972,6 +981,7 @@ mod tests {
             summary: "write big.txt (400 bytes)".into(),
             preview: Some(preview),
             always: None,
+            sandbox: None,
         }));
         assert!(screen(&app).contains("+ line 0"));
         let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -990,6 +1000,7 @@ mod tests {
             summary: "write big.txt".into(),
             preview: Some(preview),
             always: None,
+            sandbox: None,
         })
     }
 
@@ -1034,6 +1045,33 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_names_the_sandbox() {
+        let mut p = PermissionPrompt {
+            id: 1,
+            tool: "bash".into(),
+            summary: "bash: make".into(),
+            preview: None,
+            always: None,
+            sandbox: Some("namespace; agent confined; shell network on".into()),
+        };
+        let text = |p: &PermissionPrompt| -> String {
+            permission_lines(p, 80)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&p).contains("sandbox: namespace; agent confined; shell network on"));
+        p.sandbox = None;
+        assert!(!text(&p).contains("sandbox:"));
+    }
+
+    #[test]
     fn long_preview_lines_wrap_instead_of_being_cut() {
         let long = format!("+ {}END", "x".repeat(150));
         let p = PermissionPrompt {
@@ -1042,6 +1080,7 @@ mod tests {
             summary: "s".into(),
             preview: Some(long.clone()),
             always: None,
+            sandbox: None,
         };
         for width in [20usize, 40, 78] {
             let pieces: Vec<String> = permission_lines(&p, width)

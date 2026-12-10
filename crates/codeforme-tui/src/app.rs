@@ -335,6 +335,8 @@ pub struct PermissionPrompt {
     pub preview: Option<String>,
     /// What answering "always" would allow; `None` when not offered.
     pub always: Option<String>,
+    /// The sandbox the call would run under.
+    pub sandbox: Option<String>,
 }
 
 /// What undoing would do, for the confirmation modal.
@@ -1477,6 +1479,7 @@ mod tests {
             summary: "edit a.rs".into(),
             preview: Some("- old\n+ new".into()),
             always: always.map(Into::into),
+            sandbox: None,
         }
     }
 

@@ -73,6 +73,7 @@ impl Prompter for TuiPrompter {
             summary: request.summary.clone(),
             preview: request.preview.clone(),
             always: always.map(str::to_string),
+            sandbox: request.sandbox.clone(),
         }));
         tokio::select! {
             answer = rx => answer.unwrap_or(Answer::Unavailable),

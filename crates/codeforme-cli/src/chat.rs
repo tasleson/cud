@@ -163,6 +163,7 @@ pub async fn chat(config: Config, args: ChatArgs) -> Result<ExitCode> {
         notices: Some(Arc::new(move |text: &str| {
             emit(Event::Notice(Notice::new(NoticeLevel::Warning, text)));
         })),
+        fast_path_notices: None,
     };
 
     let workspace = std::env::current_dir()?;

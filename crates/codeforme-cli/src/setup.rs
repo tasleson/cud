@@ -168,6 +168,9 @@ pub struct SessionOptions {
     pub prompter: Arc<dyn Prompter>,
     /// Where tools send warnings for the user (stderr when `None`).
     pub notices: Option<NoticeSink>,
+    /// Where calls the sandbox let through without a question are noted (`run --verbose`);
+    /// nothing is shown when `None`.
+    pub fast_path_notices: Option<NoticeSink>,
 }
 
 /// A started or resumed conversation, ready for turns.
@@ -432,6 +435,8 @@ impl Prepared {
             web: config.web_settings()?,
             prompter: options.prompter.clone(),
             notices: options.notices.clone(),
+            agent_confined: agent_sandbox::state() == agent_sandbox::AgentState::Confined,
+            fast_path_notices: options.fast_path_notices.clone(),
         })?;
         // a fallback or a refusal is something the user must see, not only the log
         warnings.extend(wiring.sandbox.warning.clone());
@@ -628,6 +633,8 @@ mod tests {
             web: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
         })
         .unwrap();
         let sink = w.conversation.clone();
@@ -931,6 +938,8 @@ mod tests {
             web: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
         })
         .unwrap();
         w.registry.specs()
@@ -1139,6 +1148,8 @@ mod tests {
             web: Default::default(),
             prompter: Arc::new(UnavailablePrompter),
             notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
         };
         let err = wire(opts(None)).err().expect("refused").to_string();
         assert!(err.contains("is in use by"), "{err}");

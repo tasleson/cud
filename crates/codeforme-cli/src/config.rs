@@ -613,6 +613,9 @@ cache_read = 0.0
         .unwrap();
         assert_eq!(c.sandbox, SandboxMode::Off);
         assert_eq!(c.permissions.rules.len(), 2);
+        assert!(c.permissions.trust_containment, "on unless switched off");
+        let off = Config::parse("[permissions]\ntrust_containment = false").unwrap();
+        assert!(!off.permissions.trust_containment);
         assert_eq!(c.permissions.rules[0].pattern.as_deref(), Some("cargo *"));
         assert_eq!(Config::default().sandbox, SandboxMode::Auto);
         for bad in [

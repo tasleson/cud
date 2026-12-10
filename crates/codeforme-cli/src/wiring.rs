@@ -4,12 +4,13 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
 use codeforme_perm::{
-    Answer, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request, ReviewLock,
+    Answer, Containment, Mode, PermissionGate, PermissionsConfig, Policy, Prompter, Request,
+    ReviewLock, SandboxBackend,
 };
 use codeforme_sandbox::launch::Helper;
 use codeforme_tools::{
-    BackendReport, Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink, SandboxConfig,
-    SandboxMode, SandboxTuning, SessionLock, SessionMeta, ToolEnv, Web, WebSettings,
+    BackendKind, BackendReport, Checkpoints, ConversationWriter, Lsp, LspConfig, NoticeSink,
+    SandboxConfig, SandboxMode, SandboxTuning, SessionLock, SessionMeta, ToolEnv, Web, WebSettings,
     backend_report, registry_with_lsp,
 };
 use serde_json::Value;
@@ -59,6 +60,33 @@ pub struct WiringOptions<'a> {
     pub prompter: Arc<dyn Prompter>,
     /// Where warnings for the user go (stderr when `None`).
     pub notices: Option<NoticeSink>,
+    /// The agent process itself runs in the namespace sandbox (see `agent_sandbox`).
+    pub agent_confined: bool,
+    /// Told, for `run --verbose`, about each call the sandbox let through without a
+    /// question. Nothing is said without it.
+    pub fast_path_notices: Option<NoticeSink>,
+}
+
+/// The containment the permission engine may rely on, from the backend that was really
+/// chosen and the settings that shape it: the same values the shell tools are built with.
+fn containment(
+    report: &BackendReport,
+    config: &SandboxConfig,
+    agent_confined: bool,
+) -> Containment {
+    Containment {
+        backend: match report.kind {
+            BackendKind::Namespace => SandboxBackend::Namespace,
+            BackendKind::Landlock => SandboxBackend::Landlock,
+            BackendKind::Off | BackendKind::Unavailable | BackendKind::Refused => {
+                SandboxBackend::Unrestricted
+            }
+        },
+        agent_confined,
+        shell_network: config.network,
+        extra_write_paths: !config.extra_write_paths.is_empty(),
+        git_writable: config.tuning.git_writable,
+    }
 }
 
 /// Permission checks plus the turn signal for checkpoints.
@@ -129,12 +157,25 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
     tracing::info!("shell sandbox: {}", sandbox_report.summary);
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
     let web = Web::new(opts.web).map_err(anyhow::Error::msg)?;
-    let registry = registry_with_lsp(env, sandbox, &lsp, &web);
-    let policy = Policy::new(opts.permissions, opts.mode)?;
-    let permissions = PermissionGate::new(policy, opts.prompter).with_lsp_command(Arc::new({
+    let policy = Policy::new(opts.permissions, opts.mode)?.with_containment(containment(
+        &sandbox_report,
+        &sandbox,
+        opts.agent_confined,
+    ));
+    let mut permissions = PermissionGate::new(policy, opts.prompter).with_lsp_command(Arc::new({
         let lsp = lsp.clone();
         move |path: &str| lsp.server_command(path)
     }));
+    if let Some(sink) = opts.fast_path_notices {
+        permissions = permissions.with_fast_path_notice(Arc::new(move |req, why| {
+            sink(&format!(
+                "allowed without asking: {} ({})",
+                req.summary,
+                why.reason()
+            ));
+        }));
+    }
+    let registry = registry_with_lsp(env, sandbox, &lsp, &web);
     let review_lock = permissions.review_lock();
     let gate = Arc::new(CliGate {
         permissions,
@@ -177,6 +218,9 @@ pub fn format_question(req: &Request, always: Option<&str>) -> String {
         for l in p.lines() {
             s.push_str(&format!("    {l}\n"));
         }
+    }
+    if let Some(sandbox) = &req.sandbox {
+        s.push_str(&format!("  sandbox: {sandbox}\n"));
     }
     match always {
         Some(scope) => s.push_str(&format!(
@@ -301,7 +345,15 @@ mod tests {
                 && q.contains("[y]es / [n]o / [a]lways"),
             "{q}"
         );
+        let mut sandboxed = req.clone();
+        sandboxed.sandbox = Some("namespace; agent confined; shell network on".into());
+        let q = format_question(&sandboxed, None);
+        assert!(
+            q.contains("    + y\n  sandbox: namespace; agent confined; shell network on\n"),
+            "{q}"
+        );
         let q = format_question(&req, None);
+        assert!(!q.contains("sandbox:"), "{q}");
         assert!(!q.contains("lways") && q.ends_with("[y]es / [n]o: "), "{q}");
     }
 
@@ -390,6 +442,8 @@ mod tests {
             web: Default::default(),
             prompter: Arc::new(Switch(AtomicBool::new(false))),
             notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
         })
         .unwrap();
         let names: Vec<String> = w.registry.specs().into_iter().map(|s| s.name).collect();
@@ -414,6 +468,110 @@ mod tests {
         }
         // nothing was started, and shutting down is harmless
         w.lsp.shutdown().await;
+    }
+
+    fn report(kind: BackendKind) -> BackendReport {
+        BackendReport {
+            kind,
+            summary: String::new(),
+            warning: None,
+        }
+    }
+
+    /// The permission engine is told what the sandbox really is, from the backend that was
+    /// chosen and from the same settings the shell tools are built with.
+    #[test]
+    fn containment_follows_the_real_backend_and_settings() {
+        use BackendKind::*;
+        let plain = SandboxConfig {
+            network: false,
+            ..SandboxConfig::default()
+        };
+        let extra = SandboxConfig {
+            extra_write_paths: vec!["/home/u/.cargo".into()],
+            ..plain.clone()
+        };
+        let git = SandboxConfig {
+            tuning: SandboxTuning {
+                git_writable: true,
+                ..SandboxTuning::default()
+            },
+            ..plain.clone()
+        };
+        let shared = SandboxConfig {
+            network: true,
+            ..plain.clone()
+        };
+        // (backend, settings, agent confined, backend, shell contained)
+        for (kind, config, confined, backend, contained) in [
+            (Namespace, &plain, true, SandboxBackend::Namespace, true),
+            (Namespace, &plain, false, SandboxBackend::Namespace, false),
+            (Namespace, &shared, true, SandboxBackend::Namespace, false),
+            (Namespace, &extra, true, SandboxBackend::Namespace, false),
+            (Namespace, &git, true, SandboxBackend::Namespace, false),
+            (Landlock, &plain, true, SandboxBackend::Landlock, false),
+            (Off, &plain, true, SandboxBackend::Unrestricted, false),
+            (
+                Unavailable,
+                &plain,
+                true,
+                SandboxBackend::Unrestricted,
+                false,
+            ),
+            (Refused, &plain, true, SandboxBackend::Unrestricted, false),
+        ] {
+            let c = containment(&report(kind), config, confined);
+            assert_eq!(c.backend, backend, "{kind:?}");
+            assert_eq!(c.shell_is_contained(), contained, "{kind:?} {c:?}");
+        }
+    }
+
+    /// Without a namespace backend, a confined agent and no network still asks; the
+    /// fast path is not reachable by settings alone.
+    #[tokio::test]
+    async fn no_namespace_backend_means_every_call_still_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        for mode in [SandboxMode::Off, SandboxMode::Landlock] {
+            let w = wire(WiringOptions {
+                workspace_root: &ws,
+                sessions_dir: dir.path().join("sessions"),
+                meta: SessionMeta {
+                    id: format!("sess-{mode:?}"),
+                    started_at: 1,
+                    ..SessionMeta::default()
+                },
+                resume: false,
+                lock: None,
+                mode: Mode::Normal,
+                permissions: PermissionsConfig::default(),
+                sandbox: mode,
+                sandbox_write_paths: vec![],
+                sandbox_network: false,
+                sandbox_hide_paths: vec![],
+                sandbox_tuning: SandboxTuning::default(),
+                scrub_env: vec![],
+                lsp: Default::default(),
+                web: Default::default(),
+                prompter: Arc::new(codeforme_perm::UnavailablePrompter),
+                notices: None,
+                agent_confined: true,
+                fast_path_notices: Some(Arc::new(|t: &str| panic!("unexpected fast path: {t}"))),
+            })
+            .unwrap();
+            let ctx = ToolContext::new(&ws);
+            for (tool, input) in [
+                ("bash", json!({"command": "ls"})),
+                ("write", json!({"path": "a", "content": ""})),
+            ] {
+                let err = w.gate.authorize(tool, &input, &ctx).await.unwrap_err();
+                assert!(
+                    err.contains("needs the user's approval"),
+                    "{mode:?} {tool}: {err}"
+                );
+            }
+        }
     }
 
     fn usage() -> TokenUsage {
@@ -502,6 +660,8 @@ mod tests {
             web: Default::default(),
             prompter: switch.clone(),
             notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
         })
         .unwrap();
 
