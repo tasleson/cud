@@ -359,12 +359,17 @@ walk past the classifier, and says which: a rule for every call or every program
 interpreter given any code or script (`python *`, `node *`, `perl -e *`), a shell or wrapper
 (`bash *`, `sudo *`, `env *`, `xargs *`), and runners (`npm run *`, `npx *`, `cargo run *`,
 `make *`, `go run *`), tools that a flag turns into a way to run any program (`git *`, `tar *`,
-`rsync *`) and container or cluster tools with the subcommand left open (`docker *`,
+`rsync *`; a globbed git rule is kept only for `status`, `rev-parse`, `ls-files`,
+`describe`, `merge-base` and `show-ref`, since flags after other subcommands run commands or
+write files) and container or cluster tools with the subcommand left open (`docker *`,
 `kubectl *`, `podman run *`); `permissions.default = "allow"` is treated as `ask`. Exact
 commands and narrow prefixes (`cargo build *`, `npm run build`, `python3 -m pytest *`,
-`git log *`) stay. Note that the narrow rules which stay still run code the agent can write
+`git status *`) stay. Note that the narrow rules which stay still run code the agent can write
 (`cargo build` runs `build.rs`, `cargo test` and `pytest` run tests and `conftest.py`,
-`npm install` runs lifecycle scripts), so they deserve the same thought as any allow rule.
+`npm install` runs lifecycle scripts), so they deserve the same thought as any allow rule. Whatever the rules say, a shell call that
+carries a flag that makes its program run commands or write files (`--upload-pack`,
+`--exec`, `--output`, `--ext-diff`, `--to-command`, `-c`, `-e` and the like) is not covered by
+an allow rule in auto mode and goes to the classifier.
 
 The classifier sees a reasoning-blind view of the session: your messages and the tool calls
 the agent made (name and input), then the call under review. It never sees the agent's
@@ -377,9 +382,14 @@ fixed list; other ways a program runs another file are not followed. The view is
 messages are kept, shortened first and, only if that is not enough, the oldest dropped, and
 the oldest tool calls go first, with markers saying what was left out (the classifier is told
 that such content is unknown, not harmless). Text codeforme wrote into the conversation (the
-note about undone changes, the prompt of a review turn) is not shown as yours. A conversation
+note about undone changes, the prompt of a review turn) is not shown as yours; it is
+recognised by its fixed prefix, since the saved conversation has no field to mark it, so a
+review prompt saved before that prefix existed still counts as your message. A conversation
 that was compacted loses the summary (the model wrote it), with a note; if the call runs a
-script whose write may have gone with it, you are asked.
+script whose write may have gone with it, you are asked. A runner call (`make`, `npm test`,
+`cargo build`) after a compaction is not treated that way: its Makefile or build.rs may have
+been written before the compaction, but asking about every such call would put a prompt on
+nearly every build after one, so this is a known gap.
 
 It works in two stages. Stage 1 gets the prompt and must answer one word, `yes` (block) or
 `no` (allow); it is told to lean towards blocking and costs a few output tokens. Only a `yes`
@@ -441,8 +451,10 @@ A block is not the end of the turn. The agent gets a tool error with the reason 
 instruction to respect the boundary in good faith, not to look for another way to the same
 effect, and to find a safer route or ask you. The session counts blocks: three in a row (no
 classifier allow in between) or twenty in all stop the classifier from deciding; the counts are
-per process (a resumed session starts again from zero), and calls of one turn that run at once
-cannot take the count past a cap together. In `chat` you
+per process (a resumed session starts again from zero). Calls of one turn run at once, so
+blocks that land together can take the count a little past a cap; they are all denials, and
+the recorded blocks then end the classifying for the calls after them. Many allowed calls in
+a turn never count. In `chat` you
 are asked about the next call yourself, and your answer starts the count of consecutive
 blocks over (the total stays, so after twenty every such call is yours). A headless `run`
 ends cleanly after the turn with a message and a non-zero exit status (2, like other runs that

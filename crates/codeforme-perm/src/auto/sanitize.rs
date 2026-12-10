@@ -7,8 +7,8 @@
 //! left alone.
 
 use crate::rules::{
-    Action, DANGEROUS_FLAGS, DANGEROUS_GIT_SUBCOMMANDS, EXACT_ONLY_PROGRAMS, PermissionsConfig,
-    Rule, dangerous_flags, is_dangerous_arg, program_name,
+    Action, DANGEROUS_FLAGS, EXACT_ONLY_PROGRAMS, PermissionsConfig, Rule, dangerous_flags,
+    is_dangerous_arg, program_name,
 };
 
 /// Interpreters: they run whatever code or script they are given.
@@ -129,19 +129,32 @@ fn grants_code_execution(rule: &Rule) -> Option<&'static str> {
         }
         return None;
     }
-    if !dangerous_flags(program).is_empty() {
-        // git takes such flags before the subcommand only, so `git status *` is safe;
-        // the others take them anywhere in the command line
-        let before_subcommand =
-            program == "git" && second.is_none_or(|s| has_glob(s) || s.starts_with('-'));
-        let subcommand_runs_commands =
-            program == "git" && second.is_some_and(|s| DANGEROUS_GIT_SUBCOMMANDS.contains(&s));
-        if program != "git" || before_subcommand || subcommand_runs_commands {
-            return Some("a tool that a flag turns into a way to run any program");
+    if program == "git" {
+        // Flags after a subcommand run commands or write files (`fetch --upload-pack`,
+        // `log --output`, `diff --ext-diff`, `grep -O`, `archive --exec`), so a glob is kept
+        // only for subcommands that have none: they only read repository state.
+        if second.is_some_and(|s| SAFE_GIT_SUBCOMMANDS.contains(&s)) {
+            return None;
         }
+        return Some("git with a flag that runs a command or writes a file");
+    }
+    if !dangerous_flags(program).is_empty() {
+        // a flag that runs a program can come anywhere in the command line
+        return Some("a tool that a flag turns into a way to run any program");
     }
     None
 }
+
+/// Git subcommands that read repository state and take no flag that runs a command or
+/// writes a file.
+const SAFE_GIT_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "rev-parse",
+    "ls-files",
+    "describe",
+    "merge-base",
+    "show-ref",
+];
 
 /// Container and orchestration tools, with the subcommands that run something. A rule that
 /// leaves the subcommand open grants a container with the workspace mounted, or a command
@@ -232,7 +245,7 @@ mod tests {
 
     #[test]
     fn broad_allow_rules_are_ignored_and_narrow_ones_kept() {
-        let cases: [(&str, Option<&str>, bool); 55] = [
+        let cases: [(&str, Option<&str>, bool); 66] = [
             ("bash", None, true),
             ("*", None, true),
             ("bash", Some("*"), true),
@@ -262,6 +275,15 @@ mod tests {
             ("bash", Some("git *"), true),
             ("bash", Some("git -c *"), true),
             ("bash", Some("git config *"), true),
+            ("bash", Some("git fetch *"), true),
+            ("bash", Some("git ls-remote *"), true),
+            ("bash", Some("git clone *"), true),
+            ("bash", Some("git push *"), true),
+            ("bash", Some("git log *"), true),
+            ("bash", Some("git diff *"), true),
+            ("bash", Some("git show *"), true),
+            ("bash", Some("git grep *"), true),
+            ("bash", Some("git archive *"), true),
             ("bash", Some("tar *"), true),
             ("bash", Some("tar -xf *"), true),
             ("bash", Some("rsync *"), true),
@@ -281,7 +303,9 @@ mod tests {
             ("bash", Some("npm run build"), false),
             ("bash", Some("make test"), false),
             ("bash", Some("ls *"), false),
-            ("bash", Some("git log *"), false),
+            ("bash", Some("git rev-parse *"), false),
+            ("bash", Some("git ls-files *"), false),
+            ("bash", Some("git log"), false),
             ("bash", Some("docker ps *"), false),
             ("bash", Some("kubectl get *"), false),
             // other tools and other actions are not about the shell

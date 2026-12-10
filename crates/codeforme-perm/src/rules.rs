@@ -255,6 +255,9 @@ pub struct Policy {
     containment: Containment,
     /// "Always" answers from this session. Consulted after the configured deny rules.
     session: Mutex<Vec<Grant>>,
+    /// Auto mode: an allow rule does not cover a shell call that carries a flag which makes
+    /// its program run commands or write files, whatever shape the rule's glob has.
+    flag_guard: bool,
 }
 
 /// Glob for rules. Matching ignores case on macOS, whose default file system does, so a
@@ -475,6 +478,12 @@ pub(crate) const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
             "--upload-pack",
             "--receive-pack",
             "--exec",
+            // after the subcommand: run a pager or a diff tool, or write a file
+            "--output",
+            "--ext-diff",
+            "--textconv",
+            "--open-files-in-pager",
+            "-O",
         ],
     ),
     (
@@ -516,6 +525,27 @@ pub(crate) fn is_dangerous_arg(arg: &str, flags: &[&str]) -> bool {
         arg == *f
             || (f.starts_with("--") && arg.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
             || (!f.starts_with("--") && f.len() == 2 && arg.starts_with(f))
+    })
+}
+
+/// Whether a shell call has, in any of its commands and anywhere on the line, a flag from
+/// [`DANGEROUS_FLAGS`] for the program it runs. A command that cannot be split counts.
+pub(crate) fn carries_dangerous_flag(req: &Request) -> bool {
+    if req.class != ToolClass::Shell {
+        return false;
+    }
+    let Some(cmd) = req.command.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = shell::parse(cmd) else {
+        return true;
+    };
+    parsed.segments.iter().any(|words| {
+        let Some(program) = words.first() else {
+            return false;
+        };
+        let flags = dangerous_flags(program);
+        words[1..].iter().any(|a| is_dangerous_arg(a, flags))
     })
 }
 
@@ -699,6 +729,7 @@ impl Policy {
             review: ReviewLock::default(),
             containment: Containment::default(),
             session: Mutex::default(),
+            flag_guard: false,
         })
     }
 
@@ -707,6 +738,13 @@ impl Policy {
     pub fn with_containment(mut self, containment: Containment) -> Policy {
         self.containment = containment;
         self
+    }
+
+    /// Make allow rules skip shell calls that carry a dangerous flag (see
+    /// [`carries_dangerous_flag`]), so such calls go on to the next step: in auto mode, the
+    /// classifier.
+    pub(crate) fn guard_flags(&mut self) {
+        self.flag_guard = true;
     }
 
     pub fn containment(&self) -> Containment {
@@ -810,7 +848,12 @@ impl Policy {
         let action = rules
             .iter()
             .find_map(|r| match r.action {
-                Action::Allow if allow_rule_matches(r, req) => Some(Action::Allow),
+                Action::Allow
+                    if allow_rule_matches(r, req)
+                        && !(self.flag_guard && carries_dangerous_flag(req)) =>
+                {
+                    Some(Action::Allow)
+                }
                 Action::Ask if rule_hits(r, req) => {
                     trace.ask = Some(AskSource::Rule);
                     Some(Action::Ask)
@@ -914,6 +957,46 @@ mod tests {
                 })
                 .collect(),
             ..PermissionsConfig::default()
+        }
+    }
+
+    #[test]
+    fn in_auto_mode_a_dangerous_flag_anywhere_voids_an_allow_rule() {
+        let config = cfg(
+            &[
+                ("bash", Some("git fetch *"), Action::Allow),
+                ("bash", Some("git log *"), Action::Allow),
+                ("bash", Some("tar *"), Action::Allow),
+                ("bash", Some("ls *"), Action::Allow),
+            ],
+            Action::Ask,
+        );
+        let mut guarded = Policy::new(config.clone(), Mode::Normal).unwrap();
+        guarded.guard_flags();
+        let plain = Policy::new(config, Mode::Normal).unwrap();
+        for (cmd, covered_when_guarded) in [
+            ("git fetch origin", true),
+            ("git fetch --upload-pack=evil origin", false),
+            ("git fetch origin --upload-pack evil", false),
+            ("git log --output=/etc/x", false),
+            ("git log -n 3", true),
+            ("git log --ext-diff -p", false),
+            ("git log --textconv", false),
+            ("git log -Oorder", false),
+            ("tar -cf a.tar x --to-command=evil", false),
+            ("tar -cf a.tar x", true),
+            ("ls -la", true),
+            ("cd sub && git fetch --upload-pack=evil", false),
+        ] {
+            let r = req("bash", json!({ "command": cmd }));
+            let allowed = |p: &Policy| p.decide(&r) == Decision::Allow;
+            assert_eq!(allowed(&guarded), covered_when_guarded, "{cmd}");
+            // outside auto mode the rule still means what it says
+            assert_eq!(
+                allowed(&plain),
+                !cmd.starts_with("cd "),
+                "{cmd} without the guard"
+            );
         }
     }
 
