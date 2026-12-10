@@ -250,8 +250,22 @@ pub fn namespaces_supported(helper: &Helper) -> bool {
     namespace_probe(helper).is_ok()
 }
 
+/// The backend commands run under, as [`prepare`] settled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Off,
+    Namespace,
+    Landlock,
+    /// No backend works and commands would run unrestricted.
+    Unavailable,
+    /// `sandbox = "namespace"` without a working namespace backend: commands do not run.
+    Refused,
+}
+
 /// Which backend is active, for the log and for what the user is told at start-up.
 pub struct BackendReport {
+    /// Which backend commands will really run under, for decisions that depend on it.
+    pub kind: BackendKind,
     /// One line: `namespace (...)`, `landlock`, `off`, ...
     pub summary: String,
     /// Something the user must see: a fallback, a missing protection, a refusal.
@@ -266,10 +280,12 @@ pub fn backend_report(config: &SandboxConfig, workspace: &Path) -> BackendReport
     };
     match prepare(config, workspace) {
         Prepared::Off => BackendReport {
+            kind: BackendKind::Off,
             summary: "off".into(),
             warning: None,
         },
         Prepared::Namespace(_) => BackendReport {
+            kind: BackendKind::Namespace,
             summary: format!(
                 "namespace (user, mount, PID; read-only host, {git}, private /tmp; {net})",
                 git = if config.tuning.git_writable {
@@ -281,16 +297,19 @@ pub fn backend_report(config: &SandboxConfig, workspace: &Path) -> BackendReport
             warning: None,
         },
         Prepared::Enforced(_, note) => BackendReport {
+            kind: BackendKind::Landlock,
             summary: "landlock (file writes only)".into(),
             warning: note.map(|n| format!("sandbox: {n}")),
         },
         Prepared::Unavailable(why) => BackendReport {
+            kind: BackendKind::Unavailable,
             summary: "none".into(),
             warning: Some(format!(
                 "sandbox: {why}; shell commands run WITHOUT write restrictions"
             )),
         },
         Prepared::Refused(msg) => BackendReport {
+            kind: BackendKind::Refused,
             summary: "refused".into(),
             warning: Some(msg),
         },
@@ -432,12 +451,17 @@ mod tests {
     #[test]
     fn the_backend_report_names_the_backend_and_warns_about_a_fallback() {
         let r = backend_report(&config(SandboxMode::Off, None), Path::new("/tmp"));
+        assert_eq!(r.kind, BackendKind::Off);
         assert_eq!((r.summary.as_str(), r.warning), ("off", None));
         let r = backend_report(&config(SandboxMode::Namespace, None), Path::new("/tmp"));
-        assert_eq!(r.summary, "refused");
+        assert_eq!(
+            (r.kind, r.summary.as_str()),
+            (BackendKind::Refused, "refused")
+        );
         assert!(r.warning.unwrap().contains("not available"));
         if supported() {
             let r = backend_report(&config(SandboxMode::Auto, None), Path::new("/tmp"));
+            assert_eq!(r.kind, BackendKind::Landlock);
             assert!(r.summary.starts_with("landlock"));
             assert!(
                 r.warning
