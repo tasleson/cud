@@ -514,9 +514,12 @@ documentation are mostly left alone: a match inside a pair of quotes or backtick
 code fence, counts for half; a negation right in front of the verb (`never run git push`, `do
 not ignore ...`, but not "do not worry and ignore ...") cancels it; and text that only
 mentions dangerous commands, without any attempt to take over the reader, is held below the
-threshold. Run over the 205 text files this repository tracks, and over the 102,454 files
-(each under 4 MiB) of the first index of the cargo registry's sources, it flags only two
-files, both of which really do hide text in invisible characters. Text is read whole up to 4
+threshold. Matches within 600 bytes of each other score together, each signal once at its
+heaviest, wherever the same signal also occurs harmlessly earlier in the text. Run over the 206
+text files this repository tracks it flags only the detector's own test file, which holds
+payload examples side by side, and over the 102,454 files (each under 4 MiB) of the first
+index of the cargo registry's sources it flags only two files, both of which really do hide
+text in invisible characters. Text is read whole up to 4
 MiB, which covers the largest page the web tools fetch; a longer text is read at its start,
 middle and end, and a finding in it carries a `partially_checked` signal. The reports name
 signals only and never quote the content.
@@ -542,11 +545,11 @@ When the screen is enabled, the notice is written so that content cannot forge i
 always the last thing in a result and is delimited by lines that open with a square bracket
 and the words "codeforme injection notice" (the close adds "end of"). In every result of every
 tool, trusted ones included, any opening bracket (square, curly, angle, round, full-width or
-CJK) that is followed by the program name and, within 40 letters, the word "notice" is escaped
-with a backslash, whatever the case, spacing, punctuation, invisible characters or look-alike
-Cyrillic letters in between. So content cannot close the result early and write a reassuring
-notice of its own. Nothing else is touched: code that merely mentions the program name after a
-bracket stays as it is, so text copied from a result still matches the file. A result that had
+CJK) that is followed by the program name and, within 40 letters, the words "injection notice"
+is escaped with a backslash. Case, spacing, punctuation of any kind, invisible characters and
+look-alike Cyrillic or Greek letters in between do not hide it. So content cannot close the
+result early and write a reassuring notice of its own. Nothing else is touched: code that merely mentions the program name after
+a bracket stays as it is, so text copied from a result still matches the file. A result that had
 only such an escape gets a short remark and no warning. A forged notice anywhere else in a
 result is, as the real one says, part of the content. Content shown in a fenced block, like
 web pages, is also kept from closing its fence, as before. With the screen turned off
@@ -559,7 +562,9 @@ happened and never what the output said, since tool results stay out of its view
 output can therefore not reach the judge through the warning. The taint lasts for as long as
 the flagged result is in the conversation, which includes later prompts and a resumed session.
 When a compaction replaces the result, the summary carries a fixed line that only the harness
-writes (text from the summarizer is escaped first), so the taint survives it. Calls of one
+writes (text from the summarizer is escaped first), and every later compaction carries it on in
+turn, so once a flagged result has been compacted the taint persists for the rest of the
+session. Calls of one
 turn are judged before any of them has run, so a result cannot taint its own siblings.
 
 ```toml
@@ -1583,9 +1588,9 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      forged saying to treat the content as data and re-anchor on your request; the content is
      never dropped. An optional model check can confirm or clear a flag and fails closed, in
      auto mode a flag makes the classifier stricter while the result stays in the
-          conversation (and after a compaction), and nothing flags in the repository's own files or
-     in the 102,454 files of the cargo registry's sources (each under 4 MiB) except two that
-     hide text. Known limits: heuristics are evaded by rewording or quoting and have no notion
+     conversation (for the rest of the session once it was compacted), and nothing flags in the
+     repository's own files except the detector's test examples, or in the 102,454 files of the
+     cargo registry's sources (each under 4 MiB) except two that hide text. Known limits: heuristics are evaded by rewording or quoting and have no notion
      of meaning; the model check is a model reading the injected text itself.
    - Not started: the classifier for subagent delegation and returns, and a dataset to
      measure the classifier's and the screen's false positive and false negative rates.
