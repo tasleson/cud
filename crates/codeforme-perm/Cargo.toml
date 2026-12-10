@@ -9,7 +9,9 @@ license.workspace = true
 [dependencies]
 codeforme-core.workspace = true
 codeforme-lint.workspace = true
+codeforme-usage.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 globset.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -21,5 +23,6 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+codeforme-providers.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

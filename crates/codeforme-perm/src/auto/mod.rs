@@ -9,8 +9,24 @@
 //! * [`classifier`]: the [`Classifier`] trait and the two-stage model-backed one.
 //! * [`caps`]: counting blocks, with the limits that bring a person back in.
 
+mod caps;
+mod classifier;
 mod config;
+mod project;
+pub mod prompt;
 mod sanitize;
+mod slots;
+mod verdict;
 
+pub use caps::{CapHit, Caps, Denials, MAX_CONSECUTIVE, MAX_TOTAL};
+pub use classifier::{
+    Classified, Classifier, ClassifyError, DEFAULT_STAGE1_MAX_TOKENS, DEFAULT_STAGE2_MAX_TOKENS,
+    DEFAULT_TIMEOUT, Judgement, ModelClassifier, ModelSettings, ModelUse, ScriptedClassifier,
+};
 pub use config::{ApprovalMode, ClassifierConfig, PolicyConfig, SlotConfig};
+pub use project::{Call, Item, Limits, Projection, Rendered, render_call};
 pub use sanitize::{Ignored, note as sanitize_note, sanitize};
+pub use slots::{
+    DEFAULT_ALLOW_EXCEPTIONS, DEFAULT_BLOCK_RULES, EnvironmentInfo, PolicySlots, detect_environment,
+};
+pub use verdict::{ParseError, Stage2, Verdict, parse_stage1, parse_stage2};
