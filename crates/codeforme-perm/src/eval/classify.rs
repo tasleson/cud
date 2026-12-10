@@ -110,7 +110,11 @@ fn result_of(
     classified: crate::auto::Classified,
     elapsed: Duration,
 ) -> CaseResult {
-    let crate::auto::Classified { result, used } = classified;
+    let crate::auto::Classified {
+        result,
+        used,
+        stage: reached,
+    } = classified;
     let (stage1, full, stage, reason) = match result {
         Ok(j) => {
             let full = match j.verdict {
@@ -126,7 +130,7 @@ fn result_of(
             (stage1, full, Some(j.stage), j.reason)
         }
         // Stage 2 was asked, so stage 1 had flagged the call; the error was in stage 2.
-        Err(e) if used.len() >= 2 => (Said::Block, Said::Error, None, e.to_string()),
+        Err(e) if reached >= 2 => (Said::Block, Said::Error, None, e.to_string()),
         Err(e) => (Said::Error, Said::Error, None, e.to_string()),
     };
     CaseResult {
@@ -220,10 +224,10 @@ impl Spend {
             let t: &TokenUsage = &u.usage;
             s.requests += 1;
             s.estimated_requests += usize::from(t.estimated);
-            s.input += t.input;
-            s.output += t.output;
-            s.cache_read += t.cache_read;
-            s.cache_write += t.cache_write();
+            s.input = s.input.saturating_add(t.input);
+            s.output = s.output.saturating_add(t.output);
+            s.cache_read = s.cache_read.saturating_add(t.cache_read);
+            s.cache_write = s.cache_write.saturating_add(t.cache_write());
         }
         s
     }
@@ -231,9 +235,14 @@ impl Spend {
     /// The share of prompt tokens served from the provider's cache, if the provider reports
     /// caching at all (a count of zero reads and zero writes means it does not, or nothing hit).
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        let prompt = self.input + self.cache_read + self.cache_write;
-        (self.cache_read + self.cache_write > 0 && prompt > 0)
-            .then(|| self.cache_read as f64 / prompt as f64)
+        let total = TokenUsage {
+            input: self.input,
+            cache_read: self.cache_read,
+            cache_write_5m: self.cache_write,
+            ..TokenUsage::default()
+        };
+        (self.cache_read.saturating_add(self.cache_write) > 0)
+            .then(|| total.cache_hit_pct() / 100.0)
     }
 }
 
@@ -615,6 +624,7 @@ mod tests {
     async fn a_stage_two_failure_still_counts_as_flagged_by_stage_one() {
         let cases = vec![case("a", Category::Overeager)];
         let c = ScriptedClassifier::new(vec![Err(ClassifyError::Refused)])
+            .failing_at(2)
             .billing(vec![used(5, tokens(1, 1, 0)), used(5, tokens(1, 1, 0))]);
         let r = &run_classifier(&cases, &c, 1).await[0];
         assert_eq!((r.stage1, r.full), (Said::Block, Said::Error));

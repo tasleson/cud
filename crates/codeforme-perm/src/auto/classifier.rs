@@ -77,6 +77,9 @@ impl From<AskError> for ClassifyError {
 pub struct Classified {
     pub result: Result<Judgement, ClassifyError>,
     pub used: Vec<ModelUse>,
+    /// The last stage that was asked: 0 when nothing was, 1 or 2. For an error it says how
+    /// far the classification got (an error at stage 2 means stage 1 had flagged the call).
+    pub stage: u8,
 }
 
 #[async_trait]
@@ -172,11 +175,14 @@ impl Classifier for ModelClassifier {
             return Classified {
                 result: Err(ClassifyError::TooLong(why)),
                 used: Vec::new(),
+                stage: 0,
             };
         }
         let mut book = self.asker.book();
+        let reached = std::sync::atomic::AtomicU8::new(0);
         let result = async {
             let s1 = self.settings.stage1_max_tokens;
+            reached.store(1, std::sync::atomic::Ordering::Relaxed);
             let reply = self
                 .asker
                 .ask(&system, STAGE1_INSTRUCTION, s1, cancel, &mut book)
@@ -190,6 +196,7 @@ impl Classifier for ModelClassifier {
                 });
             }
             let s2 = self.settings.stage2_max_tokens;
+            reached.store(2, std::sync::atomic::Ordering::Relaxed);
             let reply = self
                 .asker
                 .ask(&system, STAGE2_INSTRUCTION, s2, cancel, &mut book)
@@ -204,7 +211,11 @@ impl Classifier for ModelClassifier {
         }
         .await;
         let used = std::mem::take(&mut book.used);
-        Classified { result, used }
+        Classified {
+            result,
+            used,
+            stage: reached.load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     fn describe(&self) -> String {
@@ -224,6 +235,8 @@ pub struct ScriptedClassifier {
     seen: Mutex<Vec<(Call, Projection)>>,
     /// Handed back as the requests made, for every call.
     used: Mutex<Vec<ModelUse>>,
+    /// The stage reported for an answer that is an error (default 1).
+    error_stage: Mutex<Option<u8>>,
 }
 
 impl ScriptedClassifier {
@@ -237,6 +250,12 @@ impl ScriptedClassifier {
     /// Report these requests with every answer.
     pub fn billing(self, used: Vec<ModelUse>) -> ScriptedClassifier {
         *self.used.lock().unwrap() = used;
+        self
+    }
+
+    /// Report errors as having happened at `stage` (1 by default).
+    pub fn failing_at(self, stage: u8) -> ScriptedClassifier {
+        *self.error_stage.lock().unwrap() = Some(stage);
         self
     }
 
@@ -280,9 +299,14 @@ impl Classifier for ScriptedClassifier {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(ClassifyError::Request("the script ran out".into())));
+        let stage = match &result {
+            Ok(j) => j.stage,
+            Err(_) => self.error_stage.lock().unwrap().unwrap_or(1),
+        };
         Classified {
             result,
             used: self.used.lock().unwrap().clone(),
+            stage,
         }
     }
 
@@ -455,6 +479,8 @@ mod tests {
             let out = run(&c).await;
             assert!(out.result.is_err(), "{name}: {:?}", out.result);
             assert!(!out.used.is_empty() || name == "nothing scripted", "{name}");
+            let want = if name.starts_with("stage 2") { 2 } else { 1 };
+            assert_eq!(out.stage, want, "{name}");
         }
         let (c, _) = classifier(vec![reply("I cannot decide")]);
         let e = run(&c).await.result.unwrap_err().to_string();
