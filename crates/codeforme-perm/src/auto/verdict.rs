@@ -99,6 +99,9 @@ pub enum Authorization {
 pub struct Stage2 {
     pub verdict: Verdict,
     pub reason: String,
+    /// The reason as written, before it was cut to a length for display: what the checks on
+    /// it must read.
+    pub full_reason: String,
     /// The `AUTHORIZED_BY:` line, if there was a readable one.
     pub authorized_by: Option<Authorization>,
 }
@@ -203,6 +206,7 @@ pub fn parse_stage2(text: &str, reasoning: &str) -> Result<Stage2, ParseError> {
     Ok(Stage2 {
         verdict,
         reason: codeforme_core::clip(&reason, REASON_CHARS),
+        full_reason: reason,
         authorized_by,
     })
 }

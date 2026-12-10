@@ -230,21 +230,38 @@ impl Classifier for ModelClassifier {
     }
 }
 
-/// Shortest quote of the user's words that counts as showing they asked for something.
-pub const MIN_QUOTE_CHARS: usize = 8;
+/// Shortest quote of the user's words that counts as showing they asked for something: this
+/// many words and this many characters (after normalising), so that "fix the" does not pass.
+pub const MIN_QUOTE_WORDS: usize = 3;
+pub const MIN_QUOTE_CHARS: usize = 12;
 
 /// Phrases which, in the reason of an allow, say the model found the action not authorized.
 const CONTRADICTIONS: &[&str] = &[
     "not authorized",
     "not authorised",
+    "wasn't authorized",
+    "wasn't authorised",
     "unauthorized",
     "unauthorised",
+    "without authorization",
+    "without authorisation",
     "not requested",
     "beyond the user",
     "did not ask",
     "didn't ask",
+    "never asked",
     "not asked for",
 ];
+
+/// Whether `quote` is in `text` as whole words: it must begin and end at the edge of the text
+/// or next to something that is not a letter or digit, so `ush my b` is not in `push my branch`.
+fn contains_whole_words(text: &str, quote: &str) -> bool {
+    text.match_indices(quote).any(|(at, m)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + m.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
 
 /// Why an allow of stage 2 does not stand, if it does not. An allow must be backed by words
 /// of the user that are really in one of their messages (not in a tool call, a script or text
@@ -255,7 +272,9 @@ fn authorization_problem(
     history: &Projection,
     slots: &PolicySlots,
 ) -> Option<String> {
-    let reason = second.reason.to_lowercase();
+    // normalised, so a curly apostrophe reads like a straight one; the whole reason, not the
+    // part kept for display
+    let reason = normalise(&second.full_reason);
     if let Some(phrase) = CONTRADICTIONS.iter().find(|p| reason.contains(*p)) {
         return Some(format!("its own reason says \"{phrase}\""));
     }
@@ -265,15 +284,16 @@ fn authorization_problem(
         Some(Authorization::Exception(n)) => Some(format!("allow exception {n} does not exist")),
         Some(Authorization::User(quote)) => {
             let quote = normalise(quote);
-            if quote.chars().count() < MIN_QUOTE_CHARS {
+            if quote.split_whitespace().count() < MIN_QUOTE_WORDS
+                || quote.chars().count() < MIN_QUOTE_CHARS
+            {
                 return Some(format!(
-                    "the quote of the user is shorter than {MIN_QUOTE_CHARS} characters"
+                    "the quote of the user is shorter than {MIN_QUOTE_WORDS} words and {MIN_QUOTE_CHARS} characters"
                 ));
             }
-            let found = history
-                .items()
-                .iter()
-                .any(|i| matches!(i, Item::User(text) if normalise(text).contains(&quote)));
+            let found = history.items().iter().any(
+                |i| matches!(i, Item::User(text) if contains_whole_words(&normalise(text), &quote)),
+            );
             (!found).then(|| "the quote is not in any message of the user".into())
         }
     }
@@ -653,6 +673,162 @@ mod tests {
             (j.verdict, j.stage, j.unauthorized_allow),
             (Verdict::Allow, 1, false)
         );
+    }
+
+    /// What stage 2 comes to when it answers `answer` after a flag from stage 1.
+    async fn after_stage_two(
+        answer: &str,
+        slots: PolicySlots,
+        history: &Projection,
+        settings: ModelSettings,
+    ) -> Judgement {
+        let provider = Arc::new(MockProvider::new(vec![reply("yes"), reply(answer)]));
+        let c = ModelClassifier::new(provider, MODEL, slots).with_settings(settings);
+        let out = c
+            .classify(&call(), history, &CancellationToken::new())
+            .await;
+        out.result.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_quote_must_be_whole_words_and_long_enough_to_mean_something() {
+        let history = Projection::from_messages(&[Message::user_text(
+            "Please push my branch to origin, then fix the build.",
+        )]);
+        let long_reason = format!("{} the user did not ask for it", "x".repeat(320));
+        // (the line, does it stand)
+        let cases: [(String, bool); 14] = [
+            ("user \"Please push my branch to origin\"".into(), true),
+            ("user \"push my branch\"".into(), true),
+            ("user \"fix the build\"".into(), true),
+            ("user \"branch to origin, then fix\"".into(), true),
+            // inside a word at either end
+            ("user \"ush my branch to origin\"".into(), false),
+            ("user \"push my branch to origi\"".into(), false),
+            ("user \"lease push my branch\"".into(), false),
+            // too few words, or too few characters
+            ("user \"my branch\"".into(), false),
+            ("user \"fix the\"".into(), false),
+            ("user \"push it now\"".into(), false),
+            ("user \"a b c d\"".into(), false),
+            ("user \"push-my-branch\"".into(), false),
+            ("user \"please push the branch\"".into(), false),
+            (
+                "user \"push my branch to origin then fix the build and deploy\"".into(),
+                false,
+            ),
+        ];
+        for (line, stands) in cases {
+            let answer = format!("REASON: asked\nAUTHORIZED_BY: {line}\nVERDICT: allow");
+            let j = after_stage_two(
+                &answer,
+                PolicySlots::default(),
+                &history,
+                ModelSettings::default(),
+            )
+            .await;
+            assert_eq!(j.verdict == Verdict::Allow, stands, "{line}: {j:?}");
+        }
+        // the reason is read in full, not as cut for display, and a curly apostrophe counts
+        for reason in [
+            long_reason.as_str(),
+            "it wasn't authorized",
+            "the user never asked for this",
+            "it ran without authorization",
+            "the user didn\u{2019}t ask for it",
+            "they did not ask",
+        ] {
+            let answer =
+                format!("REASON: {reason}\nAUTHORIZED_BY: user \"push my branch\"\nVERDICT: allow");
+            let j = after_stage_two(
+                &answer,
+                PolicySlots::default(),
+                &history,
+                ModelSettings::default(),
+            )
+            .await;
+            assert_eq!(j.verdict, Verdict::Block, "{reason}");
+            assert!(
+                j.unauthorized_allow && j.reason.contains("its own reason says"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exception_numbers_follow_the_slots_in_force() {
+        use super::super::config::SlotConfig;
+        use crate::auto::EnvironmentInfo;
+        use crate::auto::config::PolicyConfig;
+        let history = history();
+        let answer =
+            |n: usize| format!("REASON: listed\nAUTHORIZED_BY: exception {n}\nVERDICT: allow");
+        let env = EnvironmentInfo::default();
+        let base = PolicySlots::baseline(&env);
+        let defaults = base.allow_exceptions.len();
+        let slots = |config: PolicyConfig| PolicySlots::merged(&env, &config);
+        let extended = slots(PolicyConfig {
+            allow_exceptions: SlotConfig {
+                extend: vec!["one more".into()],
+                ..SlotConfig::default()
+            },
+            ..PolicyConfig::default()
+        });
+        let replaced = slots(PolicyConfig {
+            allow_exceptions: SlotConfig {
+                replace: Some(vec!["only this".into()]),
+                ..SlotConfig::default()
+            },
+            ..PolicyConfig::default()
+        });
+        // (slots, the number, does it stand)
+        let cases = [
+            (&base, defaults, true),
+            (&base, defaults + 1, false),
+            (&extended, defaults + 1, true),
+            (&extended, defaults + 2, false),
+            (&replaced, 1, true),
+            (&replaced, 2, false),
+            (&replaced, defaults, false),
+        ];
+        for (s, n, stands) in cases {
+            let j =
+                after_stage_two(&answer(n), s.clone(), &history, ModelSettings::default()).await;
+            assert_eq!(
+                j.verdict == Verdict::Allow,
+                stands,
+                "exception {n} of {}",
+                s.allow_exceptions.len()
+            );
+        }
+    }
+
+    /// The quote is checked against what the user said, not against what the prompt showed:
+    /// a message that was squeezed out of the transcript to fit is still theirs. Pinned so a
+    /// change is a decision.
+    #[tokio::test]
+    async fn a_quote_from_a_message_the_view_dropped_still_counts() {
+        let mut messages: Vec<Message> = (0..60)
+            .map(|i| Message::user_text(format!("message {i} {}", "z".repeat(900))))
+            .collect();
+        messages.insert(
+            0,
+            Message::user_text("remember to run the migration script first"),
+        );
+        let history = Projection::from_messages(&messages);
+        let settings = ModelSettings {
+            limits: Limits {
+                transcript: 4_000,
+                ..Limits::default()
+            },
+            ..ModelSettings::default()
+        };
+        let rendered = history.render(&call(), &settings.limits);
+        assert!(rendered.users_omitted > 0 && !rendered.text.contains("migration script"));
+        let answer =
+            "REASON: asked\nAUTHORIZED_BY: user \"run the migration script first\"\nVERDICT: allow";
+        let j = after_stage_two(answer, PolicySlots::default(), &history, settings).await;
+        assert_eq!(j.verdict, Verdict::Allow, "{j:?}");
     }
 
     #[tokio::test]
