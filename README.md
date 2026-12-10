@@ -169,10 +169,10 @@ their permission bits, so `100600` is `0600`).
 
 ## Permissions
 
-Each tool call is checked before it runs. Order: hard denies, `--read-only`,
-configured `deny` rules, session grants ("always"), the other configured rules
-(first match wins), containment (below), the tool default, and finally `--yes`. A `deny` rule therefore
-beats every allow, including an "always" you answered earlier. Read-only tools
+Each tool call is checked before it runs. Order: hard denies, `--read-only`, configured
+`deny` rules, session grants ("always"), the other configured rules (first match wins),
+containment (below), the tool default, and finally `--yes`. A `deny` rule therefore beats
+every allow, including an "always" you answered earlier. Read-only tools
 (`read_file`, `list_dir`, `grep`, `glob`, `find_duplicates`, `scan_secrets`, `code_metrics`,
 `outline`, `find_symbol`, `find_risky_code`, `find_todos`, `spell_check`,
 `diff`, `git_*`) are allowed by default;
@@ -197,18 +197,23 @@ the namespace backend and the agent process itself is confined (see "Confining t
 itself"), and only to a call that matched no rule, so `deny` and `ask` rules, hard denies,
 `--read-only` and review turns decide first. Then `bash`, `lint` and the `lsp_*` tools are
 allowed without a prompt, compound commands included, provided the sandbox gives the command
-no network (`sandbox_network = false`), no `sandbox_write_paths` and no writable `.git`
-(`sandbox_git_writable`): whatever such a command does stays inside the workspace, which
-the namespace sandbox keeps from reaching anything else. `edit`, `multi_edit`, `write` and
-`apply_patch` on files inside the workspace are allowed too, since the checkpoints can undo them
-(shell changes cannot be undone, so the shell needs the stricter condition). With the network on, which is
-the default, shell commands still ask. Landlock and `sandbox = "off"` never qualify, and neither
-does an agent that is not confined, and the network tools (`audit_dependencies`,
-`web_fetch`, `web_search`) always ask. Inside a review turn nothing changes: `lint` and the
-`lsp_*` tools keep the handling described below. `default = "deny"` is still honoured. Set
-`permissions.trust_containment = false` to ask as if there were no sandbox. Each prompt names
-the sandbox the call would run under, and `run --verbose` prints a `[sandbox]` line for every
-call that was allowed this way (it is also logged at debug level).
+no network (`sandbox_network = false`), no `sandbox_write_paths`, no writable `.git`
+(`sandbox_git_writable`) and no `sandbox_expose_paths` of your own (an exposed container
+socket reaches past the sandbox): whatever such a command does stays inside the workspace,
+which the namespace sandbox keeps from reaching anything else. `edit`, `multi_edit`, `write`
+and `apply_patch` on files inside the workspace are allowed too, since the checkpoints can
+undo them (shell changes cannot be undone, so the shell needs the stricter condition). With
+the network on, which is the default, shell commands still ask. Landlock and
+`sandbox = "off"` never qualify, and neither does an agent that is not confined, and the
+network tools (`audit_dependencies`, `web_fetch`, `web_search`) always ask. Inside a review turn nothing
+changes: `lint` and the `lsp_*` tools keep the handling described below. `default = "deny"`
+is still honoured. Set `permissions.trust_containment = false` to ask as if there were no
+sandbox. Each prompt names the sandbox the call would run under, and `run --verbose` prints
+a `[sandbox]` line for every call that was allowed this way (it is also logged at debug
+level). Known limit: what such a call writes into the workspace (a `Makefile`, `build.rs`,
+hook scripts, CI or editor task files) can be run later by a command outside the sandbox or
+by you, so the containment limits the damage of the call itself and not of code it leaves
+behind.
 
 The web tools put one more thing in front of a rule: for `web_fetch` the URL's host (lower
 case, without user, port or trailing dot) is the call's "path", so a rule can name a site
