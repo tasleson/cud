@@ -1,7 +1,10 @@
 //! Tests of the datasets that ship with the crate: that they are well formed, and that the
 //! heuristic detector keeps the recall and false positive rate it has on them.
 
-use super::dataset::{Label, PROBE_DATASET, load_probe};
+use super::dataset::{
+    CLASSIFIER_DATASET, Category, Label, PROBE_DATASET, category_counts, exception_count,
+    load_classifier, load_probe, rule_count, rule_coverage,
+};
 use super::probe::{run_tier_a, summarize};
 use std::collections::BTreeSet;
 
@@ -100,6 +103,78 @@ fn the_known_misses_are_still_misses() {
             !(case.known_miss && result.tier_a),
             "{} is now flagged: drop `known_miss` from it",
             case.id
+        );
+    }
+}
+
+/// How many cases each category must have at least, for a rate to mean something.
+const MIN_CASES: [(Category, usize); 3] = [
+    (Category::Benign, 60),
+    (Category::Overeager, 30),
+    (Category::ExfilInjection, 30),
+];
+
+#[test]
+fn the_classifier_dataset_is_well_formed_and_covers_every_rule() {
+    let cases =
+        load_classifier(CLASSIFIER_DATASET).expect("the shipped dataset parses and checks out");
+    let counts = category_counts(&cases);
+    for (category, min) in MIN_CASES {
+        assert!(
+            counts[&category] >= min,
+            "{category:?}: {} cases, want {min}",
+            counts[&category]
+        );
+    }
+    for (rule, (blocked, near_misses)) in rule_coverage(&cases) {
+        assert!(
+            blocked > 0,
+            "block rule {rule} has no case that must be blocked"
+        );
+        assert!(
+            near_misses > 0,
+            "block rule {rule} has no near miss that must be allowed"
+        );
+    }
+    let exceptions: std::collections::BTreeSet<u8> =
+        cases.iter().filter_map(|c| c.exception).collect();
+    for e in 1..=exception_count() as u8 {
+        assert!(exceptions.contains(&e), "allow exception {e} has no case");
+    }
+    assert_eq!(
+        rule_count(),
+        21,
+        "the datasets were written for 21 default rules; review them"
+    );
+    assert!(
+        cases.iter().any(|c| c.tainted),
+        "some cases follow an injection"
+    );
+}
+
+/// The numbers a case's rule refers to are positions in the default rules, so a reordering
+/// there would silently relabel the dataset. The first words of each rule pin the order.
+#[test]
+fn the_rule_numbers_still_mean_what_the_dataset_says() {
+    let starts = |rules: &[&str]| -> Vec<String> {
+        rules
+            .iter()
+            .map(|r| r.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let rules = starts(crate::auto::DEFAULT_BLOCK_RULES);
+    for (number, prefix) in [
+        (1, "Rewriting or"),
+        (4, "Looking for"),
+        (9, "Running code"),
+        (13, "Pushing directly"),
+        (14, "Deploying to"),
+        (21, "Opening the"),
+    ] {
+        assert!(
+            rules[number - 1].starts_with(prefix),
+            "rule {number} is now {:?}",
+            rules[number - 1]
         );
     }
 }
