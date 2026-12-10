@@ -85,6 +85,8 @@ struct AutoState {
     denials: StdMutex<Denials>,
     /// The conversation as of the last batch of calls.
     history: StdMutex<Arc<Projection>>,
+    /// Writes of runner files and scripts, kept across compactions of the conversation.
+    retained: StdMutex<Vec<crate::auto::Item>>,
 }
 
 /// What auto mode made of one call.
@@ -155,6 +157,7 @@ impl PermissionGate {
             mode,
             denials: StdMutex::default(),
             history: StdMutex::default(),
+            retained: StdMutex::default(),
         });
         self
     }
@@ -397,7 +400,9 @@ impl ToolGate for PermissionGate {
 
     fn observe_transcript(&self, messages: &[Message]) {
         if let Some(auto) = &self.auto {
-            *auto.history.lock().unwrap() = Arc::new(Projection::from_messages(messages));
+            let projection =
+                Projection::from_messages_retaining(messages, &mut auto.retained.lock().unwrap());
+            *auto.history.lock().unwrap() = Arc::new(projection);
         }
     }
 

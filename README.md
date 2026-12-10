@@ -386,10 +386,14 @@ note about undone changes, the prompt of a review turn) is not shown as yours; i
 recognised by its fixed prefix, since the saved conversation has no field to mark it, so a
 review prompt saved before that prefix existed still counts as your message. A conversation
 that was compacted loses the summary (the model wrote it), with a note; if the call runs a
-script whose write may have gone with it, you are asked. A runner call (`make`, `npm test`,
-`cargo build`) after a compaction is not treated that way: its Makefile or build.rs may have
-been written before the compaction, but asking about every such call would put a prompt on
-nearly every build after one, so this is a known gap.
+script whose write may have gone with it, you are asked. To make that rare, the last writes of
+known runner files and of script-named files are kept (a bounded list, in memory) across a
+compaction, so the classifier still sees what a script or a Makefile does; a kept write over
+the size bound is cut and fails closed like any other. What remains is files written before
+the process started (a resumed session) or before the writes were seen, and files that are
+not on the known list; for those a runner call (`make`, `npm test`, `cargo build`) after a
+compaction or resume is judged without their content, since asking about every such call
+would put a prompt on nearly every build.
 
 It works in two stages. Stage 1 gets the prompt and must answer one word, `yes` (block) or
 `no` (allow); it is told to lean towards blocking and costs a few output tokens. Only a `yes`
