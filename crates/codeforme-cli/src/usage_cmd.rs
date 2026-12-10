@@ -37,10 +37,11 @@ pub fn usage_text(all: bool) -> Result<String> {
     if rows.len() > 1 {
         let _ = writeln!(out, "{}", usage_row("total", "", &grand));
     }
-    // Summary and classifier requests are in the rows above; show how much of them they are.
+    // Summary, classifier and probe requests are in the rows above; show how much of them they are.
     let kinds = [
         ("of which compaction", ledger.compaction_totals()),
         ("of which classifier", ledger.classifier_totals()),
+        ("of which injection probe", ledger.injection_probe_totals()),
     ];
     for (label, days) in kinds {
         let mut part = Totals::default();

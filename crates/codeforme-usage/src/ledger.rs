@@ -199,6 +199,12 @@ impl Ledger {
         self.kind_totals(RequestKind::Classifier)
     }
 
+    /// Totals of the injection probe requests per date (see
+    /// [`RequestKind::InjectionProbe`]); they are also part of the totals above.
+    pub fn injection_probe_totals(&self) -> Result<BTreeMap<String, Totals>, LedgerError> {
+        self.kind_totals(RequestKind::InjectionProbe)
+    }
+
     fn kind_totals(&self, kind: RequestKind) -> Result<BTreeMap<String, Totals>, LedgerError> {
         let mut days: BTreeMap<String, Totals> = BTreeMap::new();
         for e in self.read_all()?.into_iter().filter(|e| e.kind == kind) {
@@ -310,6 +316,29 @@ mod tests {
         let c = &l.classifier_totals().unwrap()["2026-01-01"];
         assert_eq!((c.requests, c.usage.output, c.cost), (1, 3, Cost(30)));
         assert!(l.compaction_totals().unwrap().is_empty());
+        assert_eq!(l.daily_totals().unwrap()["2026-01-01"].requests, 2);
+    }
+
+    #[test]
+    fn injection_probe_requests_are_tagged_and_counted_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Ledger::at(dir.path().join("u.jsonl"));
+        l.append(&entry("2026-01-01", "a", 10, Some(100))).unwrap();
+        l.append(&LedgerEntry {
+            kind: RequestKind::InjectionProbe,
+            ..entry("2026-01-01", "a", 2, Some(20))
+        })
+        .unwrap();
+        let text = fs::read_to_string(l.path()).unwrap();
+        assert!(
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .contains(r#""kind":"injection_probe""#)
+        );
+        let p = &l.injection_probe_totals().unwrap()["2026-01-01"];
+        assert_eq!((p.requests, p.usage.output, p.cost), (1, 2, Cost(20)));
+        assert!(l.classifier_totals().unwrap().is_empty());
         assert_eq!(l.daily_totals().unwrap()["2026-01-01"].requests, 2);
     }
 

@@ -19,6 +19,10 @@ pub enum RequestKind {
     /// A call of the auto-mode classifier that judges a tool call (see `permissions.mode`).
     /// Billed like any request, but kept apart so its cost is visible.
     Classifier,
+    /// A call of the optional model check that confirms or clears a suspected prompt
+    /// injection in a tool result (see `permissions.injection_probe`). Billed like any
+    /// request, but kept apart so its cost is visible.
+    InjectionProbe,
 }
 
 impl RequestKind {
