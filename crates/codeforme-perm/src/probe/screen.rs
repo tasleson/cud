@@ -406,4 +406,26 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// The escape must leave what an agent reads in this repository alone: a changed byte
+    /// would make an `edit` whose `old_string` was copied from the output fail to match.
+    #[test]
+    fn escaping_markers_changes_no_file_the_repository_tracks() {
+        use crate::probe::testutil::{repo_root, tracked_files};
+        let files = tracked_files(&repo_root());
+        let mut changed = Vec::new();
+        let mut read = 0;
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            read += 1;
+            let (out, n) = codeforme_core::escape_notice_markers(&text);
+            if n > 0 || out != text {
+                changed.push(path.display().to_string());
+            }
+        }
+        assert!(read > 100, "{read}");
+        assert!(changed.is_empty(), "{changed:?}");
+    }
 }

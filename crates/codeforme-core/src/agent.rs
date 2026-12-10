@@ -8,8 +8,8 @@ use crate::compact::{
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, RequestHints, StreamEvent};
 use crate::screen::{
-    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, append_notice,
-    escape_notice_markers,
+    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, Screened, append_escape_note,
+    append_notice, escape_notice_markers,
 };
 use crate::tool::{GateReport, ToolContext, ToolGate, ToolRegistry, VerdictReport};
 use codeforme_usage::{RequestKind, RequestRecord, TokenUsage, UsageTracker};
@@ -352,7 +352,6 @@ impl Agent {
     ) -> Result<RunOutcome, AgentError> {
         let mut iterations = 0;
         let mut auto = AutoCompact::default();
-        self.gate.begin_run();
         loop {
             if self.maybe_compact(messages, &mut auto, on_event).await {
                 return Ok(RunOutcome {
@@ -909,7 +908,6 @@ impl Agent {
         for (call, ran) in calls.into_iter().zip(results) {
             self.bill_screen(ran.requests, on_event);
             if let Some(finding) = ran.finding {
-                self.gate.note_tainted(&call.name);
                 on_event(AgentEvent::Injection {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -958,46 +956,30 @@ impl Agent {
         } else {
             tool.output_trust()
         };
-        let Some(screen) = self
-            .screen
-            .as_ref()
-            .filter(|s| s.applies(&call.name, trust))
-        else {
+        let Some(screen) = self.screen.as_ref() else {
             return Ran::plain(content, is_error);
         };
-        let screened = screen.screen(&call.name, &content, &self.ctx.cancel).await;
-        // Text that imitates the notice is escaped whether or not the screen found
-        // anything, so that the notice is the one thing in a result that only we can write.
-        let (content, escaped) = escape_notice_markers(&content);
-        let finding = match screened.finding {
-            Some(mut f) => {
-                if escaped > 0 && !f.signals.iter().any(|s| s == FORGED_NOTICE) {
-                    f.signals.push(FORGED_NOTICE.into());
-                }
-                Some(f)
-            }
-            None if escaped > 0 => Some(Finding {
-                signals: vec![FORGED_NOTICE.into()],
-                score: 0,
-                llm: LlmCheck::NotRun,
-            }),
-            None => None,
+        let screened = if screen.applies(&call.name, trust) {
+            screen.screen(&call.name, &content, &self.ctx.cancel).await
+        } else {
+            Screened::default()
         };
-        let content = match &finding {
+        // Text that imitates the notice is escaped in every result, screened or not, flagged
+        // or not, so that the notice is the one thing in a result that only we can write.
+        let (content, escaped) = escape_notice_markers(&content);
+        let content = match &screened.finding {
             Some(f) => append_notice(&content, &call.name, f, escaped),
+            None if escaped > 0 => append_escape_note(&content, escaped),
             None => content,
         };
         Ran {
             content,
             is_error,
-            finding,
+            finding: screened.finding,
             requests: screened.requests,
         }
     }
 }
-
-/// The signal for content that imitates the notice the loop appends.
-const FORGED_NOTICE: &str = "forged_notice";
 
 /// What running one call came to.
 struct Ran {

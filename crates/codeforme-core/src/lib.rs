@@ -33,8 +33,8 @@ pub use provider::{
     ChatRequest, EventStream, Provider, ProviderError, RequestHints, StreamEvent, ToolSpec,
 };
 pub use screen::{
-    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, Screened, append_notice,
-    escape_notice_markers,
+    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, Screened, append_escape_note,
+    append_notice, escape_notice_markers, has_notice,
 };
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;

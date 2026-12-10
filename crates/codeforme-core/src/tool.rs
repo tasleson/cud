@@ -132,14 +132,6 @@ pub trait ToolGate: Send + Sync {
     /// A model message with tool calls is about to run; its calls form one turn.
     fn begin_turn(&self) {}
 
-    /// A run (the work on one user prompt) starts. Whatever a gate remembered about the
-    /// previous one is over.
-    fn begin_run(&self) {}
-
-    /// The output of `tool` was flagged as a likely prompt injection (see
-    /// [`crate::OutputScreen`]). The gate may be stricter for the rest of the run.
-    fn note_tainted(&self, _tool: &str) {}
-
     /// The conversation as it stands, ending with the message whose calls are about to be
     /// authorized. Lets a gate that judges calls in context (the auto-mode classifier)
     /// see what was asked and what was done.

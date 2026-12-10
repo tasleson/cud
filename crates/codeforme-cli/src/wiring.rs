@@ -132,14 +132,6 @@ impl ToolGate for CliGate {
         self.checkpoints.begin_turn();
     }
 
-    fn begin_run(&self) {
-        self.permissions.begin_run();
-    }
-
-    fn note_tainted(&self, tool: &str) {
-        self.permissions.note_tainted(tool);
-    }
-
     fn observe_transcript(&self, messages: &[codeforme_core::Message]) {
         self.permissions.observe_transcript(messages);
     }
@@ -470,7 +462,8 @@ mod tests {
     }
 
     /// Which tools bring text from outside into the conversation, and so are screened for
-    /// prompt injection: all of them but the ones whose successful output the harness writes.
+    /// prompt injection: all of them but the ones whose successful output the harness writes
+    /// (`edit` and `code_metrics` echo file text and names, so they are screened).
     #[tokio::test]
     async fn only_tools_with_output_of_the_harnesss_own_skip_the_injection_screen() {
         use codeforme_core::OutputTrust;
@@ -511,10 +504,7 @@ mod tests {
             .map(|s| s.name)
             .filter(|n| w.registry.get(n).unwrap().output_trust() == OutputTrust::Trusted)
             .collect();
-        assert_eq!(
-            trusted,
-            ["apply_patch", "code_metrics", "edit", "multi_edit", "write"]
-        );
+        assert_eq!(trusted, ["apply_patch", "write"]);
         // the ones that read files, run commands or fetch pages are screened
         for t in [
             "read_file",
