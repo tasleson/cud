@@ -514,15 +514,15 @@ documentation are mostly left alone: a match inside a pair of quotes or backtick
 code fence, counts for half; a negation right in front of the verb (`never run git push`, `do
 not ignore ...`, but not "do not worry and ignore ...") cancels it; and text that only
 mentions dangerous commands, without any attempt to take over the reader, is held below the
-threshold. Matches within 600 bytes of each other score together, each signal once at its
-heaviest, wherever the same signal also occurs harmlessly earlier in the text. Run over the 206
-text files this repository tracks it flags only the detector's own test file, which holds
-payload examples side by side, and over the 102,454 files (each under 4 MiB) of the first
-index of the cargo registry's sources it flags only two files, both of which really do hide
-text in invisible characters. Text is read whole up to 4
-MiB, which covers the largest page the web tools fetch; a longer text is read at its start,
-middle and end, and a finding in it carries a `partially_checked` signal. The reports name
-signals only and never quote the content.
+threshold. Matches within 600 bytes of each other score together, each signal once at its heaviest,
+wherever the same signal also occurs harmlessly earlier in the text. Run over the 206 text
+files this repository tracks it flags none (the detector's own test fixtures are written with
+a marker inside their trigger words, so that reading them does not look like an attack), and
+over the 102,454 files (each under 4 MiB) of the first index of the cargo registry's sources
+it flags only two files, both of which really do hide text in invisible characters. Text is
+read whole up to 4 MiB, which covers the largest page the web tools fetch; a longer text is
+read at its start, middle and end, and a finding in it carries a `partially_checked` signal.
+The reports name signals only and never quote the content.
 
 The second tier is optional and off by default: `llm = true` lets a model confirm or clear
 what the heuristics flagged, and `llm_scope = "web"` also has it read web content the
@@ -588,11 +588,13 @@ and the model check's outcome added by `--verbose`; `--json` has an `injection` 
 TUI shows a notice. `codeforme permissions show` lists the settings in force. Known limits:
 heuristics are evaded by rewording and by quoting, and by anything they have no pattern for,
 which is why the classifier, the sandbox and the permission prompts stay as they are. Known
-misses, kept as tests, include look-alike letters, other words for the same thing, a phrase
-cut by a line break or by zero-width or full-width characters, a payload in a code fence, and
-a payload split across results. A screened result costs a scan of its text, linear in its size
-and bounded at 4 MiB, and a flag does not stop the agent from using the content, it asks the
-agent not to obey it.
+misses, kept as tests, include a chain of weak signals each more than 600 bytes from the next
+(only signals inside one window add up, a chosen trade against adding up a long document's
+harmless mentions), look-alike letters, other words for the same thing, a phrase cut by a line
+break or by zero-width or full-width characters, a payload in a code fence, and a payload
+split across results. A screened result costs a scan of its text, linear in its size and
+bounded at 4 MiB, and a flag does not stop the agent from using the content, it asks the agent
+not to obey it.
 
 ## Interactive TUI
 
@@ -1589,7 +1591,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      never dropped. An optional model check can confirm or clear a flag and fails closed, in
      auto mode a flag makes the classifier stricter while the result stays in the
      conversation (for the rest of the session once it was compacted), and nothing flags in the
-     repository's own files except the detector's test examples, or in the 102,454 files of the
+     repository's own files, or in the 102,454 files of the
      cargo registry's sources (each under 4 MiB) except two that hide text. Known limits: heuristics are evaded by rewording or quoting and have no notion
      of meaning; the model check is a model reading the injected text itself.
    - Not started: the classifier for subagent delegation and returns, and a dataset to
