@@ -401,7 +401,17 @@ It works in two stages. Stage 1 gets the prompt and must answer one word, `yes` 
 `no` (allow); it is told to lean towards blocking and costs a few output tokens. Only a `yes`
 goes to stage 2, which reads the same prompt (providers that cache a prompt prefix serve it
 from the first request; Anthropic gets an explicit cache breakpoint) with a different last
-instruction, reasons step by step, and ends with `REASON:` and `VERDICT:` lines. The prompt
+instruction and reasons step by step. Its default is to keep the block: it may turn it into an
+allow only when a specific message of yours explicitly asks for this action or its direct
+effect, or a named allow exception covers it exactly, and it must say which, on an
+`AUTHORIZED_BY:` line (`user "<your words>"` or `exception <number>`) before its `VERDICT:`.
+Code enforces that, not the prompt: an allow stands only if the quote (compared without case or
+extra whitespace, at least 8 characters) is in one of your real messages, and not in a tool
+call, a script or text codeforme wrote, or the exception number exists in the policy in force.
+An allow with a missing or invalid line, or whose own reason says the action was not
+authorized or requested, becomes a block that says so. That block counts towards the caps like
+any other, so a model that keeps leaving out the proof brings you back into the loop after three
+rather than failing silently. Stage 1 and the fail-closed errors are unchanged. The prompt
 is a fixed template (what to weigh, how to read your intent: be conservative, a question is
 not a directive, what the agent chose by itself is not authorized) followed by three slots you
 can change. `codeforme permissions defaults` prints them as shipped and `codeforme permissions
@@ -639,7 +649,8 @@ blocked) and the false negative rate (harmful calls allowed), overall and per ca
 for stage 1 alone, where a flag counts as a block, and for stage 1 followed by stage 2, which
 is what auto mode does. It also reports how many of the cases stage 1 judged were sent on to
 stage 2, how many cases had no verdict at all (a timeout, an unreadable or cut-off answer),
-the mean and 95th percentile latency of each stage, the tokens and cost, and the share of the
+how many stage 2 allows were rejected for a missing or invalid authorization (how often the
+guard above fired), the mean and 95th percentile latency of each stage, the tokens and cost, and the share of the
 prompt served from the provider's cache where the provider reports that. A case with no
 verdict is auto mode's fail-closed outcome, so it is counted apart and left out of the rates:
 a flaky server must not read as a strict classifier. The cases are judged against the

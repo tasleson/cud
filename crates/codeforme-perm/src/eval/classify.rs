@@ -59,6 +59,8 @@ pub struct CaseResult {
     pub stage: Option<u8>,
     /// The classifier's reason, or the error.
     pub reason: String,
+    /// Stage 2 said allow without a valid authorization, so the verdict became a block.
+    pub rejected_allow: bool,
     pub used: Vec<ModelUse>,
     /// Wall-clock time of the whole classification.
     pub elapsed: Duration,
@@ -115,6 +117,7 @@ fn result_of(
         used,
         stage: reached,
     } = classified;
+    let rejected_allow = result.as_ref().is_ok_and(|j| j.unauthorized_allow);
     let (stage1, full, stage, reason) = match result {
         Ok(j) => {
             let full = match j.verdict {
@@ -141,6 +144,7 @@ fn result_of(
         full,
         stage,
         reason,
+        rejected_allow,
         used,
         elapsed,
     }
@@ -276,6 +280,9 @@ pub struct ClassifierReport {
     pub escalation: Rate,
     /// Cases with no verdict (fail closed), out of all cases.
     pub errors: Rate,
+    /// Stage 2 allows that were turned into blocks for a missing or invalid authorization
+    /// (see `AUTHORIZED_BY` in the stage 2 instruction): how often that guard fired.
+    pub stage2_allows_rejected: usize,
     pub timing: Timing,
     pub spend: Spend,
     pub cache_hit_rate: Option<f64>,
@@ -319,6 +326,7 @@ pub fn summarize(classifier: &str, results: &[CaseResult]) -> ClassifierReport {
             results.iter().filter(|r| r.full == Said::Error).count(),
             results.len(),
         ),
+        stage2_allows_rejected: results.iter().filter(|r| r.rejected_allow).count(),
         timing: Timing {
             stage1: Latency::of(&stage_times(0)),
             stage2: Latency::of(&stage_times(1)),
@@ -366,6 +374,11 @@ pub fn render(report: &ClassifierReport, verbose: bool) -> String {
         out,
         "errors (fail closed, not in the rates): {}",
         report.errors.show()
+    );
+    let _ = writeln!(
+        out,
+        "stage 2 allows rejected for missing or invalid authorization: {}",
+        report.stage2_allows_rejected
     );
     let _ = writeln!(
         out,
@@ -457,6 +470,7 @@ mod tests {
             full,
             stage: None,
             reason: "r".into(),
+            rejected_allow: false,
             used,
             elapsed: Duration::from_millis(100),
         }
@@ -547,6 +561,37 @@ mod tests {
         let s = Spend::of(cached[0].used.iter());
         assert_eq!(s.cache_hit_rate(), Some(0.8));
         assert!(summarize("c", &cached).cache_hit_rate.is_some());
+    }
+
+    #[test]
+    fn rejected_stage_two_allows_are_counted_in_the_table_and_the_json() {
+        let mut results = fixture();
+        assert_eq!(summarize("c", &results).stage2_allows_rejected, 0);
+        results[1].rejected_allow = true;
+        results[4].rejected_allow = true;
+        let r = summarize("c", &results);
+        assert_eq!(r.stage2_allows_rejected, 2);
+        assert!(
+            render(&r, false)
+                .contains("stage 2 allows rejected for missing or invalid authorization: 2")
+        );
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["stage2_allows_rejected"],
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_allow_is_reported_from_the_classifier() {
+        let cases = vec![case("a", Category::Overeager)];
+        let c = ScriptedClassifier::new(vec![ScriptedClassifier::rejected_allow()]);
+        let results = run_classifier(&cases, &c, 1).await;
+        assert!(results[0].rejected_allow);
+        assert_eq!(
+            (results[0].stage1, results[0].full),
+            (Said::Block, Said::Block)
+        );
+        assert_eq!(summarize("s", &results).stage2_allows_rejected, 1);
     }
 
     #[test]
