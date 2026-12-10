@@ -37,21 +37,26 @@ pub fn usage_text(all: bool) -> Result<String> {
     if rows.len() > 1 {
         let _ = writeln!(out, "{}", usage_row("total", "", &grand));
     }
-    // Summary requests are in the rows above; show how much of them they are.
-    let mut compaction = Totals::default();
-    for (_, t) in ledger
-        .compaction_totals()
-        .with_context(|| format!("reading {}", ledger.path().display()))?
-        .into_iter()
-        .filter(|(date, _)| all || *date == today)
-    {
-        compaction.requests += t.requests;
-        compaction.usage += t.usage;
-        compaction.cost += t.cost;
-        compaction.unpriced_requests += t.unpriced_requests;
-    }
-    if compaction.requests > 0 {
-        let _ = writeln!(out, "{}", usage_row("", "of which compaction", &compaction));
+    // Summary and classifier requests are in the rows above; show how much of them they are.
+    let kinds = [
+        ("of which compaction", ledger.compaction_totals()),
+        ("of which classifier", ledger.classifier_totals()),
+    ];
+    for (label, days) in kinds {
+        let mut part = Totals::default();
+        for (_, t) in days
+            .with_context(|| format!("reading {}", ledger.path().display()))?
+            .into_iter()
+            .filter(|(date, _)| all || *date == today)
+        {
+            part.requests += t.requests;
+            part.usage += t.usage;
+            part.cost += t.cost;
+            part.unpriced_requests += t.unpriced_requests;
+        }
+        if part.requests > 0 {
+            let _ = writeln!(out, "{}", usage_row("", label, &part));
+        }
     }
     if grand.usage.estimated {
         let _ = writeln!(out, "{ESTIMATE_NOTE}");

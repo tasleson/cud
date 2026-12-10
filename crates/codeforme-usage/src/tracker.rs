@@ -6,8 +6,8 @@ use crate::pricing::PricingTable;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// What a model request was for. Compaction summaries are billed like any request but are
-/// not part of the conversation, so they are kept apart in the ledger.
+/// What a model request was for. Compaction summaries and classifier calls are billed like
+/// any request but are not part of the conversation, so they are kept apart in the ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -16,6 +16,9 @@ pub enum RequestKind {
     Chat,
     /// The request that summarizes older turns (`/compact` or automatic compaction).
     Compaction,
+    /// A call of the auto-mode classifier that judges a tool call (see `permissions.mode`).
+    /// Billed like any request, but kept apart so its cost is visible.
+    Classifier,
 }
 
 impl RequestKind {

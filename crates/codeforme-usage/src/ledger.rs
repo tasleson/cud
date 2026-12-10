@@ -190,12 +190,18 @@ impl Ledger {
     /// Totals of the compaction requests per date (see [`RequestKind::Compaction`]); they
     /// are also part of the totals above.
     pub fn compaction_totals(&self) -> Result<BTreeMap<String, Totals>, LedgerError> {
+        self.kind_totals(RequestKind::Compaction)
+    }
+
+    /// Totals of the auto-mode classifier requests per date (see
+    /// [`RequestKind::Classifier`]); they are also part of the totals above.
+    pub fn classifier_totals(&self) -> Result<BTreeMap<String, Totals>, LedgerError> {
+        self.kind_totals(RequestKind::Classifier)
+    }
+
+    fn kind_totals(&self, kind: RequestKind) -> Result<BTreeMap<String, Totals>, LedgerError> {
         let mut days: BTreeMap<String, Totals> = BTreeMap::new();
-        for e in self
-            .read_all()?
-            .into_iter()
-            .filter(|e| e.kind == RequestKind::Compaction)
-        {
+        for e in self.read_all()?.into_iter().filter(|e| e.kind == kind) {
             days.entry(e.date.clone()).or_default().add(&e);
         }
         Ok(days)
@@ -282,6 +288,29 @@ mod tests {
         let back = l.read_all().unwrap();
         assert_eq!(back[1].kind, RequestKind::Compaction);
         assert_eq!(back[0].kind, RequestKind::Chat);
+    }
+
+    #[test]
+    fn classifier_requests_are_tagged_and_counted_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Ledger::at(dir.path().join("u.jsonl"));
+        l.append(&entry("2026-01-01", "a", 10, Some(100))).unwrap();
+        l.append(&LedgerEntry {
+            kind: RequestKind::Classifier,
+            ..entry("2026-01-01", "a", 3, Some(30))
+        })
+        .unwrap();
+        let text = fs::read_to_string(l.path()).unwrap();
+        assert!(
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .contains(r#""kind":"classifier""#)
+        );
+        let c = &l.classifier_totals().unwrap()["2026-01-01"];
+        assert_eq!((c.requests, c.usage.output, c.cost), (1, 3, Cost(30)));
+        assert!(l.compaction_totals().unwrap().is_empty());
+        assert_eq!(l.daily_totals().unwrap()["2026-01-01"].requests, 2);
     }
 
     #[test]
