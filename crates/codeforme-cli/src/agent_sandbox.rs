@@ -19,7 +19,7 @@ use clap::Parser;
 use codeforme_sandbox::agent::{self, Outcome};
 use codeforme_sandbox::launch::Helper;
 use codeforme_sandbox::spec::{ExposeAs, Spec};
-use codeforme_sandbox::{CONFINED_ENV, CONFINED_VALUE};
+use codeforme_sandbox::CONFINED_VALUE;
 use codeforme_tools::{SandboxMode, resolve_hide_and_expose};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -435,7 +435,7 @@ pub fn probe(args: &ProbeArgs) -> ExitCode {
             link.map_or(String::new(), |l| l.display().to_string())
         );
     }
-    println!("env: {}", std::env::var(CONFINED_ENV).unwrap_or_default());
+    println!("env: {}", std::env::var(codeforme_sandbox::CONFINED_ENV).unwrap_or_default());
     println!(
         "tty: {} {} {}",
         std::io::stdin().is_terminal(),
