@@ -7,8 +7,8 @@
 //! left alone.
 
 use crate::rules::{
-    Action, DANGEROUS_FLAGS, EXACT_ONLY_PROGRAMS, PermissionsConfig, Rule, dangerous_flags,
-    is_dangerous_arg, program_name,
+    Action, EXACT_ONLY_PROGRAMS, PermissionsConfig, Rule, dangerous_flags, is_dangerous_for,
+    program_name,
 };
 
 /// Interpreters: they run whatever code or script they are given.
@@ -106,14 +106,10 @@ fn grants_code_execution(rule: &Rule) -> Option<&'static str> {
         return None;
     }
     if INTERPRETERS.contains(&program) {
-        let flags = DANGEROUS_FLAGS
-            .iter()
-            .find(|(name, _)| *name == program)
-            .map_or(&[][..], |(_, flags)| *flags);
         let code_selected_by_glob = words.get(1).is_some_and(|w| has_glob(w))
             || (words.get(1).is_some_and(|w| w.starts_with('-'))
                 && words.get(2).is_some_and(|w| has_glob(w)));
-        let inline_code = words.iter().skip(1).any(|w| is_dangerous_arg(w, flags));
+        let inline_code = words.iter().skip(1).any(|w| is_dangerous_for(program, w));
         if code_selected_by_glob || inline_code {
             return Some("an interpreter given any code or script");
         }

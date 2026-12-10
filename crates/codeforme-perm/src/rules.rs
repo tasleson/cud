@@ -520,12 +520,55 @@ pub(crate) fn dangerous_flags(program: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, flags)| flags)
 }
 
+/// Shortest abbreviation of a long option that counts, with its `--`.
+const MIN_LONG_ABBREVIATION: usize = 5;
+
+/// Programs that read a cluster of short options (`-iOcmd`, `-ave ssh`) the way getopt does,
+/// with the letters in such a cluster that are dangerous options.
+const BUNDLED_LETTERS: &[(&str, &[char])] = &[
+    ("git", &['O']),
+    ("tar", &['I']),
+    ("rsync", &['e']),
+    ("python", &['c']),
+    ("python3", &['c']),
+    ("perl", &['e', 'E']),
+    ("ruby", &['e']),
+];
+
 pub(crate) fn is_dangerous_arg(arg: &str, flags: &[&str]) -> bool {
+    // programs accept any unambiguous abbreviation of a long option (`--upload-p=cmd`); a
+    // prefix of a listed one is taken as that option, whether or not it is unambiguous
+    let long = arg
+        .strip_prefix("--")
+        .map(|_| arg.split('=').next().unwrap_or(arg))
+        .filter(|name| name.len() >= MIN_LONG_ABBREVIATION);
     flags.iter().any(|f| {
         arg == *f
             || (f.starts_with("--") && arg.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+            || (f.starts_with("--") && long.is_some_and(|name| f.starts_with(name)))
             || (!f.starts_with("--") && f.len() == 2 && arg.starts_with(f))
     })
+}
+
+/// Whether `arg` is a dangerous option of `program`, spelled out, abbreviated, or inside a
+/// cluster of short options. Clusters count only for programs that read them that way, and
+/// only when made of letters alone (`-lne`, `-iOcmd`, not `-MData::Dumper`).
+pub(crate) fn is_dangerous_for(program: &str, arg: &str) -> bool {
+    if is_dangerous_arg(arg, dangerous_flags(program)) {
+        return true;
+    }
+    let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+        return false;
+    };
+    let program = program_name(program);
+    BUNDLED_LETTERS
+        .iter()
+        .find(|(name, _)| *name == program)
+        .is_some_and(|(_, letters)| {
+            cluster.len() > 1
+                && cluster.chars().all(|c| c.is_ascii_alphabetic())
+                && cluster.chars().any(|c| letters.contains(&c))
+        })
 }
 
 /// Whether a shell call has, in any of its commands and anywhere on the line, a flag from
@@ -544,8 +587,7 @@ pub(crate) fn carries_dangerous_flag(req: &Request) -> bool {
         let Some(program) = words.first() else {
             return false;
         };
-        let flags = dangerous_flags(program);
-        words[1..].iter().any(|a| is_dangerous_arg(a, flags))
+        words[1..].iter().any(|a| is_dangerous_for(program, a))
     })
 }
 
@@ -555,8 +597,7 @@ fn prefix_grant_allowed(words: &[String]) -> bool {
     if EXACT_ONLY_PROGRAMS.contains(&program) {
         return false;
     }
-    let flags = dangerous_flags(program);
-    if words[1..].iter().any(|a| is_dangerous_arg(a, flags)) {
+    if words[1..].iter().any(|a| is_dangerous_for(program, a)) {
         return false;
     }
     !(program == "git"
@@ -667,7 +708,7 @@ impl Grant {
                             w[0] == *program
                                 && !w[1..]
                                     .iter()
-                                    .any(|a| is_dangerous_arg(a, dangerous_flags(program)))
+                                    .any(|a| is_dangerous_for(program, a))
                                 && arg
                                     .as_ref()
                                     .is_none_or(|a| w[1..].iter().find(|x| !is_flag(x)) == Some(a))
@@ -980,6 +1021,11 @@ mod tests {
             ("git fetch origin --upload-pack evil", false),
             ("git log --output=/etc/x", false),
             ("git log -n 3", true),
+            ("git fetch --upload-p=evil origin", false),
+            ("git log --out=f", false),
+            ("git log -iOcmd", false),
+            ("git log --oneline --exclude=x", true),
+            ("tar -xIevil -f a", false),
             ("git log --ext-diff -p", false),
             ("git log --textconv", false),
             ("git log -Oorder", false),
@@ -2165,6 +2211,9 @@ mod tests {
                     "git -C /tmp status",
                     "git --exec-path=/x status",
                     "git status --exec x",
+                    "git status --exec-p=/x",
+                    "git status --out=f",
+                    "git status -iOcmd",
                     "git config x y",
                     "git submodule foreach id",
                 ],
@@ -2187,6 +2236,22 @@ mod tests {
                 "exact",
                 &["git submodule foreach 'sh'"],
                 &["git submodule foreach id"],
+            ),
+            (
+                "tar -tf a.tar",
+                "but not with",
+                &[
+                    "tar -tf a.tar --to-com=evil",
+                    "tar -tf a.tar --checkpoint-act=exec=evil",
+                    "tar -xvIcmd -f a.tar",
+                ],
+                &["tar -tf a.tar", "tar -tvf a.tar"],
+            ),
+            (
+                "rsync -a a b",
+                "but not with",
+                &["rsync -ave ssh a b", "rsync --rsh=evil a b"],
+                &["rsync -a a b", "rsync -av --exclude=x a b"],
             ),
             ("ls -la", "simple `ls ...` commands", &["lsof"], &["ls src"]),
         ];
