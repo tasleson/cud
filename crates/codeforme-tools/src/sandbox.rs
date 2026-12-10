@@ -82,6 +82,10 @@ pub struct SandboxConfig {
     /// directory made later in the session is hidden from then on.
     pub hide_paths: Vec<PathBuf>,
     pub tuning: SandboxTuning,
+    /// The namespace backend was found working and something relies on it (the permission
+    /// engine allowed calls because of it): if it stops working, commands are refused
+    /// instead of falling back to a weaker sandbox.
+    pub namespace_pinned: bool,
 }
 
 impl Default for SandboxConfig {
@@ -94,6 +98,7 @@ impl Default for SandboxConfig {
             network: true,
             hide_paths: Vec::new(),
             tuning: SandboxTuning::default(),
+            namespace_pinned: false,
         }
     }
 }
@@ -172,8 +177,17 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         "this build has no helper to start the namespace sandbox with".to_string()
     })?;
     namespace_probe(helper)?;
-    let (hide_paths, expose_paths) =
-        resolve_hide_and_expose(&config.hide_paths, &config.tuning.expose_paths);
+    // The resolver's varlink socket answers DNS queries for the host: a command with no
+    // network must not be able to look names up (or send data in them) through it, and
+    // name resolution is of no use there anyway.
+    let expose: Vec<PathBuf> = config
+        .tuning
+        .expose_paths
+        .iter()
+        .filter(|p| config.network || !is_resolver_runtime(p))
+        .cloned()
+        .collect();
+    let (hide_paths, expose_paths) = resolve_hide_and_expose(&config.hide_paths, &expose);
     Ok(NamespacePlan {
         helper: helper.clone(),
         write_paths: config.extra_write_paths.clone(),
@@ -183,6 +197,20 @@ fn namespace_plan(config: &SandboxConfig) -> Result<NamespacePlan, String> {
         tmp_size: config.tuning.tmp_size.clone(),
         git_writable: config.tuning.git_writable,
     })
+}
+
+/// The directory of systemd-resolved's sockets, which is exposed only while the network is.
+pub const RESOLVER_RUNTIME_DIR: &str = "/run/systemd/resolve";
+
+fn is_resolver_runtime(path: &Path) -> bool {
+    path.starts_with(RESOLVER_RUNTIME_DIR)
+}
+
+/// The refusal for a pinned backend that no longer works.
+fn pinned_refusal(why: &str) -> String {
+    format!(
+        "the namespace sandbox stopped working during this session ({why}), so the command was refused instead of running under a weaker sandbox; it was allowed to run unasked because of the namespaces. Restart codeforme once namespaces work again"
+    )
 }
 
 /// The refusal for `sandbox = "namespace"` where the backend does not work.
@@ -204,6 +232,7 @@ pub fn prepare(config: &SandboxConfig, workspace: &Path) -> Prepared {
         },
         SandboxMode::Auto => match namespace_plan(config) {
             Ok(plan) => Prepared::Namespace(plan),
+            Err(why) if config.namespace_pinned => Prepared::Refused(pinned_refusal(&why)),
             Err(why) => match prepare_landlock(config, workspace) {
                 Prepared::Enforced(r, _) => Prepared::Enforced(
                     r,

@@ -1252,3 +1252,27 @@ fn trust_containment_false_asks_for_everything() {
     assert!(!rig.ws.join("from-write.txt").exists());
     assert!(!stderr.contains("allowed without asking"), "{stderr}");
 }
+
+/// With no network the resolver's socket directory is not exposed: its varlink socket would
+/// still answer DNS queries for the host. The journal and the boot marker stay.
+#[test]
+fn the_resolver_socket_is_not_exposed_when_the_network_is_off() {
+    require_namespaces!();
+    if !Path::new("/run/systemd/resolve").exists() {
+        eprintln!("SKIP: this host has no systemd-resolved runtime directory");
+        return;
+    }
+    let script = "test -e /run/systemd/resolve && echo resolve-visible || echo resolve-hidden; \
+                  ls /run/systemd/resolve 2>/dev/null | wc -l";
+    let off = Rig::new("sandbox_network = false\n");
+    off.run(&[(script, None)], &[]);
+    let results = off.tool_results();
+    assert!(
+        results.contains("resolve-hidden\n0\n"),
+        "no network: {results}"
+    );
+    let on = Rig::new("");
+    on.run(&[(script, None)], &[]);
+    let results = on.tool_results();
+    assert!(results.contains("resolve-visible\n"), "network: {results}");
+}

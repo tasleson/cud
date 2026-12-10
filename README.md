@@ -586,7 +586,10 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `/etc/resolv.conf` usually links to, `/run/systemd/journal`, which programs log
   through, and `/run/systemd/system`, whose existence is how `sd_booted()` knows it is on a
   systemd machine. The system bus is hidden because polkit, systemd and NetworkManager are
-  all reached through it, and name resolution does not use it. `/run/systemd/userdb` is
+  all reached through it, and name resolution does not use it. With `sandbox_network = false`
+  `/run/systemd/resolve` is hidden too, because its socket would still answer DNS queries
+  for the host: "no network" then means no lookups either, and the permission engine relies
+  on that. `/run/systemd/userdb` is
   hidden with the rest, so users that only systemd knows (systemd-homed, `DynamicUser=`
   accounts) are not found by name lookups inside the sandbox; users from the usual files
   and from services reached over the network are. A path that is needed stays visible when

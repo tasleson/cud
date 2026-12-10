@@ -68,14 +68,18 @@ pub struct WiringOptions<'a> {
     pub fast_path_notices: Option<NoticeSink>,
 }
 
-/// Hold every later command to the backend that was found at start-up. `prepare` runs again
-/// for each command, and with `sandbox = "auto"` a namespace probe that failed by then would
-/// quietly give a Landlock run; the permission engine allowed the call because of the
-/// namespaces, so that run is refused instead.
-fn pin_backend(mut config: SandboxConfig, kind: BackendKind) -> SandboxConfig {
-    if kind == BackendKind::Namespace {
-        config.mode = SandboxMode::Namespace;
-    }
+/// Hold every later command to the namespace backend found at start-up, when the permission
+/// engine may allow calls because of it (the agent is confined and `trust_containment` is
+/// on). `prepare` runs again for each command, and with `sandbox = "auto"` a namespace probe
+/// that failed by then would quietly give a Landlock run; that run is refused instead.
+fn pin_backend(
+    mut config: SandboxConfig,
+    kind: BackendKind,
+    permissions: &PermissionsConfig,
+    agent_confined: bool,
+) -> SandboxConfig {
+    config.namespace_pinned =
+        kind == BackendKind::Namespace && agent_confined && permissions.trust_containment;
     config
 }
 
@@ -169,9 +173,15 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         network: opts.sandbox_network,
         hide_paths: opts.sandbox_hide_paths,
         tuning: opts.sandbox_tuning,
+        namespace_pinned: false,
     };
     let sandbox_report = backend_report(&sandbox, &workspace_root);
-    let sandbox = pin_backend(sandbox, sandbox_report.kind);
+    let sandbox = pin_backend(
+        sandbox,
+        sandbox_report.kind,
+        &opts.permissions,
+        opts.agent_confined,
+    );
     tracing::info!("shell sandbox: {}", sandbox_report.summary);
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
     let web = Web::new(opts.web).map_err(anyhow::Error::msg)?;
@@ -580,11 +590,28 @@ mod tests {
         if backend_report(&failing, ws).kind != BackendKind::Landlock {
             return; // no Landlock here: nothing to fall back to, nothing to show
         }
-        let pinned = pin_backend(failing.clone(), BackendKind::Namespace);
-        assert_eq!(backend_report(&pinned, ws).kind, BackendKind::Refused);
-        // other backends keep their fallback and their modes
-        for kind in [BackendKind::Landlock, BackendKind::Off] {
-            assert_eq!(pin_backend(failing.clone(), kind).mode, SandboxMode::Auto);
+        let perms = PermissionsConfig::default();
+        let pinned = pin_backend(failing.clone(), BackendKind::Namespace, &perms, true);
+        let report = backend_report(&pinned, ws);
+        assert_eq!(report.kind, BackendKind::Refused);
+        let msg = report.warning.unwrap();
+        assert!(
+            msg.contains("stopped working") && msg.contains("refused instead of running"),
+            "{msg}"
+        );
+        // pinned only where the namespaces are what allowed calls unasked
+        let off = PermissionsConfig {
+            trust_containment: false,
+            ..PermissionsConfig::default()
+        };
+        for (kind, perms, confined) in [
+            (BackendKind::Landlock, &perms, true),
+            (BackendKind::Namespace, &perms, false),
+            (BackendKind::Namespace, &off, true),
+        ] {
+            let c = pin_backend(failing.clone(), kind, perms, confined);
+            assert!(!c.namespace_pinned, "{kind:?} {confined}");
+            assert_eq!(backend_report(&c, ws).kind, BackendKind::Landlock);
         }
     }
 
