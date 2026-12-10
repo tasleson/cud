@@ -419,6 +419,7 @@ impl Prepared {
         meta.model = Some(choice.model.clone());
         meta.provider = Some(choice.provider_name.clone());
         meta.effort = Some(choice.effort.as_str().to_string());
+        let screen = crate::probe::setup(config, &choice)?;
         let auto = if options.auto {
             crate::auto::check_mode(true, options.mode)?;
             let setup = crate::auto::setup(config, &choice, &workspace)?;
@@ -459,7 +460,7 @@ impl Prepared {
         warnings.extend(agent_sandbox::warnings(config));
         let sink_writer = wiring.conversation.clone();
         let compaction_writer = wiring.conversation.clone();
-        let agent = Agent::new(
+        let mut agent = Agent::new(
             choice.provider,
             wiring.registry,
             ToolContext::new(&workspace),
@@ -469,6 +470,9 @@ impl Prepared {
         )
         .with_message_sink(Box::new(move |m| sink_writer.append(m)))
         .with_compaction_sink(Box::new(move |c| compaction_writer.append_compaction(c)));
+        if let Some(screen) = screen {
+            agent = agent.with_screen(screen);
+        }
         Ok(Session {
             agent,
             resumed_messages: messages.len(),

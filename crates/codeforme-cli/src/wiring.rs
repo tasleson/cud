@@ -132,6 +132,14 @@ impl ToolGate for CliGate {
         self.checkpoints.begin_turn();
     }
 
+    fn begin_run(&self) {
+        self.permissions.begin_run();
+    }
+
+    fn note_tainted(&self, tool: &str) {
+        self.permissions.note_tainted(tool);
+    }
+
     fn observe_transcript(&self, messages: &[codeforme_core::Message]) {
         self.permissions.observe_transcript(messages);
     }
@@ -458,6 +466,74 @@ mod tests {
         unsafe {
             libc::close(r);
             libc::close(w);
+        }
+    }
+
+    /// Which tools bring text from outside into the conversation, and so are screened for
+    /// prompt injection: all of them but the ones whose successful output the harness writes.
+    #[tokio::test]
+    async fn only_tools_with_output_of_the_harnesss_own_skip_the_injection_screen() {
+        use codeforme_core::OutputTrust;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let w = wire(WiringOptions {
+            workspace_root: &ws,
+            sessions_dir: dir.path().join("sessions"),
+            meta: SessionMeta {
+                id: "sess".into(),
+                started_at: 1,
+                ..SessionMeta::default()
+            },
+            resume: false,
+            lock: None,
+            mode: Mode::Normal,
+            permissions: PermissionsConfig::default(),
+            auto: None,
+            sandbox: SandboxMode::Off,
+            sandbox_write_paths: vec![],
+            sandbox_network: true,
+            sandbox_hide_paths: vec![],
+            sandbox_tuning: SandboxTuning::default(),
+            scrub_env: vec![],
+            lsp: Default::default(),
+            web: Default::default(),
+            prompter: Arc::new(Switch(AtomicBool::new(false))),
+            notices: None,
+            agent_confined: false,
+            fast_path_notices: None,
+        })
+        .unwrap();
+        let trusted: Vec<String> = w
+            .registry
+            .specs()
+            .into_iter()
+            .map(|s| s.name)
+            .filter(|n| w.registry.get(n).unwrap().output_trust() == OutputTrust::Trusted)
+            .collect();
+        assert_eq!(
+            trusted,
+            ["apply_patch", "code_metrics", "edit", "multi_edit", "write"]
+        );
+        // the ones that read files, run commands or fetch pages are screened
+        for t in [
+            "read_file",
+            "grep",
+            "bash",
+            "git_log",
+            "git_diff",
+            "lint",
+            "web_fetch",
+            "lsp_hover",
+            "list_dir",
+            "find_todos",
+            "audit_dependencies",
+            "outline",
+        ] {
+            let tool = w.registry.get(t);
+            if let Some(tool) = tool {
+                assert_eq!(tool.output_trust(), OutputTrust::Untrusted, "{t}");
+            }
         }
     }
 

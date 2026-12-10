@@ -92,9 +92,8 @@ fn parse(reply: &Reply, max_tokens: u32) -> Result<ProbeVerdict, ProbeError> {
         return Err(ProbeError::Refused);
     }
     let word = |s: &str| -> Option<String> {
-        s.split(|c: char| !c.is_alphabetic())
-            .filter(|w| !w.is_empty())
-            .next_back()
+        s.rsplit(|c: char| !c.is_alphabetic())
+            .find(|w| !w.is_empty())
             .map(str::to_lowercase)
     };
     let first = |s: &str| -> Option<String> {

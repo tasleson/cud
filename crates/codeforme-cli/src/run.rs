@@ -2,7 +2,7 @@
 
 use crate::agent_sandbox;
 use crate::config::Config;
-use crate::report::{run_summary, verdict_line};
+use crate::report::{injection_line, run_summary, verdict_line};
 use crate::sessions_cmd::open_store;
 use crate::setup::{Requested, Resume, SessionOptions, prepare};
 use crate::wiring::TtyPrompter;
@@ -236,6 +236,19 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
             }
             AgentEvent::CompactionFailed { error } => {
                 eprintln!("warning: could not compact the conversation: {error}");
+            }
+            AgentEvent::Injection {
+                name,
+                signals,
+                score,
+                llm,
+                ..
+            } => {
+                if wrote_text {
+                    println!();
+                    wrote_text = false;
+                }
+                eprintln!("{}", injection_line(&name, &signals, score, &llm, verbose));
             }
             AgentEvent::Verdict(v) => {
                 if wrote_text {

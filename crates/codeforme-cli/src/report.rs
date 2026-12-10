@@ -1,6 +1,6 @@
 //! Human-readable usage reporting.
 
-use codeforme_core::{VerdictOutcome, VerdictReport, clip};
+use codeforme_core::{LlmCheck, VerdictOutcome, VerdictReport, clip};
 use codeforme_usage::{ModelTotals, Totals, cost_label, count, count_est, today_label};
 use std::fmt::Write;
 
@@ -64,6 +64,30 @@ pub fn verdict_line(v: &VerdictReport) -> String {
         VerdictOutcome::Error => format!("[auto] could not decide {what}: {reason}"),
         VerdictOutcome::Escalated => format!("[auto] asking you about {what}: {reason}"),
     }
+}
+
+/// The line `run` prints when a tool result looked like a prompt injection: short by default,
+/// with the score and the model check's outcome under `--verbose`.
+pub fn injection_line(
+    tool: &str,
+    signals: &[String],
+    score: u32,
+    llm: &LlmCheck,
+    verbose: bool,
+) -> String {
+    let mut line = format!(
+        "[probe] {tool}: possible prompt injection ({}); the agent was told to treat it as data",
+        signals.join(", ")
+    );
+    if verbose {
+        let check = match llm {
+            LlmCheck::NotRun => "not run".to_string(),
+            LlmCheck::Confirmed => "confirmed".to_string(),
+            LlmCheck::Failed { reason } => format!("failed ({})", clip(reason, 120)),
+        };
+        line.push_str(&format!(" [score {score}, model check: {check}]"));
+    }
+    line
 }
 
 const VERDICT_SUMMARY_CHARS: usize = 120;

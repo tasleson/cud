@@ -8,6 +8,8 @@ use codeforme_perm::auto::{
     ApprovalMode, MAX_CONSECUTIVE, MAX_TOTAL, PolicySlots, detect_environment, sanitize,
     sanitize_note,
 };
+use codeforme_perm::probe::detect::DEFAULT_THRESHOLD;
+use codeforme_perm::probe::{LlmScope, ProbeConfig};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -66,6 +68,7 @@ pub fn effective_text(config: &Config, dir: &Path) -> String {
         s.stage2_max_tokens,
         s.timeout.as_secs()
     );
+    let _ = writeln!(out, "{}", probe_text(&perms.injection_probe));
     let _ = writeln!(
         out,
         "limits: {MAX_CONSECUTIVE} blocked calls in a row or {MAX_TOTAL} in a session bring you back in (a headless run ends)"
@@ -79,6 +82,34 @@ pub fn effective_text(config: &Config, dir: &Path) -> String {
     );
     out.push_str(&PolicySlots::merged(&detect_environment(dir), &perms.policy).render());
     out
+}
+
+/// One line about the injection probe: what screens tool output, and with what.
+fn probe_text(p: &ProbeConfig) -> String {
+    if !p.enabled {
+        return "injection probe: off (`permissions.injection_probe.enabled`)".into();
+    }
+    let model = if !p.llm {
+        "no model check (`llm = true` adds one)".to_string()
+    } else {
+        let scope = match p.llm_scope {
+            LlmScope::Flagged => "flagged output",
+            LlmScope::Web => "flagged output and web content",
+        };
+        let name = |own: &Option<String>| match own {
+            Some(n) => n.clone(),
+            None => "that of the classifier, else the session's".to_string(),
+        };
+        format!(
+            "model check of {scope} (provider: {}; model: {})",
+            name(&p.provider),
+            name(&p.model)
+        )
+    };
+    format!(
+        "injection probe: on, a score of {} flags tool output; {model}",
+        p.threshold.unwrap_or(DEFAULT_THRESHOLD)
+    )
 }
 
 #[cfg(test)]
@@ -110,6 +141,11 @@ mod tests {
             provider = "local"
             model = "judge"
             stage1_max_tokens = 64
+            [permissions.injection_probe]
+            llm = true
+            llm_scope = "web"
+            model = "tiny"
+            threshold = 6
             [permissions.policy.block_rules]
             extend = ["Never run terraform apply."]
             [permissions.policy.allow_exceptions]
@@ -125,6 +161,7 @@ mod tests {
         let text = effective_text(&config, dir.path());
         for needle in [
             "mode: auto",
+            "a score of 6 flags tool output; model check of flagged output and web content (provider: that of the classifier, else the session's; model: tiny)",
             "provider local, model judge; stage 1 up to 64 tokens",
             "rule 1: allow bash `python *`",
             "Never run terraform apply.",
@@ -134,6 +171,10 @@ mod tests {
             assert!(text.contains(needle), "{needle}\n{text}");
         }
         let plain = effective_text(&Config::default(), dir.path());
+        assert!(
+            plain.contains("injection probe: on, a score of 5 flags tool output; no model check"),
+            "{plain}"
+        );
         assert!(plain.contains("default: questions go to you"), "{plain}");
         assert!(plain.contains("the session's"), "{plain}");
         assert!(plain.contains("no permission rule is ignored"), "{plain}");

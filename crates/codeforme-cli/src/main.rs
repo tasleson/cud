@@ -7,6 +7,7 @@ mod config;
 #[cfg(feature = "test-support")]
 mod mock_script;
 mod permissions_cmd;
+mod probe;
 mod report;
 mod review;
 mod run;

@@ -66,24 +66,42 @@ pub const SAME_MODEL_NOTE: &str = "auto mode: the classifier uses the same provi
 A separate, smaller model is recommended: set `provider` and `model` under [permissions.classifier]. \
 A reasoning model also needs a larger `stage1_max_tokens` there";
 
+/// Which provider and model a check of the permission layer asks: the ones named under
+/// `section` (`provider`, `model`), else the session's. `section` is only for the message.
+pub fn resolve_model(
+    config: &Config,
+    choice: &Choice,
+    provider: Option<&str>,
+    model: Option<&str>,
+    section: &str,
+) -> Result<(Arc<dyn codeforme_core::Provider>, String)> {
+    let Some(provider_name) = provider else {
+        let model = model.map_or_else(|| choice.model.clone(), str::to_string);
+        return Ok((choice.provider.clone(), model));
+    };
+    let resolved = resolve_provider(config, Some(provider_name), choice.effort)?;
+    let Some(model) = model.map(str::to_string).or(resolved.default_model) else {
+        bail!(
+            "the provider `{provider_name}` named under [{section}] needs a model: set `model` there, \
+             or `default_model` in [providers.{provider_name}]"
+        );
+    };
+    Ok((resolved.provider, model))
+}
+
 /// Which provider and model judge: the ones the configuration names, else the session's.
-fn classifier_model(
+pub fn classifier_model(
     config: &Config,
     choice: &Choice,
 ) -> Result<(Arc<dyn codeforme_core::Provider>, String)> {
     let named = &config.permissions.classifier;
-    let Some(provider_name) = named.provider.as_deref() else {
-        let model = named.model.clone().unwrap_or_else(|| choice.model.clone());
-        return Ok((choice.provider.clone(), model));
-    };
-    let resolved = resolve_provider(config, Some(provider_name), choice.effort)?;
-    let Some(model) = named.model.clone().or(resolved.default_model) else {
-        bail!(
-            "the classifier provider `{provider_name}` needs a model: set `model` under \
-             [permissions.classifier], or `default_model` in [providers.{provider_name}]"
-        );
-    };
-    Ok((resolved.provider, model))
+    resolve_model(
+        config,
+        choice,
+        named.provider.as_deref(),
+        named.model.as_deref(),
+        "permissions.classifier",
+    )
 }
 
 pub fn setup(config: &Config, choice: &Choice, workspace: &Path) -> Result<AutoSetup> {
@@ -227,6 +245,7 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(no_model.contains("needs a model"), "{no_model}");
+        assert!(no_model.contains("[permissions.classifier]"), "{no_model}");
     }
 
     #[test]
