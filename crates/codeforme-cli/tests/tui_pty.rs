@@ -126,6 +126,24 @@ impl Tui {
         self.writer.flush().unwrap();
     }
 
+    /// Wait until no turn is running: the status bar says `ready` instead of a spinner. A
+    /// reply that is on the screen does not mean that: the turn ends a moment later, and a
+    /// prompt typed before that is refused ("a turn is still running").
+    fn wait_idle(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let c = self.contents();
+            if c.lines().any(|l| l.trim_start().starts_with("ready")) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for the turn to end; screen:\n{c}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait_for(&self, what: &str, timeout: Duration) -> String {
         let end = Instant::now() + timeout;
         loop {
@@ -288,6 +306,7 @@ fn a_panicking_turn_keeps_the_screen_and_the_session() {
         let raw = String::from_utf8_lossy(&tui.raw.lock().unwrap()).to_string();
         assert!(!raw.contains(LEAVE_ALT_SCREEN), "the terminal was restored");
     }
+    tui.wait_idle();
     tui.send(b"second\r");
     tui.wait_for("second answer", Duration::from_secs(10));
     tui.send(&[CTRL_D]);
@@ -407,6 +426,7 @@ fn slash_commands_help_effort_undo_and_clear() {
     assert!(ws.join("made.txt").exists());
 
     // /undo shows the plan in a modal, and y carries it out
+    tui.wait_idle();
     tui.send(b"/undo\r");
     let screen = tui.wait_for("Undo the last 1 turn?", Duration::from_secs(5));
     assert!(screen.contains("made.txt"), "{screen}");
@@ -598,6 +618,7 @@ fn review_cannot_edit_but_the_next_prompt_can() {
         std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
         "x\n"
     );
+    tui.wait_idle();
     tui.send(b"now fix it\r");
     tui.wait_for("edit finished", Duration::from_secs(10));
     assert_eq!(
@@ -665,6 +686,7 @@ fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
     ] {
         tui.send(format!("{prompt}\r").as_bytes());
         tui.wait_for(answer, Duration::from_secs(10));
+        tui.wait_idle();
     }
     // the status bar counts the three requests made so far (3 x 120 input tokens)
     tui.wait_for("in 360", Duration::from_secs(5));
@@ -675,6 +697,7 @@ fn compact_replaces_older_turns_with_a_marker_and_the_conversation_goes_on() {
     let screen = tui.wait_for("in 480", Duration::from_secs(5));
     assert!(!screen.contains("THE SUMMARY"), "{screen}");
     // the conversation goes on
+    tui.wait_idle();
     tui.send(b"p4\r");
     tui.wait_for("answer-four", Duration::from_secs(10));
     tui.send(b"/quit\r");
