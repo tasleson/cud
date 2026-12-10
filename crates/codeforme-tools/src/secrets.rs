@@ -46,6 +46,10 @@ const PLACEHOLDERS: &[&str] = &[
     "%(",
     "$(",
 ];
+/// Whole values that name the kind of thing, as documentation does (`user:password@host`).
+const PLACEHOLDER_WORDS: &[&str] = &[
+    "password", "passwd", "pass", "secret", "token", "user", "pwd",
+];
 
 struct Rule {
     id: &'static str,
@@ -101,6 +105,41 @@ const RULES: &[Rule] = &[
         "jwt",
         r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     ),
+    Rule {
+        group: 1,
+        check_entropy: true,
+        ..rule(
+            "bearer-token",
+            // `Authorization: Bearer <token>` and any `Bearer` followed by a long token
+            r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{20,})",
+        )
+    },
+    Rule {
+        group: 1,
+        ..rule(
+            "url-credentials",
+            // `scheme://user:password@host`
+            r#"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"'<>]+:([^\s/@"'<>]{3,})@"#,
+        )
+    },
+    Rule {
+        group: 1,
+        ..rule(
+            "basic-auth-credentials",
+            // `curl -u user:password`, `--user user:password`
+            r#"(?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"'`]+:([^\s"'`,]{3,})"#,
+        )
+    },
+    Rule {
+        group: 1,
+        check_entropy: true,
+        check_shape: true,
+        ..rule(
+            GENERIC_RULE_ID,
+            // `NAME_TOKEN=value` anywhere in a line (an environment assignment in a command)
+            r#"\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|AUTH_?KEY|PRIVATE_?KEY)[A-Z0-9_]*=([^\s"'`(){}\[\]<>;,#&|]{8,})"#,
+        )
+    },
     Rule {
         group: 1,
         check_entropy: true,
@@ -199,6 +238,7 @@ fn is_placeholder(value: &str) -> bool {
     let tail: Vec<char> = value.chars().rev().take(REPEAT_TAIL_CHARS).collect();
     let repeated = tail.windows(2).all(|w| w[0] == w[1]);
     repeated
+        || PLACEHOLDER_WORDS.contains(&lower.as_str())
         || value.starts_with('$')
         || wrapped("<", ">")
         || wrapped("{{", "}}")
@@ -223,7 +263,8 @@ fn overlaps(taken: &[Range<usize>], r: &Range<usize>) -> bool {
     taken.iter().any(|t| t.start < r.end && r.start < t.end)
 }
 
-/// Findings on one line, without the line number filled in (it is 0).
+/// Findings on one line, without the line number filled in (it is 0). A line that carries
+/// the allow marker, and what is past [`MAX_LINE_BYTES`], are left alone.
 fn scan_line(line: &str) -> Vec<Finding> {
     if line.contains(ALLOW_MARKER) {
         return Vec::new();
@@ -232,7 +273,11 @@ fn scan_line(line: &str) -> Vec<Finding> {
     while !line.is_char_boundary(end) {
         end -= 1;
     }
-    let line = &line[..end];
+    scan_whole_line(&line[..end])
+}
+
+/// Findings on a whole line, whatever it says and however long it is.
+fn scan_whole_line(line: &str) -> Vec<Finding> {
     let compiled = &*COMPILED;
     let mut taken: Vec<Range<usize>> = Vec::new();
     let mut found = Vec::new();
@@ -297,7 +342,8 @@ pub(crate) fn scan_lines<'a>(lines: impl IntoIterator<Item = (usize, &'a str)>) 
 pub fn redact_secrets(text: &str) -> (String, Vec<&'static str>) {
     let (mut out, mut rules) = (String::with_capacity(text.len()), Vec::new());
     for line in text.split_inclusive('\n') {
-        let mut found = scan_line(line);
+        // nothing is exempt from a redaction: not a marker in the text, not a long line
+        let mut found = scan_whole_line(line);
         found.sort_by_key(|f| std::cmp::Reverse(f.span.start));
         let mut redacted = line.to_string();
         for f in &found {
@@ -330,6 +376,105 @@ mod tests {
 
     fn rules_found(line: &str) -> Vec<&'static str> {
         scan_text(line).into_iter().map(|f| f.rule).collect()
+    }
+
+    #[test]
+    fn credentials_in_headers_urls_flags_and_assignments_are_found() {
+        let bearer = join(&[
+            "Authorization: Bearer ",
+            "eyJhbGciOi",
+            "J9aZ3kQ9xLm2PvR8sTb5Nc",
+        ]);
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "bearer header",
+                format!("curl -H '{bearer}' https://x"),
+                "bearer-token",
+            ),
+            (
+                "bare bearer",
+                join(&["use Bearer ", BODY36, " here"]),
+                "bearer-token",
+            ),
+            (
+                "url userinfo",
+                join(&[
+                    "git clone https://alice:",
+                    "s3cr3tPw0rd",
+                    "@git.example.com/r.git",
+                ]),
+                "url-credentials",
+            ),
+            (
+                "curl -u",
+                join(&[
+                    "curl -u admin:",
+                    "hunter2hunter2",
+                    " https://api.example.com",
+                ]),
+                "basic-auth-credentials",
+            ),
+            (
+                "curl --user",
+                join(&[
+                    "curl --user admin:",
+                    "hunter2hunter2",
+                    " https://api.example.com",
+                ]),
+                "basic-auth-credentials",
+            ),
+            (
+                "mid-line env",
+                join(&["cd app && DB_PASS", "WORD=aZ3kQ9xLm2Pv make", " test"]),
+                "generic-secret",
+            ),
+            (
+                "env prefix",
+                join(&["API_TOK", "EN=aZ3kQ9xLm2PvR8 ./run"]),
+                "generic-secret",
+            ),
+        ];
+        for (name, line, rule) in cases {
+            assert_eq!(rules_found(&line), [rule], "{name}: {line}");
+        }
+        // none of these is a credential
+        for line in [
+            "Authorization: Bearer $TOKEN",
+            "send it as a Bearer token in the header",
+            "https://example.com/path?x=1",
+            "git clone https://github.com/org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "curl -u $USER:$PASS https://x",
+            "curl -u user:<password> https://x",
+            "PASSWORD=changeme make test",
+            "MAX_TOKENS=1024 cargo run",
+            "let token = other_token;",
+        ] {
+            assert!(
+                rules_found(line).is_empty(),
+                "{line}: {:?}",
+                rules_found(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_redaction_ignores_the_allow_marker_and_the_line_length_limit() {
+        let token = join(&["gh", "p_", BODY36]);
+        let marked = format!("{token} # {ALLOW_MARKER}");
+        assert!(
+            rules_found(&marked).is_empty(),
+            "a scan still honours the marker"
+        );
+        let (out, rules) = redact_secrets(&marked);
+        assert_eq!(rules, ["github-token"]);
+        assert!(!out.contains(BODY36), "{out}");
+        // past the limit a scan stops, a redaction does not
+        let long = format!("{}{token}", "x ".repeat(MAX_LINE_BYTES));
+        assert!(rules_found(&long).is_empty());
+        let (out, rules) = redact_secrets(&long);
+        assert_eq!(rules, ["github-token"]);
+        assert!(!out.contains(BODY36));
     }
 
     #[test]

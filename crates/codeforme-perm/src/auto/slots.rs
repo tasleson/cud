@@ -255,8 +255,8 @@ mod tests {
 
     #[test]
     fn remotes_are_listed_once_and_lose_their_credentials() {
-        let out = "origin\thttps://me:ghp_secret@github.com/me/app.git (fetch)\n\
-                   origin\thttps://me:ghp_secret@github.com/me/app.git (push)\n\
+        let out = "origin\thttps://me:ghp_xxxxxxxx@github.com/me/app.git (fetch)\n\
+                   origin\thttps://me:ghp_xxxxxxxx@github.com/me/app.git (push)\n\
                    up\tgit@github.com:org/app.git (fetch)\n\
                    weird\n";
         assert_eq!(
