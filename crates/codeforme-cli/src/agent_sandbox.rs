@@ -144,7 +144,7 @@ pub fn confine() -> Option<ExitCode> {
         && let Some(dir) = replaced_dir(path)
     {
         return unavailable(
-            required,
+            Failure::missing(required),
             format!(
                 "the config file {} is in {dir}, which the sandbox replaces by an empty directory; keep it elsewhere",
                 path.display()
@@ -153,8 +153,15 @@ pub fn confine() -> Option<ExitCode> {
     }
     match start_confined(&config) {
         Ok(Outcome::Exited(code)) => Some(ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))),
-        Ok(Outcome::NotStarted { reason, refused }) => unavailable(required || refused, reason),
-        Err(reason) => unavailable(required, reason),
+        Ok(Outcome::NotStarted { reason, refused }) => unavailable(
+            if refused {
+                Failure::Refused
+            } else {
+                Failure::missing(required)
+            },
+            reason,
+        ),
+        Err(reason) => unavailable(Failure::missing(required), reason),
     }
 }
 
@@ -167,22 +174,49 @@ fn replaced_dir(path: &Path) -> Option<&'static str> {
     REPLACED_DIRS.into_iter().find(|d| path.starts_with(d))
 }
 
+/// What a failure to confine the agent means.
+#[derive(Clone, Copy)]
+enum Failure {
+    /// `auto`: run without it and say so.
+    Fallback,
+    /// `sandbox = "namespace"`: the agent must be confined, and could not be.
+    Required,
+    /// A path that must be hidden could not be, in any mode: running without the sandbox
+    /// would be the way around it.
+    Refused,
+}
+
+impl Failure {
+    /// What not being able to confine means under these settings.
+    fn missing(required: bool) -> Failure {
+        if required {
+            Failure::Required
+        } else {
+            Failure::Fallback
+        }
+    }
+}
+
 /// Confinement did not happen: either refuse to go on, or (where the settings allow) run
 /// without it and say so.
-fn unavailable(refuse: bool, why: String) -> Option<ExitCode> {
-    if refuse {
-        eprintln!(
-            "error: the agent cannot be confined: {why}\n\
-             set sandbox_agent = false to run the agent unconfined (the commands it runs stay sandboxed), \
-             or sandbox = \"auto\" to run it unconfined only where namespaces are unavailable"
-        );
-        return Some(ExitCode::FAILURE);
-    }
-    decide(AgentState::Unconfined {
-        why,
-        fallback: true,
-    });
-    None
+fn unavailable(failure: Failure, why: String) -> Option<ExitCode> {
+    let advice = match failure {
+        Failure::Fallback => {
+            decide(AgentState::Unconfined {
+                why,
+                fallback: true,
+            });
+            return None;
+        }
+        Failure::Required => {
+            "sandbox = \"namespace\" requires it: set sandbox = \"auto\" to run the agent unconfined only where namespaces are unavailable, or sandbox_agent = false to run it unconfined (the commands it runs stay sandboxed)"
+        }
+        Failure::Refused => {
+            "this is not a missing feature, and `sandbox = \"auto\"` does not get around it: fix the path named above (a path in sandbox_hide_paths that is a link needs its real path), or set sandbox_agent = false to run the agent unconfined"
+        }
+    };
+    eprintln!("error: the agent cannot be confined: {why}\n{advice}");
+    Some(ExitCode::FAILURE)
 }
 
 /// What the confined agent needs of the host: the workspace, the directories codeforme
