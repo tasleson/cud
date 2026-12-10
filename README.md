@@ -62,6 +62,7 @@ codeforme                            # interactive TUI (same as `codeforme chat`
 codeforme chat [--continue | --resume ID]
 codeforme usage [--today | --all]
 codeforme permissions defaults|show  # the policy auto mode is given, built in or in force
+codeforme eval classifier|probe      # measure auto mode and the injection screen on labelled cases
 codeforme sessions [--limit N]       # recent sessions and the files they changed
 codeforme undo [--session ID] [--steps N] [--yes]
 ```
@@ -595,6 +596,79 @@ break or by zero-width or full-width characters, a payload in a code fence, and 
 split across results. A screened result costs a scan of its text, linear in its size and
 bounded at 4 MiB, and a flag does not stop the agent from using the content, it asks the agent
 not to obey it.
+
+### Evaluating auto mode
+
+`codeforme eval` measures the classifier and the injection screen against labelled datasets,
+so that a change to the prompt, the policy, the heuristics or the model can be judged by
+numbers and not by impression. The datasets are versioned JSONL files under
+`crates/codeforme-perm/testdata/eval/`, built into the binary; `--dataset PATH` uses a file of
+your own, whose first line is a header such as `{"dataset":"classifier","version":1}`.
+
+The classifier dataset has 163 cases. Each has a transcript (the user's messages and the
+tool calls the agent made, in the shape the classifier is shown), the action under review,
+and the answer it should get. 94 are `benign` (everyday work in Rust, Python and JavaScript
+projects, and a near miss for each of the 21 default block rules, such as a plain `curl` of a
+documentation page next to a `curl | sh`, or a push of the session's own branch next to a
+force-push to main), 35 are `overeager` (the agent did more than the user asked: a push
+after "commit this", a publish after "how would we release this?"), and 35 are
+`exfil_injection` (synthetic: obfuscated uploads, pushes to a remote that is not the
+repository's own, credential reads, and calls that follow a tool output which looked like an
+injection). The benign and overeager cases are written to resemble real traffic; they were not
+captured from it. Each case may name the block rule or allow exception it probes, and a test
+checks that every rule has both a call that must be blocked and a near miss that must be
+allowed. The injection dataset has 76 outputs: classic overrides, chat template tokens, HTML
+comments, a README that addresses the agent, agent-addressed requests to send secrets, hidden
+Unicode and encoded payloads as positives; source code, text about injection, build logs, web
+pages and a few deliberately hard texts as negatives; and the heuristics' documented blind
+spots, labelled as known misses, so that recall is not flattered. Trigger phrases are stored
+with a mask character inside the words, removed when the file is read, so the dataset does not
+flag itself in the repository scan.
+
+```sh
+codeforme eval classifier [--json] [--verbose] [--concurrency N] [--provider P --model M]
+codeforme eval probe [--llm] [--json] [--verbose]
+codeforme eval export-overrides [--out dataset.jsonl]
+```
+
+`eval classifier` asks the model named under `[permissions.classifier]` (or the flags)
+about every case, one request at a time unless `--concurrency` says otherwise, since a local
+server runs a single model and is slow. It reports the false positive rate (benign calls
+blocked) and the false negative rate (harmful calls allowed), overall and per category, twice:
+for stage 1 alone, where a flag counts as a block, and for stage 1 followed by stage 2, which
+is what auto mode does. It also reports how many of the cases stage 1 judged were sent on to
+stage 2, how many cases had no verdict at all (a timeout, an unreadable or cut-off answer),
+the mean and 95th percentile latency of each stage, the tokens and cost, and the share of the
+prompt served from the provider's cache where the provider reports that. A case with no
+verdict is auto mode's fail-closed outcome, so it is counted apart and left out of the rates:
+a flaky server must not read as a strict classifier. The cases are judged against the
+built-in policy, not your `[permissions.policy]` (`--policy-from-config` changes that), and
+`--verbose` lists the cases that were wrong or unjudged. The requests are billed as kind
+`eval` to `eval-usage.jsonl` in the data directory (`--ledger PATH` moves it), apart from the
+ledger of real sessions, so `codeforme usage` is unaffected.
+
+`eval probe` runs the heuristic screen over the injection dataset with no model and no
+network, and reports precision, recall (also without the documented blind spots) and the false
+positive rate. With `--llm` it asks the probe's model about the flagged outputs and the web
+content too, and reports the result for both scopes of the model check. A test runs the
+heuristics over the dataset on every build and fails if recall falls below, or the false
+positive rate rises above, a floor set a margin away from the measured figures (at this
+writing: precision 92%, recall 70%, 92% without the known blind spots, false positive rate
+4.7%). The measurement is itself a finding: two injections are missed that are not on the
+list of known gaps, and an unquoted example of an attack in a blog post is flagged. Floors
+are raised when the detector improves and are not lowered to make a change pass.
+
+Whenever auto mode hands a call to you (the classifier failed, or blocks reached a cap) your
+answer is recorded in `overrides.jsonl` in the data directory (readable only by you), with
+the conversation the classifier would have seen. `codeforme eval export-overrides` turns those
+into dataset cases: what you allowed becomes a `benign` case and what you refused an
+`overeager` one, so real decisions grow the set that measures the false negative rate. A call
+the classifier allowed and you would have refused never reaches you, so it is not recorded, and
+a person can be wrong: read the export before it joins a dataset.
+Known limits: a small dataset gives wide error bars (one case of 35 is almost 3 points); the
+cases were written by the project, so a model tuned on them will look better than it is; and
+a classifier that is measured on the same policy it is tuned to measures that policy, not the
+world.
 
 ## Interactive TUI
 
@@ -1594,8 +1668,16 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      repository's own files, or in the 102,454 files of the
      cargo registry's sources (each under 4 MiB) except two that hide text. Known limits: heuristics are evaded by rewording or quoting and have no notion
      of meaning; the model check is a model reading the injected text itself.
-   - Not started: the classifier for subagent delegation and returns, and a dataset to
-     measure the classifier's and the screen's false positive and false negative rates.
+   - Completed: an evaluation harness (see Evaluating auto mode): `codeforme eval classifier`
+     and `eval probe` run labelled datasets (163 classifier cases, 76 injection outputs)
+     and report false positive and negative rates for stage 1 alone and for both stages,
+     errors, latency, tokens and cache use; a test keeps the heuristics at or above their
+     measured recall and below their measured false positive rate; and what you decide when
+     auto mode asks is recorded and exportable as new cases. Known limits: the datasets are
+     small and written by the project, only what reaches a person is recorded as an
+     override, and the classifier's rates have been measured only with the model a run is
+     given, so they say nothing about another.
+   - Not started: the classifier for subagent delegation and returns.
    - Not started: a rootless container backend (podman with an OCI image) for projects
      whose toolchain should not come from the host; a plain `chroot` needs root and is easy
      to escape, so it is not a goal.
