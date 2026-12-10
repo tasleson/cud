@@ -397,7 +397,7 @@ mod tests {
         for path in ["a", "b", "c0", "a/x"] {
             let r = write(path);
             assert!(
-                matches!(p.decide(&r), Decision::Deny(_)),
+                matches!(p.decide(&r), Decision::Deny(m) if m.contains("could not be resolved")),
                 "{path}: {:?}",
                 p.decide(&r)
             );

@@ -4,7 +4,7 @@
 //! catastrophic, NOT a security boundary: a determined (or merely creative) command can
 //! always be written to get around a pattern list. Real isolation needs an OS sandbox.
 
-use crate::request::{Request, ToolClass};
+use crate::request::{Request, ToolClass, UNRESOLVABLE_REL};
 use crate::shell;
 use regex::RegexSet;
 use std::sync::LazyLock;
@@ -111,6 +111,12 @@ pub fn write_hard_deny(req: &Request) -> Option<String> {
         return None;
     }
     for p in req.paths.iter().chain(&req.canonical_paths) {
+        if p == UNRESOLVABLE_REL {
+            return Some(
+                "symbolic links in the path could not be resolved (a loop or too long a chain)"
+                    .into(),
+            );
+        }
         if p == ".." || p.starts_with("../") {
             return Some(format!("`{p}` is outside the workspace"));
         }

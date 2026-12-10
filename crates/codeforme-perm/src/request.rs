@@ -137,7 +137,10 @@ fn relative_to(root: &Path, path: &Path) -> String {
 
 /// Stands for a path whose links could not be followed to the end. It is absolute and
 /// outside any workspace, so it shows as a path outside it and is refused like one.
-const UNRESOLVABLE_LINK: &str = "/.codeforme-unresolvable-link";
+pub(crate) const UNRESOLVABLE_LINK: &str = "/.codeforme-unresolvable-link";
+
+/// How [`UNRESOLVABLE_LINK`] shows as a workspace-relative path, whatever the root is.
+pub(crate) const UNRESOLVABLE_REL: &str = "../.codeforme-unresolvable-link";
 
 /// Most dangling links followed while resolving one path, as a guard against loops.
 const MAX_LINK_HOPS: usize = 40;
@@ -187,7 +190,12 @@ fn resolve(path: &Path, hops: &mut usize) -> PathBuf {
 
 /// Workspace-relative form of `requested` after symlink resolution.
 fn canonical_relative(root_canon: &Path, root: &Path, requested: &str) -> String {
-    relative_to(root_canon, &canonicalize_lossy(&root.join(requested)))
+    let resolved = canonicalize_lossy(&root.join(requested));
+    // never inside the workspace, even where the root is `/`
+    if resolved == Path::new(UNRESOLVABLE_LINK) {
+        return UNRESOLVABLE_REL.to_string();
+    }
+    relative_to(root_canon, &resolved)
 }
 
 /// Make text safe to show on a terminal prompt: control characters (including ESC and
@@ -901,5 +909,16 @@ mod tests {
         ] {
             assert_eq!(classify(t), c, "{t}");
         }
+    }
+
+    #[test]
+    fn an_unresolvable_link_is_outside_even_with_the_root_at_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
+        assert_eq!(
+            canonical_relative(Path::new("/"), dir.path(), "a"),
+            UNRESOLVABLE_REL
+        );
     }
 }
