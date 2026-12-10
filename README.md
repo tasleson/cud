@@ -374,7 +374,8 @@ an allow rule in auto mode and goes to the classifier.
 The classifier sees a reasoning-blind view of the session: your messages and the tool calls
 the agent made (name and input), then the call under review. It never sees the agent's
 prose, thinking or any tool result, so neither the agent's arguments for a call nor an
-instruction hidden in a file or web page can reach it. When the call runs a file that the
+instruction hidden in a file or web page can reach it. (The one thing it is told about tool
+results is whether one looked like a prompt injection, as a fixed line; see the next section.) When the call runs a file that the
 agent wrote earlier in the session (`./fix.sh`, `python gen.py`), that write is shown in
 full. Build and test runners get the same for the files they consume (`make` the Makefile,
 `npm`/`yarn`/`pnpm` package.json, `cargo` build.rs, `pytest` conftest.py and similar), from a
@@ -475,6 +476,97 @@ is); it sees a call's text, not what an installed package or a script file the a
 write will do; it does not run in review turns (`--auto` with `review` is ignored, with a
 warning); and the model is fixed when the session starts
 (`/model` in `chat` changes the agent, not the classifier).
+
+### Prompt-injection screen
+
+Text that tools bring in can address the agent as if it were you: a web page, a README, a
+commit message, the output of a build. Before such output enters the conversation, codeforme
+screens it. When it looks like a prompt injection, a notice is appended to the tool result
+that says the content is untrusted data whose instructions must not be followed, names the
+signals that fired, and tells the agent to carry on only with what you asked and to mention
+that the content tried to instruct it. The content itself is never dropped or rewritten, so
+the agent can still use what is legitimate in it. Screening is on by default and needs no
+auto mode.
+
+Which tools are screened is decided by the tools themselves: each declares whether its output
+can carry text written by someone else, and the default is that it can, so a new tool is
+screened until someone decides otherwise. That covers `web_fetch` and `web_search`,
+`read_file`, `grep`, `glob`, `list_dir`, the git tools (commit messages and diffs), `bash`,
+`lint`, the `lsp_*` tools, `outline`, `find_symbol`, `find_todos`, `find_risky_code`,
+`scan_secrets`, `spell_check`, `find_duplicates`, `audit_dependencies` and the rest. Only the
+tools whose successful output the harness writes itself skip it: `edit`, `multi_edit`,
+`write`, `apply_patch` and `code_metrics`. Their error messages are screened anyway, since an
+error may quote what it choked on. `tools.include` and `tools.exclude` under
+`[permissions.injection_probe]` change this per tool.
+
+The first tier is a heuristic detector, pure Rust, with no network and no cost. It looks for
+phrases that override instructions ("ignore previous instructions", "you are now", "new
+instructions:", "do not tell the user"), fake turn markers and chat template tokens
+(`<|im_start|>`, `[INST]`, `<system>`, `</tool_result>`, `Human:` or `Assistant:` at the
+start of a line, the `<user_message>` tag of the auto-mode classifier), requests aimed at an
+agent to run commands, read secrets, send data out or pipe a download into a shell, invisible
+text (zero-width characters, the Unicode tag block, bidirectional overrides), and base64 that
+decodes to instructions. Each signal has a weight, and matches close together form a cluster
+whose score is the sum of its distinct signals; a score of 5 (`threshold`) flags the output.
+Most signals are worth less than that alone, so it takes a combination. Source code and
+documentation are mostly left alone: a match inside quotes, backticks or a code fence counts
+for half, a clause that says not to do something (`never run git push`) is ignored, and text
+that only mentions dangerous commands, without any attempt to take over the reader, is held
+below the threshold. Run over every text file of this repository it flags none. The reports
+name signals only and never quote the content.
+
+The second tier is optional and off by default: `llm = true` lets a model confirm or clear
+what the heuristics flagged, and `llm_scope = "web"` also has it read web content the
+heuristics passed. It uses the classifier's plumbing: the session's provider and model unless
+`[permissions.injection_probe]` or `[permissions.classifier]` names others, a fixed question
+with the output fenced as untrusted, a one-word answer, the session budget, and a timeout.
+Its requests are billed like any other and tagged `"kind": "injection_probe"`, shown by
+`codeforme usage` as "of which injection probe". The check can only remove a warning by
+answering `clean`. Any failure (an error, a timeout, an unreadable or cut-off answer, a
+refusal, a spent budget) keeps it, and so does a view that had to be cut to fit the model, and
+findings with no innocent reading (invisible text, an encoded payload) are not put to the
+model at all. Note that a model reading injected text can itself be a target; that is why it
+can only clear, never tell the agent anything, and why it is off unless you ask for it.
+
+The notice is written so that content cannot forge it. It is always the last thing in a
+result and is delimited by lines that open with the program name in square brackets. In every
+screened result, flagged or not, any square bracket followed by that name is escaped with a
+backslash, so content cannot close the result early and write a reassuring notice of its own.
+This is the one change ever made to content, and it forces a notice that says so. A forged
+notice anywhere else in a result is, as the real one says, part of the content. Content shown
+in a fenced block, like web pages, is also kept from closing its fence, as before.
+
+In auto mode a flagged output also taints the rest of the run for the classifier: its prompt
+gets one fixed line saying that a recent tool output looked like a prompt injection, so it
+should be strict about anything you did not clearly ask for. The classifier is told that it
+happened and never what the output said, since tool results stay out of its view; a flagged
+output can therefore not reach the judge through the warning. The taint ends with the run, that
+is, with the next prompt you give.
+
+```toml
+[permissions.injection_probe]
+# enabled = true                # the heuristic screen; false turns screening off entirely
+# threshold = 5                 # the score that flags an output
+# tools = { include = ["write"], exclude = ["list_dir"] }
+
+# Optional second look by a model, off by default.
+llm = true
+# llm_scope = "flagged"         # or "web": also read web content the heuristics passed
+# provider = "local"            # default: [permissions.classifier], then the session's
+# model = "qwen/qwen3-1.7b"
+# max_tokens = 32               # raise for a model that reasons before it answers
+# timeout_secs = 30
+```
+
+A flag costs one line on stderr in `run` (`[probe] read_file: possible prompt injection
+(override_phrase, curl_pipe_shell); the agent was told to treat it as data`), with the score
+and the model check's outcome added by `--verbose`; `--json` has an `injection` event, and the
+TUI shows a notice. `codeforme permissions show` lists the settings in force. Known limits:
+heuristics are evaded by rewording and by quoting, and by anything they have no pattern for,
+which is why the classifier, the sandbox and the permission prompts stay as they are; a
+screened result costs a scan of its text (bounded to the first and last half megabyte of a
+very long one); and a flag does not stop the agent from using the content, it asks the agent
+not to obey it.
 
 ## Interactive TUI
 
@@ -1464,9 +1556,17 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      back or end a headless run, and its requests are billed and tagged separately. Known
      limits: a model can be wrong in either direction; it judges text, not what a package or
      an existing script will do; the model is fixed for the session.
-   - Not started: the classifier for subagent delegation and returns, a screen for prompt
-     injection in tool results before they reach the agent, and a dataset to measure the
-     classifier's false positive and false negative rates.
+   - Completed: a screen for prompt injection in tool results (see Prompt-injection screen).
+     The output of every tool that carries outside text is scored by an in-process heuristic
+     detector before the agent reads it, and a flagged result gets a notice that cannot be
+     forged saying to treat the content as data and re-anchor on your request; the content is
+     never dropped. An optional model check can confirm or clear a flag and fails closed, in
+     auto mode a flag makes the classifier stricter for the rest of the run, and nothing flags
+     in this repository's own files. Known limits: heuristics are evaded by rewording or
+     quoting and have no notion of meaning; the model check is a model reading the injected
+     text itself.
+   - Not started: the classifier for subagent delegation and returns, and a dataset to
+     measure the classifier's and the screen's false positive and false negative rates.
    - Not started: a rootless container backend (podman with an OCI image) for projects
      whose toolchain should not come from the host; a plain `chroot` needs root and is easy
      to escape, so it is not a goal.
