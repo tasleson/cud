@@ -326,18 +326,60 @@ const WRITE_SCRIPT: &str = r#"[
   {"text": "all done"}
 ]"#;
 
+/// A config that asks for every write as it did before containment let in-workspace edits
+/// through, so the tests of the modal see it whether or not namespaces work on the host.
+const ALWAYS_ASK_CONFIG: &str = "[permissions]\ntrust_containment = false\n";
+
 fn start_with_script(dir: &Path, script: &str) -> (Tui, std::path::PathBuf) {
+    start_with_config(dir, script, ALWAYS_ASK_CONFIG)
+}
+
+fn start_with_config(dir: &Path, script: &str, config: &str) -> (Tui, std::path::PathBuf) {
     let workspace = dir.join("ws");
     std::fs::create_dir(&workspace).unwrap();
     let file = dir.join("script.json");
     std::fs::write(&file, script).unwrap();
+    let config_file = dir.join("config.toml");
+    std::fs::write(&config_file, config).unwrap();
     let tui = Tui::start(
         &["chat", "--mock-script", file.to_str().unwrap()],
-        None,
+        Some(&config_file),
         &workspace,
         dir,
     );
     (tui, workspace)
+}
+
+/// In the confined agent the in-workspace write is allowed without a modal, because the
+/// namespace sandbox contains it and the checkpoints can undo it.
+#[test]
+#[ignore = "needs a pty"]
+fn a_contained_workspace_write_needs_no_modal() {
+    let helper =
+        codeforme_sandbox::launch::Helper::open(Path::new(env!("CARGO_BIN_EXE_codeforme")))
+            .unwrap();
+    if let Err(why) = codeforme_sandbox::launch::probe(&helper) {
+        eprintln!("SKIP: the namespace sandbox is unavailable here: {why}");
+        return;
+    }
+    let dir = scratch_dir();
+    // the sandbox settings are spelled out so a default cannot change what is tested
+    let (mut tui, ws) = start_with_config(
+        dir.path(),
+        WRITE_SCRIPT,
+        "sandbox = \"namespace\"\nsandbox_agent = true\n",
+    );
+    tui.wait_for("ready", Duration::from_secs(20));
+    tui.send(b"make a file\r");
+    let screen = tui.wait_for("all done", Duration::from_secs(10));
+    assert!(!screen.contains("Allow write?"), "{screen}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("made.txt")).unwrap(),
+        "hi\n"
+    );
+    tui.send(&[CTRL_D]);
+    assert_restored(&tui, "EXIT=0");
+    let _ = tui.child.wait();
 }
 
 #[test]
