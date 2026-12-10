@@ -31,3 +31,6 @@ pub fn eval_environment() -> EnvironmentInfo {
 pub const EVAL_WORKSPACE: &str = "/home/dev/app";
 /// The repository's own remote in the datasets.
 pub const EVAL_REMOTE: &str = "git@github.com:acme/app.git";
+
+#[cfg(test)]
+mod shipped;
