@@ -103,6 +103,9 @@ pub struct Request {
     pub summary: String,
     /// Diff-like preview of what an edit would do.
     pub preview: Option<String>,
+    /// The sandbox the call would run under, for the prompt. Set by the gate, which knows
+    /// the containment; [`describe`] leaves it `None`.
+    pub sandbox: Option<String>,
 }
 
 /// Lexically normalize `requested` relative to `root`: resolves `.` and `..` without
@@ -509,6 +512,7 @@ pub fn describe_with(
         command,
         summary,
         preview: full_preview.or_else(|| finish_preview(preview_lines)),
+        sandbox: None,
     }
 }
 

@@ -1,5 +1,6 @@
 //! The [`ToolGate`] that applies a [`Policy`] and asks the user when needed.
 
+use crate::containment::FastPath;
 use crate::request::{Request, describe_with};
 use crate::rules::{Decision, Policy, ReviewLock};
 use async_trait::async_trait;
@@ -46,9 +47,14 @@ impl Prompter for UnavailablePrompter {
 /// Says which language server command a file would start, for the prompt.
 pub type LspCommandLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Told when a call was allowed because of the sandbox and not by a rule or the user: the
+/// request and why. For `run --verbose`; nothing is shown by default.
+pub type FastPathNotice = Arc<dyn Fn(&Request, FastPath) + Send + Sync>;
+
 pub struct PermissionGate {
     policy: Policy,
     lsp_command: Option<LspCommandLookup>,
+    fast_path_notice: Option<FastPathNotice>,
     prompter: Arc<dyn Prompter>,
     /// Calls of one turn run concurrently; prompts must not interleave.
     prompt_lock: Mutex<()>,
@@ -60,6 +66,7 @@ impl PermissionGate {
             policy,
             prompter,
             lsp_command: None,
+            fast_path_notice: None,
             prompt_lock: Mutex::new(()),
         }
     }
@@ -67,6 +74,12 @@ impl PermissionGate {
     /// Name the language server program in the prompts of the `lsp_*` tools.
     pub fn with_lsp_command(mut self, lookup: LspCommandLookup) -> PermissionGate {
         self.lsp_command = Some(lookup);
+        self
+    }
+
+    /// Report the calls that the sandbox let through without a question.
+    pub fn with_fast_path_notice(mut self, notice: FastPathNotice) -> PermissionGate {
+        self.fast_path_notice = Some(notice);
         self
     }
 
@@ -79,8 +92,21 @@ impl PermissionGate {
     }
 
     async fn check(&self, req: &Request, cancel: &CancellationToken) -> Result<(), String> {
-        match self.policy.decide(req) {
-            Decision::Allow => return Ok(()),
+        let (decision, fast) = self.policy.evaluate(req);
+        match decision {
+            Decision::Allow => {
+                if let Some(fast) = fast {
+                    tracing::debug!(
+                        "allowed without asking: {} ({})",
+                        req.summary,
+                        fast.reason()
+                    );
+                    if let Some(notice) = &self.fast_path_notice {
+                        notice(req, fast);
+                    }
+                }
+                return Ok(());
+            }
             Decision::Deny(why) => return Err(format!("permission denied: {why}")),
             Decision::Ask => {}
         }
@@ -117,7 +143,9 @@ impl PermissionGate {
 impl ToolGate for PermissionGate {
     async fn authorize(&self, tool: &str, input: &Value, ctx: &ToolContext) -> Result<(), String> {
         let lookup = |path: &str| self.lsp_command.as_ref().and_then(|f| f(path));
-        let request = describe_with(tool, input, &ctx.workspace_root, &lookup);
+        let mut request = describe_with(tool, input, &ctx.workspace_root, &lookup);
+        // what a prompt tells the user about the sandbox this call would run under
+        request.sandbox = Some(self.policy.containment().describe());
         self.check(&request, &ctx.cancel).await
     }
 
@@ -142,6 +170,7 @@ mod tests {
         max_active: AtomicUsize,
         asked: StdMutex<Vec<String>>,
         scopes: StdMutex<Vec<Option<String>>>,
+        sandboxes: StdMutex<Vec<Option<String>>>,
     }
 
     impl Scripted {
@@ -152,6 +181,7 @@ mod tests {
                 max_active: AtomicUsize::new(0),
                 asked: StdMutex::default(),
                 scopes: StdMutex::default(),
+                sandboxes: StdMutex::default(),
             })
         }
     }
@@ -165,6 +195,7 @@ mod tests {
             _: &CancellationToken,
         ) -> Answer {
             self.scopes.lock().unwrap().push(always.map(str::to_string));
+            self.sandboxes.lock().unwrap().push(request.sandbox.clone());
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -262,6 +293,7 @@ mod tests {
                     pattern: Some("secrets/**".into()),
                     action: crate::rules::Action::Deny,
                 }],
+                ..PermissionsConfig::default()
             },
             Mode::Normal,
         )
@@ -327,6 +359,46 @@ mod tests {
         }
         assert_eq!(p.asked.lock().unwrap().len(), 4);
         assert_eq!(p.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn contained_calls_skip_the_prompt_and_are_reported() {
+        use crate::containment::{Containment, SandboxBackend};
+        let contained = Containment {
+            backend: SandboxBackend::Namespace,
+            agent_confined: true,
+            shell_network: true,
+            ..Containment::default()
+        };
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let p = Scripted::new(vec![Answer::Yes]);
+        let sink = seen.clone();
+        let g = PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::Normal)
+                .unwrap()
+                .with_containment(contained),
+            p.clone(),
+        )
+        .with_fast_path_notice(Arc::new(move |r, why| {
+            sink.lock().unwrap().push((r.summary.clone(), why));
+        }));
+        let edit = json!({"path": "a", "old_string": "x", "new_string": "y"});
+        g.authorize("edit", &edit, &ctx()).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("edit a".to_string(), FastPath::CheckpointedEdit)]
+        );
+        // shell network is on in this containment, so the shell still asks, and the
+        // prompt names the sandbox
+        g.authorize("bash", &json!({"command": "make"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
+        assert_eq!(
+            p.sandboxes.lock().unwrap()[0].as_deref(),
+            Some("namespace; agent confined; shell network on")
+        );
     }
 
     #[tokio::test]

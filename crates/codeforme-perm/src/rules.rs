@@ -1,5 +1,6 @@
 //! Rules, defaults and the decision procedure.
 
+use crate::containment::{Containment, FastPath};
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
 use crate::request::{Request, ToolClass, is_lsp_tool, is_web_fetch, runs_project_code};
 use crate::shell;
@@ -39,7 +40,7 @@ pub struct Rule {
 }
 
 /// The `[permissions]` table.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsConfig {
     /// Applies to tools that are not read-only and matched no rule.
@@ -47,6 +48,25 @@ pub struct PermissionsConfig {
     pub default: Action,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Let the sandbox stand in for a question (default true): where it makes a call
+    /// low-risk, one that matched no rule is allowed instead of asked. See
+    /// [`Containment`]. `false` asks as if there were no sandbox.
+    #[serde(default = "default_trust_containment")]
+    pub trust_containment: bool,
+}
+
+fn default_trust_containment() -> bool {
+    true
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> PermissionsConfig {
+        PermissionsConfig {
+            default: Action::default(),
+            rules: Vec::new(),
+            trust_containment: default_trust_containment(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -189,6 +209,7 @@ pub struct Policy {
     config: PermissionsConfig,
     mode: Mode,
     review: ReviewLock,
+    containment: Containment,
     /// "Always" answers from this session. Consulted after the configured deny rules.
     session: Mutex<Vec<Grant>>,
 }
@@ -632,8 +653,20 @@ impl Policy {
             config,
             mode,
             review: ReviewLock::default(),
+            containment: Containment::default(),
             session: Mutex::default(),
         })
+    }
+
+    /// Say what sandbox is in force. Without this nothing is contained and
+    /// `trust_containment` has no effect.
+    pub fn with_containment(mut self, containment: Containment) -> Policy {
+        self.containment = containment;
+        self
+    }
+
+    pub fn containment(&self) -> Containment {
+        self.containment
     }
 
     /// The switch for review turns; see [`ReviewLock`].
@@ -643,6 +676,31 @@ impl Policy {
 
     /// Decide without asking anyone.
     pub fn decide(&self, req: &Request) -> Decision {
+        self.evaluate(req).0
+    }
+
+    /// [`Self::decide`], and which containment fast path made it an allow, if one did.
+    pub fn evaluate(&self, req: &Request) -> (Decision, Option<FastPath>) {
+        let mut fast = None;
+        let decision = self.decide_inner(req, &mut fast);
+        let fast = fast.filter(|_| decision == Decision::Allow);
+        (decision, fast)
+    }
+
+    /// The step between the configured rules and the tool's built-in default: a call the
+    /// sandbox makes low-risk is allowed. Never during a review turn (its restrictions are
+    /// stricter than anything here), and never against `default = "deny"`.
+    fn trusted_by_containment(&self, req: &Request) -> Option<FastPath> {
+        if !self.config.trust_containment
+            || self.config.default == Action::Deny
+            || self.review.is_set()
+        {
+            return None;
+        }
+        self.containment.fast_path(req)
+    }
+
+    fn decide_inner(&self, req: &Request, fast: &mut Option<FastPath>) -> Decision {
         if let Some(why) = write_hard_deny(req) {
             return Decision::Deny(why);
         }
@@ -702,6 +760,10 @@ impl Policy {
                 Action::Allow if allow_rule_matches(r, req) => Some(Action::Allow),
                 Action::Ask if rule_hits(r, req) => Some(Action::Ask),
                 _ => None,
+            })
+            .or_else(|| {
+                *fast = self.trusted_by_containment(req);
+                fast.map(|_| Action::Allow)
             })
             .unwrap_or(match req.class {
                 ToolClass::ReadOnly => Action::Allow,
@@ -789,6 +851,7 @@ mod tests {
                     action: *a,
                 })
                 .collect(),
+            ..PermissionsConfig::default()
         }
     }
 
