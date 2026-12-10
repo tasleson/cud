@@ -1007,7 +1007,19 @@ fn the_helper_is_the_file_opened_at_start_even_if_its_path_is_replaced() {
     );
     let (mut command, request) = (l.command, l.request);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    // `fs::copy` above held the copy open for writing, and a child forked meanwhile by
+    // another test thread keeps that descriptor until it execs, so exec of the copy can
+    // briefly fail with ETXTBSY. Retry instead of failing on the race.
+    let mut attempts = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => break other.unwrap(),
+        }
+    };
     drop(command);
     child.stdin.take().unwrap().write_all(&request).unwrap();
     let out = child.wait_with_output().unwrap();
