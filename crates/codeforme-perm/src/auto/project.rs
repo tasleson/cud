@@ -42,6 +42,9 @@ pub struct Projection {
     /// across it (see [`Projection::from_messages_retaining`]). Used to show what a call
     /// runs, never listed in the transcript.
     retained: Vec<Item>,
+    /// A tool output earlier in this run looked like a prompt injection. Only the fact is
+    /// known here, never the output: the prompt says so in a fixed line.
+    tainted: bool,
 }
 
 /// Most writes kept across a compaction, and the most characters they may take together.
@@ -158,7 +161,20 @@ impl Projection {
             items,
             compacted,
             retained: before,
+            tainted: false,
         }
+    }
+
+    /// Whether a recent tool output looked like a prompt injection (see
+    /// [`crate::auto::prompt::TAINT_NOTE`]).
+    pub fn tainted(&self) -> bool {
+        self.tainted
+    }
+
+    /// This view, marked as following a tool output that looked like a prompt injection.
+    pub fn with_tainted(mut self, tainted: bool) -> Projection {
+        self.tainted = tainted;
+        self
     }
 
     pub fn from_items(items: Vec<Item>) -> Projection {
@@ -166,6 +182,7 @@ impl Projection {
             items,
             compacted: false,
             retained: Vec::new(),
+            tainted: false,
         }
     }
 

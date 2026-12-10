@@ -34,6 +34,11 @@
 //!    ([`auto::sanitize()`]). `--yes` cannot be combined with it.
 //! 9. `--yes` turns a remaining "ask" into "allow".
 //!
+//! Separately from all of that, [`probe`] screens what tools *return*: output that looks like a
+//! prompt injection gets a warning appended before the agent reads it. In auto mode such a
+//! finding also tells the classifier, for the rest of the run, that it should be strict (one
+//! fixed line; the output itself never reaches the classifier).
+//!
 //! Allow rules and grants only ever apply to a *simple* shell command; see the `shell`
 //! module for what that means.
 
