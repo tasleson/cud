@@ -717,12 +717,13 @@ The `sandbox` setting decides, as it does for the shell. With `"auto"` (the defa
 is confined when the namespace backend works here, and otherwise runs unconfined and says so:
 `warning: agent: not confined (...)` on stderr for `run` and `review`, a notice when the TUI
 starts, and a line in the log. With `"namespace"` it refuses to start (exit status 1, with a
-message that names `sandbox_agent = false` and `sandbox = "auto"`), and so it does, in any mode
-that confines and with a message that fits, when set-up fails for a security reason such as
-a hidden path that turned out to be a symbolic link (`"auto"` does not get around that). `"landlock"` and `"off"` do not confine the agent. Neither
-does `sandbox_agent = false`, which turns it off whatever `sandbox` says; the commands the
-agent runs stay sandboxed as `sandbox` says. `run --verbose` prints `agent: confined
-(namespace)` or `agent: not confined (reason)` after the `sandbox:` line.
+message that names `sandbox_agent = false` and `sandbox = "auto"`), and so it does, in any
+mode that confines and with a message that fits, when set-up fails for a security reason such
+as a hidden path that turned out to be a symbolic link (`"auto"` does not get around that).
+`"landlock"` and `"off"` do not confine the agent. Neither does `sandbox_agent = false`, which
+turns it off whatever `sandbox` says; the commands the agent runs stay sandboxed as `sandbox`
+says. `run --verbose` prints `agent: confined (namespace)` or `agent: not confined (reason)`
+after the `sandbox:` line.
 
 The agent sees the host as a shell command does: read-only, with the workspace writable,
 `.git` read-only (nothing in-process writes there: the git tools only read), a private `/tmp`
@@ -734,15 +735,18 @@ keys. codeforme's own directories are not hidden from it: the config directory i
 read-only, and the data directory (sessions, undo checkpoints, the usage ledger), the state
 directory (the TUI log) and the cache directory (the web cache, the advisory database) are
 writable; they are made at start-up, with mode 0700, if they do not exist, because the sandbox
-creates nothing on the host. A `sandbox_hide_paths` entry that contains some of them (`~/.local`, say) stays hidden from the
-agent too: its own directories are bound back into the empty cover, the config directory
-read-only, and nothing else of the tree is visible. An entry that is one of them is not hidden from the
-agent, with a warning, and still is from the commands. And whatever the
-nested sandbox of a command has to make writable must be writable in the agent's too, since a
-nested user namespace cannot make a read-only mount writable: the workspace and every
-`sandbox_write_paths` entry are. The `sandbox_expose_paths` entries are exposed in the agent's
-view too, so that the nested set-up can bind them back into the hidden directories it covers
-again.
+creates nothing on the host. A `sandbox_hide_paths` entry that contains some of them
+(`~/.local`, say) stays hidden from the agent too: its own directories are bound back into
+the empty cover, the config directory read-only, and nothing else of the tree is visible.
+When one of them is a symbolic link (`~/.local/share/codeforme` pointing elsewhere), the real
+directory is bound at the link's place inside the cover (and at its own, if that is in the
+tree too), so the agent finds it by the name it was configured with. An entry that is one of
+them is not hidden from the agent, with a warning, and still is from the commands. And
+whatever the nested sandbox of a command has to make writable must be writable in the
+agent's too, since a nested user namespace cannot make a read-only mount writable: the
+workspace and every `sandbox_write_paths` entry are. The `sandbox_expose_paths` entries are
+exposed in the agent's view too, so that the nested set-up can bind them back into the
+hidden directories it covers again.
 
 `bash`, `lint` and the language servers start their own namespace sandbox from inside the
 agent, in a user namespace nested in its. Nothing about them changes: the same mounts, hidden
@@ -768,16 +772,16 @@ database. `codeforme undo`, which is not confined, and every later run that is n
 `sandbox_agent = false`, or where namespaces are unavailable) read those directories as they
 are. Two guards limit what a forged checkpoint can do to `undo`: every path in it must lie
 inside the workspace the session recorded (and not in `.git`, with symbolic links resolved;
-`check_confined` in `crates/codeforme-tools/src/session.rs`), and an undo started from
-another directory than that workspace needs `--force`. A forged cache entry or ledger line
-is not checked beyond its format. `/tmp` is private to the agent: a file there that you pass to codeforme (a `--config`
-file, for example) is not visible to it, which is noticed for `--config` and treated as above
-(fallback with a note, or a refusal) and not for anything else. Unix sockets that are not
-hidden stay connectable, as for the shell, and on a kernel without Landlock ABI 6 the
-abstract ones do. Where namespaces are unavailable (inside a container, or with unprivileged
-user namespaces switched off) `auto` runs the agent unconfined, and the processes of a run
-are the wrapper, the helper, init and the agent, which `ps` shows as four codeforme
-processes.
+`check_confined` in `crates/codeforme-tools/src/session.rs`), and an undo started from another
+directory than that workspace needs `--force`. A forged cache entry or ledger line is not
+checked beyond its format. `/tmp` is private to the agent: a file there that you pass to
+codeforme (a `--config` file, for example) is not visible to it, which is noticed for
+`--config` and treated as above (fallback with a note, or a refusal) and not for anything
+else. Unix sockets that are not hidden stay connectable, as for the shell, and on a kernel
+without Landlock ABI 6 the abstract ones do. Where namespaces are unavailable (inside a
+container, or with unprivileged user namespaces switched off) `auto` runs the agent
+unconfined, and the processes of a run are the wrapper, the helper, init and the agent, which
+`ps` shows as four codeforme processes.
 
 ### The Landlock backend
 
