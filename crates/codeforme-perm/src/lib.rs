@@ -28,6 +28,7 @@
 //! Allow rules and grants only ever apply to a *simple* shell command; see the `shell`
 //! module for what that means.
 
+pub mod auto;
 mod containment;
 mod gate;
 mod hard_deny;

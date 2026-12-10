@@ -1,5 +1,6 @@
 //! Rules, defaults and the decision procedure.
 
+use crate::auto::{ApprovalMode, ClassifierConfig, PolicyConfig};
 use crate::containment::{Containment, FastPath};
 use crate::hard_deny::{bash_hard_deny, write_hard_deny};
 use crate::request::{Request, ToolClass, is_lsp_tool, is_web_fetch, runs_project_code};
@@ -53,6 +54,16 @@ pub struct PermissionsConfig {
     /// [`Containment`]. `false` asks as if there were no sandbox.
     #[serde(default = "default_trust_containment")]
     pub trust_containment: bool,
+    /// `"auto"` lets a classifier model decide the questions that would otherwise go to the
+    /// user (see [`crate::auto`]); `--auto` on the command line does the same.
+    #[serde(default)]
+    pub mode: ApprovalMode,
+    /// `[permissions.classifier]`.
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
+    /// `[permissions.policy]`: what the classifier is told to block and to allow.
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 fn default_trust_containment() -> bool {
@@ -65,6 +76,9 @@ impl Default for PermissionsConfig {
             default: Action::default(),
             rules: Vec::new(),
             trust_containment: default_trust_containment(),
+            mode: ApprovalMode::default(),
+            classifier: ClassifierConfig::default(),
+            policy: PolicyConfig::default(),
         }
     }
 }
@@ -437,7 +451,7 @@ fn safe_word(word: &str) -> bool {
 /// Programs for which "always" never covers more than the exact command, because they run
 /// other programs (wrappers, shells, interpreters, build tools that run scripts) or a later
 /// argument can turn a harmless-looking command into an arbitrary one (`find -exec`).
-const EXACT_ONLY_PROGRAMS: &[&str] = &[
+pub(crate) const EXACT_ONLY_PROGRAMS: &[&str] = &[
     "find", "xargs", "env", "sudo", "doas", "nice", "timeout", "nohup", "setsid", "stdbuf", "time",
     "watch", "parallel", "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "eval",
     "exec", "command", "builtin", "busybox", "make", "gmake", "npm", "npx", "pnpm", "yarn", "awk",
@@ -449,7 +463,7 @@ const EXACT_ONLY_PROGRAMS: &[&str] = &[
 /// the exact-command route instead, and a prefix grant given earlier does not cover a
 /// command that has one. A short two-letter flag also matches when its value is attached
 /// (`-Zunstable-options`), a long one with `=`.
-const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
+pub(crate) const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
     ("cargo", &["--config", "-Z"]),
     (
         "git",
@@ -482,21 +496,21 @@ const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
 /// Subcommands of `git` that run configured commands.
 const DANGEROUS_GIT_SUBCOMMANDS: &[&str] = &["config", "submodule", "difftool", "mergetool"];
 
-fn program_name(word: &str) -> &str {
+pub(crate) fn program_name(word: &str) -> &str {
     word.rsplit('/')
         .next()
         .filter(|b| !b.is_empty())
         .unwrap_or(word)
 }
 
-fn dangerous_flags(program: &str) -> &'static [&'static str] {
+pub(crate) fn dangerous_flags(program: &str) -> &'static [&'static str] {
     DANGEROUS_FLAGS
         .iter()
         .find(|(name, _)| *name == program_name(program))
         .map_or(&[], |(_, flags)| flags)
 }
 
-fn is_dangerous_arg(arg: &str, flags: &[&str]) -> bool {
+pub(crate) fn is_dangerous_arg(arg: &str, flags: &[&str]) -> bool {
     flags.iter().any(|f| {
         arg == *f
             || (f.starts_with("--") && arg.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
