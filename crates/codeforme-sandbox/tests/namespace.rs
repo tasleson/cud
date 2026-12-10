@@ -1283,6 +1283,17 @@ fn an_agent_gets_the_marker_keeps_its_status_and_stays_in_the_callers_process_gr
     let script =
         "echo \"$CODEFORME_CONFINED $(cut -d' ' -f5 /proc/self/stat) $$\" > report; exit 9";
     assert_eq!(run_agent(&agent_spec(&w, script)), Outcome::Exited(9));
+    // the token of the launch is in the environment and in the sandbox's private /tmp, and
+    // a launch of its own gets another
+    let token_script = "[ -n \"$CODEFORME_CONFINED_TOKEN\" ] && [ \"$CODEFORME_CONFINED_TOKEN\" = \"$(cat /tmp/.codeforme-agent)\" ] \
+         && echo \"$CODEFORME_CONFINED_TOKEN\" > token";
+    assert_eq!(run_agent(&agent_spec(&w, token_script)), Outcome::Exited(0));
+    let first = std::fs::read_to_string(w.ws.join("token")).unwrap();
+    assert_eq!(first.trim().len(), 32, "{first}");
+    assert_eq!(run_agent(&agent_spec(&w, token_script)), Outcome::Exited(0));
+    assert_ne!(std::fs::read_to_string(w.ws.join("token")).unwrap(), first);
+    // not a marker the process outside has
+    assert!(!codeforme_sandbox::agent::verify_token());
     let report = std::fs::read_to_string(w.ws.join("report")).unwrap();
     let fields: Vec<&str> = report.split_whitespace().collect();
     assert_eq!(fields[0], "namespace", "{report}");
@@ -1334,7 +1345,8 @@ fn an_agent_that_cannot_start_is_reported_as_not_started_and_a_refusal_as_such()
     let mut s = agent_spec(&w, "true");
     s.network = false;
     assert!(codeforme_sandbox::agent::run(&helper(), &s).is_err());
-    let s = agent_spec(&w, "true");
+    let mut s = agent_spec(&w, "true");
+    s.agent_token = "ab12".into();
     let o = run(&s);
     assert_eq!(o.code, Some(codeforme_sandbox::EXIT_SETUP));
     assert!(

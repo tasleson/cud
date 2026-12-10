@@ -1036,3 +1036,45 @@ fn a_language_server_inside_the_confined_agent_runs_in_a_nested_namespace() {
     assert!(results.contains("m.c:1:5: int add"), "{results}");
     assert!(!results.contains("[sandbox:"), "{results}");
 }
+
+#[test]
+fn a_leftover_marker_does_not_skip_the_confinement() {
+    require_namespaces!();
+    let rig = Rig::new("");
+    let stale = |cmd: &mut Command| {
+        cmd.env("CODEFORME_CONFINED", "namespace")
+            .env("CODEFORME_CONFINED_TOKEN", "deadbeef");
+    };
+    // on the host, with a marker some parent's environment passed on
+    let mut cmd = rig.probe_command(&[]);
+    stale(&mut cmd);
+    let out = cmd.output().unwrap();
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("agent: confined (namespace)"), "{stdout}");
+    assert!(
+        stdout.contains("nspid: 2\n"),
+        "it was not confined: {stdout}"
+    );
+    // and inside a user namespace of its own, as in a rootless container, where the id map
+    // is no longer the initial one
+    if !matches!(Command::new("unshare").arg("--version").output(), Ok(o) if o.status.success()) {
+        eprintln!("SKIP: no unshare to make a user namespace with");
+        return;
+    }
+    let mut cmd = Command::new("unshare");
+    cmd.args(["--user", "--map-current-user", BIN, "agent-probe"])
+        .current_dir(&rig.ws)
+        .stdin(Stdio::null());
+    rig.env(&mut cmd);
+    stale(&mut cmd);
+    let out = cmd.output().unwrap();
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    if !out.status.success() {
+        eprintln!("SKIP: cannot nest the sandbox in a user namespace here: {stderr}");
+        return;
+    }
+    assert!(
+        stdout.contains("nspid: 2\n"),
+        "it was not confined: {stdout}"
+    );
+}

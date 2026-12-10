@@ -111,6 +111,12 @@ pub struct Spec {
     /// The request must come on [`crate::SPEC_FD`] and the network must stay on.
     #[serde(default)]
     pub agent: bool,
+    /// For an agent: a token made for this launch alone, which init leaves in the sandbox
+    /// ([`crate::AGENT_TOKEN_FILE`]) and in the agent's environment, so that the agent can
+    /// tell the sandbox it was started in from a leftover marker (see
+    /// [`crate::agent::verify_token`]). Hexadecimal; the wrapper makes it.
+    #[serde(default)]
+    pub agent_token: String,
 }
 
 impl Spec {
@@ -129,6 +135,7 @@ impl Spec {
             tmp_size: default_tmp_size(),
             probe: false,
             agent: false,
+            agent_token: String::new(),
         }
     }
 
@@ -186,6 +193,12 @@ impl Spec {
             absolute("the exposed path", p)?;
         }
         parse_tmp_size(&self.tmp_size)?;
+        if self.agent
+            && (self.agent_token.is_empty()
+                || !self.agent_token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("the agent request has no valid token".into());
+        }
         if self.agent && !self.network {
             return Err(
                 "the agent needs the network (its provider and web tools): sandbox_network = false is for the commands it runs".into(),
@@ -281,8 +294,12 @@ mod tests {
     fn an_agent_keeps_the_network() {
         let mut s = sample();
         s.agent = true;
+        s.agent_token = "ab12".into();
         assert!(s.validate().unwrap_err().contains("needs the network"));
         s.network = true;
+        s.agent_token = "x y".into();
+        assert!(s.validate().unwrap_err().contains("token"));
+        s.agent_token = "ab12".into();
         assert_eq!(s.validate(), Ok(()));
         assert!(!Spec::probe().agent);
     }

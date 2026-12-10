@@ -74,10 +74,35 @@ fn die_with_parent(parent: libc::pid_t) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether this process is the agent of a sandbox that [`run`] made: the environment has
+/// the marker and the token of that launch, and the token is also in the file init left in the
+/// sandbox's private `/tmp`. A marker that was merely inherited (from a codeforme that ran in
+/// a container, or in a user namespace of its own) has no such file next to it, and the
+/// token is made for each launch, so it cannot be guessed. Any doubt is a `false`.
+pub fn verify_token() -> bool {
+    let marker = std::env::var_os(crate::CONFINED_ENV);
+    let token = std::env::var(crate::AGENT_TOKEN_ENV).unwrap_or_default();
+    if marker.as_deref() != Some(std::ffi::OsStr::new(crate::CONFINED_VALUE)) || token.is_empty() {
+        return false;
+    }
+    std::fs::read_to_string(crate::AGENT_TOKEN_FILE).is_ok_and(|t| t == token)
+}
+
+/// A token for one launch: 128 random bits in hexadecimal.
+fn new_token() -> io::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Run `spec` (an agent request, see [`Spec::agent`]) through `helper` on the caller's
-/// terminal and wait for it.
+/// terminal and wait for it. The request gets a token of its own (see [`verify_token`]).
 pub fn run(helper: &Helper, spec: &Spec) -> io::Result<Outcome> {
     debug_assert!(spec.agent);
+    let mut spec = spec.clone();
+    spec.agent_token = new_token()?;
+    let spec = &spec;
     spec.validate().map_err(io::Error::other)?;
     let Launch {
         mut command,

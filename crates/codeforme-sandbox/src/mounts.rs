@@ -320,6 +320,28 @@ impl Root<'_> {
     }
 }
 
+/// Put the agent's token where only this sandbox has it (see [`crate::AGENT_TOKEN_FILE`]).
+fn leave_agent_token(root: &Root<'_>, token: &str) -> Result<()> {
+    use std::io::Write;
+    let name = Path::new(crate::AGENT_TOKEN_FILE)
+        .file_name()
+        .expect("the token file has a name");
+    let dir = ctx("cannot open /tmp", root.resolve(Path::new("/tmp"), false))?;
+    let fd = ctx(
+        "cannot leave the agent token",
+        openat(
+            &dir,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o444),
+        ),
+    )?;
+    ctx(
+        "cannot write the agent token",
+        std::fs::File::from(fd).write_all(token.as_bytes()),
+    )
+}
+
 /// Prove that this system can run the sandbox: that init can make a tmpfs and clone the
 /// mount tree, which is what an AppArmor policy or a seccomp filter would refuse.
 pub fn probe() -> Result<()> {
@@ -404,6 +426,11 @@ pub fn setup(spec: &Spec, status: &Status) -> Result<()> {
     )?;
     if root.mount_on(tmp.as_fd(), Path::new("/tmp"), false, "no private /tmp")? {
         root.own.push(PathBuf::from("/tmp"));
+        if spec.agent {
+            leave_agent_token(&root, &spec.agent_token)?;
+        }
+    } else if spec.agent {
+        return Err("the agent needs a private /tmp to be told it is confined in".into());
     }
 
     // /proc of the new PID namespace.

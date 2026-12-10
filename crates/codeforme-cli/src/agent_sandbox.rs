@@ -72,17 +72,15 @@ pub fn warnings(config: &Config) -> Vec<String> {
     }
 }
 
-/// Whether this process was started inside the sandbox by [`confine`]: the marker, and a user
-/// namespace of its own (a marker inherited by accident into an unconfined process is not
-/// believed).
+/// Whether this process was started inside the sandbox by [`confine`]. The marker alone is not
+/// believed: it must come with the token of that launch, found again in the sandbox's own
+/// `/tmp` (see [`agent::verify_token`]), and the process must be in a user namespace of its
+/// own. A marker that reached a process by accident (a codeforme started from inside another
+/// user namespace or a container that inherited the variables) therefore does not skip the
+/// confinement. A map that cannot be read means no.
 fn already_confined() -> bool {
-    if std::env::var_os(CONFINED_ENV).as_deref() != Some(OsStr::new(CONFINED_VALUE)) {
-        return false;
-    }
-    match std::fs::read_to_string("/proc/self/uid_map") {
-        Ok(map) => !is_initial_uid_map(&map),
-        Err(_) => true,
-    }
+    agent::verify_token()
+        && std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|m| !is_initial_uid_map(&m))
 }
 
 /// The map of the initial user namespace: every id to itself.

@@ -227,7 +227,9 @@ fn exec_command(
     let mut command = Command::new(spec.program.as_os_str());
     command.args(spec.args.iter().map(|a| a.as_os_str()));
     if spec.agent {
-        command.env(crate::CONFINED_ENV, crate::CONFINED_VALUE);
+        command
+            .env(crate::CONFINED_ENV, crate::CONFINED_VALUE)
+            .env(crate::AGENT_TOKEN_ENV, &spec.agent_token);
     }
     let err = command.exec();
     status.send(&Message::ExecError(

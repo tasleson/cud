@@ -48,3 +48,9 @@ pub const STATUS_FD: std::os::fd::RawFd = 3;
 pub const CONFINED_ENV: &str = "CODEFORME_CONFINED";
 /// What [`CONFINED_ENV`] says for the namespace backend.
 pub const CONFINED_VALUE: &str = "namespace";
+/// The environment variable that carries the per-launch token of an agent (see
+/// [`agent::verify_token`]).
+pub const AGENT_TOKEN_ENV: &str = "CODEFORME_CONFINED_TOKEN";
+/// Where init leaves the same token for the agent to compare, in the sandbox's private
+/// `/tmp`, which does not outlive the sandbox and which no process outside it sees.
+pub const AGENT_TOKEN_FILE: &str = "/tmp/.codeforme-agent";
