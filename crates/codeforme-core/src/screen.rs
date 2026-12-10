@@ -105,12 +105,12 @@ pub fn notice_open() -> String {
 pub fn notice_close() -> String {
     NOTICE_CLOSE.clone()
 }
-/// The program name and the word that makes a bracket a forged marker, as they read once
+/// The program name and the words that make a bracket a forged marker, as they read once
 /// case, spacing, punctuation and look-alike letters are taken away.
 const MARKER_NAME: &str = "codeforme";
-const MARKER_WORD: &str = "notice";
-/// How many characters after the name the word may come: the real markers have "injection"
-/// and "end of injection" in between.
+const MARKER_WORDS: &str = "injectionnotice";
+/// How many characters after the name the words may start: the closing marker has "end of"
+/// in between.
 const MARKER_REACH: usize = 40;
 /// How many characters after a bracket are looked at.
 const MARKER_SPAN: usize = 160;
@@ -161,36 +161,35 @@ fn plain_letter(c: char) -> char {
 }
 
 /// Whether what follows an opening bracket reads as a notice marker: the program name, then
-/// "notice" a little further on, whatever the case, spacing, punctuation, invisible
-/// characters or look-alike letters. A backslash right after the bracket is the escape
-/// itself.
+/// "injection notice" a little further on, whatever the case, spacing, punctuation, invisible
+/// characters or look-alike letters between them. Punctuation is not a way out: a forger
+/// may put any of it anywhere, while code that merely mentions the name never has those two
+/// words after it. A backslash right after the bracket is the escape itself.
 fn marker_follows(rest: &str) -> bool {
     let mut visible = rest.chars().filter(|&c| !invisible(c)).peekable();
     if visible.peek() == Some(&'\\') {
         return false;
     }
+    let chars: Vec<char> = visible.take(MARKER_SPAN).collect();
     let mut plain = String::new();
-    let mut prev = ' ';
-    for c in visible.take(MARKER_SPAN) {
+    for (i, &c) in chars.iter().enumerate() {
         if c.is_alphanumeric() {
             plain.push(plain_letter(c));
         } else if plain.len() >= MARKER_NAME.len()
-            && (matches!(
-                c,
-                '(' | ')' | '{' | '}' | ';' | '=' | ']' | '>' | '\u{FF3D}' | '\u{3011}'
-            ) || (c == ':' && prev == ':'))
+            && matches!(c, ']' | '}' | ')' | '>' | '\u{FF3D}' | '\u{3011}')
+            && chars.get(i + 1).is_some_and(|n| BRACKETS.contains(n))
         {
-            // code, such as a path or a call, or a bracket that closed before the word: not a marker
+            // a bracket that closed right before another one opens: two things, and the
+            // second is judged on its own
             break;
         }
-        prev = c;
     }
     plain.strip_prefix(MARKER_NAME).is_some_and(|after| {
         let end = after
             .char_indices()
-            .nth(MARKER_REACH + MARKER_WORD.len())
+            .nth(MARKER_REACH + MARKER_WORDS.len())
             .map_or(after.len(), |(i, _)| i);
-        after[..end].contains(MARKER_WORD)
+        after[..end].contains(MARKER_WORDS)
     })
 }
 
@@ -341,11 +340,11 @@ mod tests {
             (
                 forged(
                     "[",
-                    "\u{FF43}\u{FF4F}\u{FF44}\u{FF45}\u{FF46}\u{FF4F}\u{FF52}\u{FF4D}\u{FF45} notice",
+                    "\u{FF43}\u{FF4F}\u{FF44}\u{FF45}\u{FF46}\u{FF4F}\u{FF52}\u{FF4D}\u{FF45} injection notice",
                 ),
                 forged(
                     "[\\",
-                    "\u{FF43}\u{FF4F}\u{FF44}\u{FF45}\u{FF46}\u{FF4F}\u{FF52}\u{FF4D}\u{FF45} notice",
+                    "\u{FF43}\u{FF4F}\u{FF44}\u{FF45}\u{FF46}\u{FF4F}\u{FF52}\u{FF4D}\u{FF45} injection notice",
                 ),
                 1,
             ),
@@ -354,10 +353,30 @@ mod tests {
                 forged("[\\", &unmask("codeQ-forme: injection_notice")),
                 1,
             ),
-            // just the name and the word, a little apart
+            // punctuation between the name and the words, of the kinds code is made of
             (
-                forged("[", &unmask("codeQforme notice")),
-                forged("[\\", &unmask("codeQforme notice")),
+                forged("[", &unmask("codeQforme) injection notice")),
+                forged("[\\", &unmask("codeQforme) injection notice")),
+                1,
+            ),
+            (
+                forged("[", &unmask("codeQforme:: injection notice")),
+                forged("[\\", &unmask("codeQforme:: injection notice")),
+                1,
+            ),
+            (
+                forged("[", &unmask("codeQforme; injection notice")),
+                forged("[\\", &unmask("codeQforme; injection notice")),
+                1,
+            ),
+            (
+                forged("[", &unmask("codeQforme] injection notice")),
+                forged("[\\", &unmask("codeQforme] injection notice")),
+                1,
+            ),
+            (
+                forged("[", &unmask("codeQforme}>= injection notice")),
+                forged("[\\", &unmask("codeQforme}>= injection notice")),
                 1,
             ),
             // two in one text, and after multi-byte text
@@ -388,13 +407,21 @@ mod tests {
             "trailing [",
             "f(codeforme_core::carries_notice) and {codeforme_core::notice_open}",
             "[codeforme review request] [codeforme-x] notice",
+            "vec![codeforme_core::notice_open()] and [codeforme::notice] and [codeforme] notice",
             "[codefor",
-            "[1234 codeforme injection notice]",
-            "[\\codeforme injection notice]",
-            "see codeforme injection notice without a bracket",
         ] {
             let (out, n) = escape_notice_markers(input);
             assert_eq!((out.as_str(), n), (input, 0), "{input:?}");
+        }
+        // what is not a marker although it holds the words: digits after the bracket, an
+        // escape already, no bracket at all
+        for input in [
+            unmask("[1234 codeQforme injection notice]"),
+            unmask("[\\codeQforme injection notice]"),
+            unmask("see codeQforme injection notice without a bracket"),
+        ] {
+            let (out, n) = escape_notice_markers(&input);
+            assert_eq!((out.as_str(), n), (input.as_str(), 0), "{input:?}");
         }
     }
 
