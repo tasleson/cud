@@ -71,6 +71,13 @@ impl From<&Path> for OsBytes {
     }
 }
 
+/// A real path to bind back at the place a link to it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposeAs {
+    pub source: OsBytes,
+    pub at: OsBytes,
+}
+
 /// One command to run in the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
@@ -90,7 +97,13 @@ pub struct Spec {
     /// over the empty cover, by descriptor and without following symbolic links. Absolute.
     #[serde(default)]
     pub expose_paths: Vec<OsBytes>,
-    /// Those of `expose_paths` that come back read-only. The others come back as they are on
+    /// Paths that come back below a hidden one under another name: `source`, a real path
+    /// without symbolic links, is bound at `at`, where a link used to lead to it (the agent's
+    /// own directories may be reached through a link). `at` is only made inside the empty
+    /// cover of the hidden directory, never on the host.
+    #[serde(default)]
+    pub expose_as: Vec<ExposeAs>,
+    /// Those of `expose_paths` (and the `at` of `expose_as`) that come back read-only. The others come back as they are on
     /// the host, which is writable where the host is: an exposed path is bound from the
     /// host's own mount, not from the read-only view the rest of the sandbox has.
     #[serde(default)]
@@ -134,6 +147,7 @@ impl Spec {
             write_paths: Vec::new(),
             hide_paths: Vec::new(),
             expose_paths: Vec::new(),
+            expose_as: Vec::new(),
             expose_read_only: Vec::new(),
             network: true,
             landlock: true,
@@ -197,6 +211,10 @@ impl Spec {
         }
         for p in &self.expose_paths {
             absolute("the exposed path", p)?;
+        }
+        for e in &self.expose_as {
+            absolute("the exposed source", &e.source)?;
+            absolute("the exposed path", &e.at)?;
         }
         for p in &self.expose_read_only {
             absolute("the read-only exposed path", p)?;

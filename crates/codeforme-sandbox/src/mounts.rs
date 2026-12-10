@@ -608,6 +608,43 @@ fn gather(spec: &Spec) -> Result<(Sources, Vec<String>)> {
         }
     }
 
+    // A real path bound where a link to it was: only below a hidden path, whose cover is where
+    // the mount point is made.
+    for link in &spec.expose_as {
+        let (source, at) = (link.source.to_path_buf(), link.at.to_path_buf());
+        if !spec
+            .hide_paths
+            .iter()
+            .any(|h| at != h.to_path_buf() && at.starts_with(h.to_path_buf()))
+        {
+            continue;
+        }
+        match open_below(host_root.as_fd(), &source, OFlags::empty()) {
+            Ok(fd) => {
+                let is_dir = ctx("cannot examine an exposed path", fstat(&fd))
+                    .map(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)?;
+                let clone = ctx("cannot clone an exposed path", clone_tree(fd.as_fd(), true))?;
+                if spec.expose_read_only.iter().any(|r| r.to_path_buf() == at) {
+                    ctx(
+                        format!("cannot make {} read-only", at.display()),
+                        sys::set_readonly(clone.as_fd(), true),
+                    )?;
+                }
+                exposed.push(Exposed {
+                    path: at,
+                    is_dir,
+                    clone,
+                });
+            }
+            Err(e) if is_enoent(&e) => {}
+            Err(e) => notes.push(format!(
+                "not exposed: {} ({})",
+                source.display(),
+                resolve_reason(e)
+            )),
+        }
+    }
+
     let mut dev_nodes = Vec::new();
     for name in DEV_NODES {
         let path = Path::new("/dev").join(name);

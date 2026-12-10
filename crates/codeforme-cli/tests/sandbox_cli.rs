@@ -1120,3 +1120,66 @@ fn a_leftover_marker_does_not_skip_the_confinement() {
         "it was not confined: {stdout}"
     );
 }
+
+#[test]
+fn a_linked_own_directory_under_a_hidden_tree_is_seen_at_its_configured_name() {
+    require_namespaces!();
+    let rig = Rig::new("sandbox_hide_paths = [\"~/config\", \"~/data\"]");
+    // `~/data/codeforme` and `~/config/codeforme` are links to directories in the same
+    // (hidden) trees, as a dotfiles manager or an XDG_*_HOME on another disk would make them
+    for (kind, real) in [("config", "real-config"), ("data", "real-data")] {
+        let tree = rig.home.join(kind);
+        let link = tree.join("codeforme");
+        std::fs::create_dir_all(&tree).unwrap();
+        if link.exists() {
+            std::fs::rename(&link, tree.join(real)).unwrap();
+        } else {
+            std::fs::create_dir(tree.join(real)).unwrap();
+        }
+        std::os::unix::fs::symlink(real, &link).unwrap();
+        std::fs::create_dir_all(tree.join("other")).unwrap();
+        std::fs::write(tree.join("other/secret"), "S").unwrap();
+    }
+    let h = rig.home.display().to_string();
+    let config_file = format!("{h}/config/codeforme/made");
+    let data_file = format!("{h}/data/codeforme/made");
+    let p = rig.probe(&[
+        "--list",
+        &format!("{h}/config/codeforme"),
+        "--read",
+        &format!("{h}/config/codeforme/config.toml"),
+        "--read",
+        &format!("{h}/config/other/secret"),
+        "--write",
+        &config_file,
+        "--write",
+        &data_file,
+    ]);
+    assert_eq!(p.get("agent"), "confined (namespace)");
+    assert_eq!(p.get(&format!("list {h}/config/codeforme")), "1");
+    assert!(
+        p.get(&format!("read {h}/config/codeforme/config.toml"))
+            .starts_with("ok"),
+        "{:?}",
+        p.0
+    );
+    assert!(
+        p.get(&format!("read {h}/config/other/secret"))
+            .starts_with("error")
+    );
+    assert!(
+        p.get(&format!("write {config_file}"))
+            .contains("Read-only file system")
+    );
+    assert_eq!(p.get(&format!("write {data_file}")), "ok");
+    // a whole run saves its session through the link
+    let (out, _) = rig.run(&[("echo hi", None)], &[]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        std::fs::read_dir(rig.home.join("data/real-data/sessions"))
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}
