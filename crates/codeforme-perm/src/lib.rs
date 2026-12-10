@@ -42,6 +42,7 @@ mod containment;
 mod gate;
 mod hard_deny;
 mod model;
+pub mod probe;
 mod request;
 mod rules;
 mod shell;
