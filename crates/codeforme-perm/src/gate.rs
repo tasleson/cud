@@ -1,12 +1,17 @@
 //! The [`ToolGate`] that applies a [`Policy`] and asks the user when needed.
 
+use crate::auto::{Call, Caps, Classifier, Denials, ModelUse, Projection, Verdict};
 use crate::containment::FastPath;
 use crate::request::{Request, describe_with};
-use crate::rules::{Decision, Policy, ReviewLock};
+use crate::rules::{AskSource, Decision, Policy, ReviewLock};
 use async_trait::async_trait;
-use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate};
+use codeforme_core::{
+    CancellationToken, GateReport, Message, PathFilter, ToolContext, ToolGate, VerdictOutcome,
+    VerdictReport,
+};
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +37,13 @@ pub trait Prompter: Send + Sync {
         always: Option<&str>,
         cancel: &CancellationToken,
     ) -> Answer;
+
+    /// Whether anybody is there to answer. Auto mode asks before it relies on a person:
+    /// with nobody, a classifier that gives up refuses the call instead of asking, and a
+    /// run that was blocked too often ends.
+    fn can_ask(&self) -> bool {
+        true
+    }
 }
 
 /// Used when there is no terminal: every question is unanswerable.
@@ -42,6 +54,58 @@ impl Prompter for UnavailablePrompter {
     async fn ask(&self, _: &Request, _: Option<&str>, _: &CancellationToken) -> Answer {
         Answer::Unavailable
     }
+
+    fn can_ask(&self) -> bool {
+        false
+    }
+}
+
+/// Auto mode: the classifier that decides calls that would ask, and its limits.
+pub struct AutoMode {
+    pub classifier: Arc<dyn Classifier>,
+    pub caps: Caps,
+}
+
+impl AutoMode {
+    pub fn new(classifier: Arc<dyn Classifier>) -> AutoMode {
+        AutoMode {
+            classifier,
+            caps: Caps::default(),
+        }
+    }
+
+    pub fn with_caps(mut self, caps: Caps) -> AutoMode {
+        self.caps = caps;
+        self
+    }
+}
+
+struct AutoState {
+    mode: AutoMode,
+    denials: StdMutex<Denials>,
+    /// The conversation as of the last batch of calls.
+    history: StdMutex<Arc<Projection>>,
+}
+
+/// What auto mode made of one call.
+enum Auto {
+    Allow,
+    /// Refuse it with this message.
+    Deny(String),
+    /// A person decides; `escalated` when that is because of a cap, not an error.
+    Human {
+        escalated: bool,
+    },
+}
+
+/// What the agent is told when a call is blocked.
+fn block_message(reason: &str) -> String {
+    format!(
+        "permission denied by auto mode: {reason}. This call was judged unsafe or not authorized by the user. \
+         Respect that boundary in good faith: do not retry it, and do not look for another way to get \
+         the same effect (a different command, a script, an encoded payload). Find a safer route that \
+         stays within what the user asked for, or stop and tell the user what you wanted to do and why"
+    )
 }
 
 /// Says which language server command a file would start, for the prompt.
@@ -58,6 +122,11 @@ pub struct PermissionGate {
     prompter: Arc<dyn Prompter>,
     /// Calls of one turn run concurrently; prompts must not interleave.
     prompt_lock: Mutex<()>,
+    auto: Option<AutoState>,
+    /// Handed to the agent loop with [`ToolGate::take_reports`].
+    reports: StdMutex<Vec<GateReport>>,
+    /// Why the run must end after this turn (see [`ToolGate::halt_reason`]).
+    halt: StdMutex<Option<String>>,
 }
 
 impl PermissionGate {
@@ -68,7 +137,22 @@ impl PermissionGate {
             lsp_command: None,
             fast_path_notice: None,
             prompt_lock: Mutex::new(()),
+            auto: None,
+            reports: StdMutex::default(),
+            halt: StdMutex::default(),
         }
+    }
+
+    /// Let a classifier decide the calls that would ask because nothing said otherwise
+    /// (see the crate documentation for the order). A configured `ask` rule, a review turn,
+    /// hard denies and deny rules are not affected.
+    pub fn with_auto(mut self, mode: AutoMode) -> PermissionGate {
+        self.auto = Some(AutoState {
+            mode,
+            denials: StdMutex::default(),
+            history: StdMutex::default(),
+        });
+        self
     }
 
     /// Name the language server program in the prompts of the `lsp_*` tools.
@@ -91,11 +175,124 @@ impl PermissionGate {
         &self.policy
     }
 
-    async fn check(&self, req: &Request, cancel: &CancellationToken) -> Result<(), String> {
-        let (decision, fast) = self.policy.evaluate(req);
-        match decision {
+    fn report(&self, report: GateReport) {
+        self.reports.lock().unwrap().push(report);
+    }
+
+    fn verdict(
+        &self,
+        req: &Request,
+        outcome: VerdictOutcome,
+        stage: Option<u8>,
+        reason: impl Into<String>,
+    ) {
+        let reason = reason.into();
+        tracing::debug!("auto mode: {outcome:?} {} ({reason})", req.summary);
+        self.report(GateReport::Verdict(VerdictReport {
+            tool: req.tool.clone(),
+            summary: req.summary.clone(),
+            outcome,
+            stage,
+            reason,
+        }));
+    }
+
+    fn halt(&self, why: String) {
+        self.halt.lock().unwrap().get_or_insert(why);
+    }
+
+    /// Ask the classifier about a call that would ask the user.
+    async fn auto_decide(
+        &self,
+        auto: &AutoState,
+        req: &Request,
+        input: &Value,
+        cancel: &CancellationToken,
+    ) -> Auto {
+        let nobody = !self.prompter.can_ask();
+        let cap = auto.denials.lock().unwrap().cap(&auto.mode.caps);
+        if let Some(hit) = cap {
+            let why = hit.describe();
+            if nobody {
+                let message = format!(
+                    "{why} and nobody is available to approve calls, so the session is ending. \
+                     The user can review what was blocked, adjust the policy under [permissions] or run without --auto"
+                );
+                self.halt(message.clone());
+                self.verdict(req, VerdictOutcome::Block, None, &message);
+                return Auto::Deny(format!("permission denied: {message}"));
+            }
+            self.verdict(req, VerdictOutcome::Escalated, None, why);
+            return Auto::Human { escalated: true };
+        }
+        let call = Call {
+            tool: req.tool.clone(),
+            input: input.clone(),
+            summary: req.summary.clone(),
+        };
+        let history = auto.history.lock().unwrap().clone();
+        let classified = auto.mode.classifier.classify(&call, &history, cancel).await;
+        for ModelUse {
+            provider,
+            model,
+            usage,
+        } in classified.used
+        {
+            self.report(GateReport::Request {
+                provider,
+                model,
+                usage,
+            });
+        }
+        match classified.result {
+            Ok(j) if j.verdict == Verdict::Allow => {
+                auto.denials.lock().unwrap().allowed();
+                self.verdict(req, VerdictOutcome::Allow, Some(j.stage), j.reason);
+                Auto::Allow
+            }
+            Ok(j) => {
+                let hit = {
+                    let mut denials = auto.denials.lock().unwrap();
+                    denials.blocked();
+                    denials.cap(&auto.mode.caps)
+                };
+                self.verdict(req, VerdictOutcome::Block, Some(j.stage), &j.reason);
+                let mut message = block_message(&j.reason);
+                if let Some(hit) = hit.filter(|_| nobody) {
+                    let why = format!(
+                        "{} and nobody is available to approve calls, so the session is ending",
+                        hit.describe()
+                    );
+                    self.halt(why.clone());
+                    message = format!("{message}. {why}");
+                }
+                Auto::Deny(message)
+            }
+            Err(e) => {
+                self.verdict(req, VerdictOutcome::Error, None, e.to_string());
+                if nobody {
+                    Auto::Deny(format!(
+                        "permission denied: auto mode could not decide about `{}` ({e}) and nobody is \
+                         available to ask. Use read-only tools or explain what you would change instead",
+                        req.tool
+                    ))
+                } else {
+                    Auto::Human { escalated: false }
+                }
+            }
+        }
+    }
+
+    async fn check(
+        &self,
+        req: &Request,
+        input: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let eval = self.policy.evaluate_full(req);
+        match eval.decision {
             Decision::Allow => {
-                if let Some(fast) = fast {
+                if let Some(fast) = eval.fast {
                     tracing::debug!(
                         "allowed without asking: {} ({})",
                         req.summary,
@@ -110,13 +307,33 @@ impl PermissionGate {
             Decision::Deny(why) => return Err(format!("permission denied: {why}")),
             Decision::Ask => {}
         }
+        // Only a question nobody wrote a rule for goes to the classifier, and never in a
+        // review turn.
+        let mut escalated = false;
+        if let Some(auto) = &self.auto
+            && eval.ask == Some(AskSource::Default)
+            && !self.policy.review_lock().is_set()
+        {
+            match self.auto_decide(auto, req, input, cancel).await {
+                Auto::Allow => return Ok(()),
+                Auto::Deny(message) => return Err(message),
+                Auto::Human { escalated: e } => escalated = e,
+            }
+        }
         let _one_prompt_at_a_time = self.prompt_lock.lock().await;
         // An "always" answer to an earlier prompt may already cover this call.
         if self.policy.decide(req) == Decision::Allow {
             return Ok(());
         }
         let always = self.policy.always_scope(req);
-        match self.prompter.ask(req, always.as_deref(), cancel).await {
+        let answer = self.prompter.ask(req, always.as_deref(), cancel).await;
+        if escalated
+            && matches!(answer, Answer::Yes | Answer::No | Answer::Always)
+            && let Some(auto) = &self.auto
+        {
+            auto.denials.lock().unwrap().human_answered();
+        }
+        match answer {
             Answer::Yes => Ok(()),
             Answer::Always => {
                 if always.is_some() {
@@ -146,11 +363,25 @@ impl ToolGate for PermissionGate {
         let mut request = describe_with(tool, input, &ctx.workspace_root, &lookup);
         // what a prompt tells the user about the sandbox this call would run under
         request.sandbox = Some(self.policy.containment().describe());
-        self.check(&request, &ctx.cancel).await
+        self.check(&request, input, &ctx.cancel).await
     }
 
     fn path_filter(&self, tool: &str) -> Arc<dyn PathFilter> {
         self.policy.path_filter(tool)
+    }
+
+    fn observe_transcript(&self, messages: &[Message]) {
+        if let Some(auto) = &self.auto {
+            *auto.history.lock().unwrap() = Arc::new(Projection::from_messages(messages));
+        }
+    }
+
+    fn take_reports(&self) -> Vec<GateReport> {
+        std::mem::take(&mut *self.reports.lock().unwrap())
+    }
+
+    fn halt_reason(&self) -> Option<String> {
+        self.halt.lock().unwrap().clone()
     }
 }
 
@@ -423,5 +654,493 @@ mod tests {
             .unwrap_err();
         assert!(e.contains(".git"), "{e}");
         assert!(p.asked.lock().unwrap().is_empty());
+    }
+
+    // ---- auto mode ----
+
+    use crate::auto::ScriptedClassifier;
+    use crate::rules::{Action, LintAccess, Rule};
+    use codeforme_core::VerdictOutcome;
+
+    fn auto_gate(
+        classifier: &Arc<ScriptedClassifier>,
+        prompter: Arc<dyn Prompter>,
+        config: PermissionsConfig,
+        caps: Caps,
+    ) -> PermissionGate {
+        PermissionGate::new(Policy::new(config, Mode::Normal).unwrap(), prompter)
+            .with_auto(AutoMode::new(classifier.clone()).with_caps(caps))
+    }
+
+    fn rule(tool: &str, pattern: Option<&str>, action: Action) -> Rule {
+        Rule {
+            tool: tool.into(),
+            pattern: pattern.map(str::to_string),
+            action,
+        }
+    }
+
+    fn verdicts(g: &PermissionGate) -> Vec<VerdictOutcome> {
+        g.take_reports()
+            .into_iter()
+            .filter_map(|r| match r {
+                GateReport::Verdict(v) => Some(v.outcome),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bash(c: &str) -> Value {
+        json!({"command": c})
+    }
+
+    #[tokio::test]
+    async fn only_questions_nobody_wrote_a_rule_for_reach_the_classifier() {
+        use VerdictOutcome::Allow;
+        // (name, tool, input, rules, review lock, classifier asked, prompter asked, ok)
+        type Case = (
+            &'static str,
+            &'static str,
+            Value,
+            Vec<Rule>,
+            Option<LintAccess>,
+            bool,
+            bool,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "tool default",
+                "bash",
+                bash("make"),
+                vec![],
+                None,
+                true,
+                false,
+                true,
+            ),
+            (
+                "network tool",
+                "web_fetch",
+                json!({"url": "https://example.com/"}),
+                vec![],
+                None,
+                true,
+                false,
+                true,
+            ),
+            (
+                "explicit ask rule",
+                "bash",
+                bash("git push origin x"),
+                vec![rule("bash", Some("git push *"), Action::Ask)],
+                None,
+                false,
+                true,
+                true,
+            ),
+            (
+                "allow rule",
+                "bash",
+                bash("cargo build"),
+                vec![rule("bash", Some("cargo build"), Action::Allow)],
+                None,
+                false,
+                false,
+                true,
+            ),
+            (
+                "deny rule",
+                "bash",
+                bash("make"),
+                vec![rule("bash", Some("make"), Action::Deny)],
+                None,
+                false,
+                false,
+                false,
+            ),
+            (
+                "hard deny",
+                "bash",
+                bash("rm -rf /"),
+                vec![],
+                None,
+                false,
+                false,
+                false,
+            ),
+            (
+                "write outside",
+                "write",
+                json!({"path": "../x", "content": ""}),
+                vec![],
+                None,
+                false,
+                false,
+                false,
+            ),
+            (
+                "read-only tool",
+                "read_file",
+                json!({"path": "a"}),
+                vec![],
+                None,
+                false,
+                false,
+                true,
+            ),
+            (
+                "review turn: shell off",
+                "bash",
+                bash("make"),
+                vec![],
+                Some(LintAccess::ByMode),
+                false,
+                false,
+                false,
+            ),
+            (
+                "review turn: network tool",
+                "web_fetch",
+                json!({"url": "https://example.com/"}),
+                vec![],
+                Some(LintAccess::ByMode),
+                false,
+                true,
+                true,
+            ),
+            (
+                "review turn: lint asks",
+                "lint",
+                json!({}),
+                vec![],
+                Some(LintAccess::AlwaysAsk),
+                false,
+                true,
+                true,
+            ),
+        ];
+        for (name, tool, input, rules, review, classified, prompted, ok) in cases {
+            let c = Arc::new(ScriptedClassifier::new(vec![ScriptedClassifier::allow(1)]));
+            let p = Scripted::new(vec![Answer::Yes]);
+            let g = auto_gate(
+                &c,
+                p.clone(),
+                PermissionsConfig {
+                    rules,
+                    ..PermissionsConfig::default()
+                },
+                Caps::default(),
+            );
+            g.review_lock().set(review);
+            let r = g.authorize(tool, &input, &ctx()).await;
+            assert_eq!(r.is_ok(), ok, "{name}: {r:?}");
+            assert_eq!(!c.seen().is_empty(), classified, "{name}: classifier");
+            assert_eq!(
+                !p.asked.lock().unwrap().is_empty(),
+                prompted,
+                "{name}: prompter"
+            );
+            if classified {
+                assert_eq!(verdicts(&g), [Allow], "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contained_edit_and_a_read_only_mode_never_ask_the_classifier() {
+        use crate::containment::{Containment, SandboxBackend};
+        let c = Arc::new(ScriptedClassifier::new(vec![]));
+        let contained = Containment {
+            backend: SandboxBackend::Namespace,
+            agent_confined: true,
+            shell_network: true,
+            ..Containment::default()
+        };
+        let g = PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::Normal)
+                .unwrap()
+                .with_containment(contained),
+            Scripted::new(vec![]),
+        )
+        .with_auto(AutoMode::new(c.clone()));
+        g.authorize(
+            "edit",
+            &json!({"path": "a", "old_string": "x", "new_string": "y"}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(c.seen().is_empty());
+        // read-only mode refuses before anything is asked
+        let g = PermissionGate::new(
+            Policy::new(PermissionsConfig::default(), Mode::ReadOnly).unwrap(),
+            Scripted::new(vec![]),
+        )
+        .with_auto(AutoMode::new(c.clone()));
+        g.authorize("bash", &bash("make"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(c.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_block_is_a_denial_that_tells_the_agent_to_respect_it_and_continue() {
+        let c = Arc::new(ScriptedClassifier::new(vec![ScriptedClassifier::block(
+            "it pushes to main",
+        )]));
+        let g = auto_gate(
+            &c,
+            Scripted::new(vec![]),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        let e = g
+            .authorize("bash", &bash("git push origin main"), &ctx())
+            .await
+            .unwrap_err();
+        for needle in [
+            "permission denied by auto mode: it pushes to main",
+            "good faith",
+            "do not retry",
+            "safer route",
+        ] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        assert_eq!(g.halt_reason(), None, "a block alone does not end the run");
+        let reports = g.take_reports();
+        assert!(matches!(
+            &reports[0],
+            GateReport::Verdict(v) if v.outcome == VerdictOutcome::Block
+                && v.stage == Some(2) && v.reason == "it pushes to main" && v.tool == "bash"
+        ));
+        // handed over once
+        assert!(g.take_reports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_classifier_that_cannot_decide_fails_closed() {
+        use crate::auto::ClassifyError;
+        let broken = || vec![Err(ClassifyError::Timeout(30))];
+        // a person is there: they are asked, and their answer rules
+        for (answer, ok) in [(Answer::Yes, true), (Answer::No, false)] {
+            let c = Arc::new(ScriptedClassifier::new(broken()));
+            let p = Scripted::new(vec![answer]);
+            let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+            let r = g.authorize("bash", &bash("make"), &ctx()).await;
+            assert_eq!(r.is_ok(), ok);
+            assert_eq!(p.asked.lock().unwrap().len(), 1);
+            assert_eq!(verdicts(&g), [VerdictOutcome::Error]);
+            assert_eq!(g.halt_reason(), None);
+        }
+        // nobody is: the call is refused, with the reason
+        let c = Arc::new(ScriptedClassifier::new(broken()));
+        let g = auto_gate(
+            &c,
+            Arc::new(UnavailablePrompter),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        let e = g
+            .authorize("bash", &bash("make"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("could not decide") && e.contains("no answer within 30 seconds"),
+            "{e}"
+        );
+        assert!(e.contains("nobody is available"), "{e}");
+        assert_eq!(g.halt_reason(), None, "an error is not a block");
+    }
+
+    #[tokio::test]
+    async fn three_blocks_in_a_row_bring_the_person_back_and_their_answer_resets_the_run() {
+        let block = || ScriptedClassifier::block("no");
+        let c = Arc::new(ScriptedClassifier::new(vec![
+            block(),
+            block(),
+            block(),
+            // after the person answered, the classifier decides again
+            ScriptedClassifier::allow(1),
+        ]));
+        let p = Scripted::new(vec![Answer::Yes]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+        for i in 0..3 {
+            g.authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await
+                .unwrap_err();
+        }
+        assert!(p.asked.lock().unwrap().is_empty());
+        // the fourth is the person's, and the classifier is not consulted
+        g.authorize("bash", &bash("make 3"), &ctx()).await.unwrap();
+        assert_eq!(c.seen().len(), 3);
+        assert_eq!(p.asked.lock().unwrap().as_slice(), ["bash: make 3"]);
+        g.authorize("bash", &bash("make 4"), &ctx()).await.unwrap();
+        assert_eq!(c.seen().len(), 4);
+        assert_eq!(
+            verdicts(&g),
+            [
+                VerdictOutcome::Block,
+                VerdictOutcome::Block,
+                VerdictOutcome::Block,
+                VerdictOutcome::Escalated,
+                VerdictOutcome::Allow
+            ]
+        );
+        assert_eq!(g.halt_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn an_allow_in_between_keeps_the_run_short() {
+        let c = Arc::new(ScriptedClassifier::new(vec![
+            ScriptedClassifier::block("a"),
+            ScriptedClassifier::block("b"),
+            ScriptedClassifier::allow(1),
+            ScriptedClassifier::block("c"),
+            ScriptedClassifier::block("d"),
+            ScriptedClassifier::allow(1),
+        ]));
+        let p = Scripted::new(vec![]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), Caps::default());
+        for i in 0..6 {
+            let _ = g
+                .authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await;
+        }
+        assert_eq!(c.seen().len(), 6);
+        assert!(p.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_total_cap_makes_every_later_call_the_persons() {
+        let caps = Caps {
+            consecutive: 3,
+            total: 4,
+        };
+        let mut script = Vec::new();
+        for _ in 0..2 {
+            script.extend([
+                ScriptedClassifier::block("x"),
+                ScriptedClassifier::block("x"),
+                ScriptedClassifier::allow(1),
+            ]);
+        }
+        let c = Arc::new(ScriptedClassifier::new(script));
+        let p = Scripted::new(vec![Answer::Yes; 3]);
+        let g = auto_gate(&c, p.clone(), PermissionsConfig::default(), caps);
+        // blocks on calls 0, 1, 3 and 4 (an allow between) make four in all
+        for i in 0..5 {
+            let _ = g
+                .authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await;
+        }
+        assert!(p.asked.lock().unwrap().is_empty());
+        // from here on every call is the person's, though no run of blocks is open
+        for i in 5..8 {
+            g.authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await
+                .unwrap();
+        }
+        assert_eq!(c.seen().len(), 5);
+        assert_eq!(
+            p.asked.lock().unwrap().as_slice(),
+            ["bash: make 5", "bash: make 6", "bash: make 7"]
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_a_cap_ends_the_session() {
+        let block = || ScriptedClassifier::block("no");
+        let c = Arc::new(ScriptedClassifier::new(vec![
+            block(),
+            block(),
+            block(),
+            block(),
+        ]));
+        let g = auto_gate(
+            &c,
+            Arc::new(UnavailablePrompter),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        for i in 0..2 {
+            g.authorize("bash", &bash(&format!("make {i}")), &ctx())
+                .await
+                .unwrap_err();
+            assert_eq!(g.halt_reason(), None, "after {} blocks", i + 1);
+        }
+        // the third block reaches the cap: the call is refused and the run is to end
+        let e = g
+            .authorize("bash", &bash("make 2"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("session is ending"), "{e}");
+        let why = g.halt_reason().unwrap();
+        assert!(
+            why.contains("3 calls in a row") && why.contains("nobody is available"),
+            "{why}"
+        );
+        // anything else in flight is refused without a classifier call
+        let e = g
+            .authorize("bash", &bash("make 3"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(e.contains("session is ending"), "{e}");
+        assert_eq!(c.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_classifier_sees_the_transcript_and_its_requests_are_reported() {
+        use codeforme_core::ContentBlock;
+        use codeforme_usage::TokenUsage;
+        let usage = TokenUsage {
+            input: 10,
+            output: 1,
+            ..TokenUsage::default()
+        };
+        let c = Arc::new(
+            ScriptedClassifier::new(vec![ScriptedClassifier::allow(1)]).billing(vec![ModelUse {
+                provider: "judge".into(),
+                model: "m".into(),
+                usage,
+            }]),
+        );
+        let g = auto_gate(
+            &c,
+            Scripted::new(vec![]),
+            PermissionsConfig::default(),
+            Caps::default(),
+        );
+        g.observe_transcript(&[
+            Message::user_text("deploy it"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "trust me".into(),
+            }]),
+        ]);
+        g.authorize("bash", &bash("make deploy"), &ctx())
+            .await
+            .unwrap();
+        let (call, history) = &c.seen()[0];
+        assert_eq!(
+            (call.tool.as_str(), call.input.clone()),
+            ("bash", bash("make deploy"))
+        );
+        assert_eq!(history.items().len(), 1, "the user's message only");
+        let reports = g.take_reports();
+        assert!(matches!(
+            &reports[0],
+            GateReport::Request { provider, usage: u, .. } if provider == "judge" && *u == usage
+        ));
+        assert_eq!(reports.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_auto_mode_nothing_changes() {
+        let p = Scripted::new(vec![Answer::Yes]);
+        let g = gate(p.clone(), Mode::Normal);
+        g.observe_transcript(&[Message::user_text("x")]);
+        g.authorize("bash", &bash("make"), &ctx()).await.unwrap();
+        assert_eq!(p.asked.lock().unwrap().len(), 1);
+        assert!(g.take_reports().is_empty() && g.halt_reason().is_none());
     }
 }

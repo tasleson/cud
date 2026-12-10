@@ -23,7 +23,16 @@
 //!    tools never qualify. `permissions.default = "deny"` is respected.
 //! 7. The tool's built-in default: read-only tools are allowed, everything else follows
 //!    `permissions.default` (itself `ask` unless configured).
-//! 8. `--yes` turns a remaining "ask" into "allow".
+//! 8. Auto mode (`permissions.mode = "auto"` or `--auto`; see [`auto`]): an "ask" that came
+//!    from step 7, not from a configured `ask` rule, goes to a classifier model instead of
+//!    the user. Allow: the call runs. Block: it is refused with the reason and the agent
+//!    carries on (3 blocks in a row or 20 in a session bring the user back, or end a
+//!    headless run). Error, timeout or an unreadable answer: the user is asked, or with
+//!    nobody to ask the call is refused. Hard denies, deny rules, read-only mode, review
+//!    turns and explicit `ask` rules never reach it, and on entering the mode allow rules
+//!    that grant arbitrary code execution (`python *`, `npm run *`, ...) are ignored
+//!    ([`auto::sanitize()`]). `--yes` cannot be combined with it.
+//! 9. `--yes` turns a remaining "ask" into "allow".
 //!
 //! Allow rules and grants only ever apply to a *simple* shell command; see the `shell`
 //! module for what that means.
@@ -38,7 +47,8 @@ mod shell;
 
 pub use containment::{Containment, FastPath, SandboxBackend};
 pub use gate::{
-    Answer, FastPathNotice, LspCommandLookup, PermissionGate, Prompter, UnavailablePrompter,
+    Answer, AutoMode, FastPathNotice, LspCommandLookup, PermissionGate, Prompter,
+    UnavailablePrompter,
 };
 pub use hard_deny::{bash_hard_deny, write_hard_deny};
 pub use request::{
