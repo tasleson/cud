@@ -1,5 +1,6 @@
 //! Connects the tools, the permission engine and the checkpoint store for a run.
 
+use crate::config::BUILTIN_EXPOSED_RUNTIME;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use codeforme_core::{CancellationToken, PathFilter, ToolContext, ToolGate, ToolRegistry};
@@ -67,6 +68,17 @@ pub struct WiringOptions<'a> {
     pub fast_path_notices: Option<NoticeSink>,
 }
 
+/// Hold every later command to the backend that was found at start-up. `prepare` runs again
+/// for each command, and with `sandbox = "auto"` a namespace probe that failed by then would
+/// quietly give a Landlock run; the permission engine allowed the call because of the
+/// namespaces, so that run is refused instead.
+fn pin_backend(mut config: SandboxConfig, kind: BackendKind) -> SandboxConfig {
+    if kind == BackendKind::Namespace {
+        config.mode = SandboxMode::Namespace;
+    }
+    config
+}
+
 /// The containment the permission engine may rely on, from the backend that was really
 /// chosen and the settings that shape it: the same values the shell tools are built with.
 fn containment(
@@ -86,6 +98,11 @@ fn containment(
         shell_network: config.network,
         extra_write_paths: !config.extra_write_paths.is_empty(),
         git_writable: config.tuning.git_writable,
+        exposed_paths: config
+            .tuning
+            .expose_paths
+            .iter()
+            .any(|p| !BUILTIN_EXPOSED_RUNTIME.iter().any(|b| Path::new(b) == p)),
     }
 }
 
@@ -154,6 +171,7 @@ pub fn wire(opts: WiringOptions<'_>) -> Result<Wiring> {
         tuning: opts.sandbox_tuning,
     };
     let sandbox_report = backend_report(&sandbox, &workspace_root);
+    let sandbox = pin_backend(sandbox, sandbox_report.kind);
     tracing::info!("shell sandbox: {}", sandbox_report.summary);
     let lsp = Lsp::new(env.clone(), sandbox.clone(), opts.lsp);
     let web = Web::new(opts.web).map_err(anyhow::Error::msg)?;
@@ -502,6 +520,23 @@ mod tests {
             network: true,
             ..plain.clone()
         };
+        let builtin = SandboxConfig {
+            tuning: SandboxTuning {
+                expose_paths: BUILTIN_EXPOSED_RUNTIME.iter().map(PathBuf::from).collect(),
+                ..SandboxTuning::default()
+            },
+            ..plain.clone()
+        };
+        let socket = SandboxConfig {
+            tuning: SandboxTuning {
+                expose_paths: vec![
+                    "/run/systemd/resolve".into(),
+                    "/run/user/1000/podman/podman.sock".into(),
+                ],
+                ..SandboxTuning::default()
+            },
+            ..plain.clone()
+        };
         // (backend, settings, agent confined, backend, shell contained)
         for (kind, config, confined, backend, contained) in [
             (Namespace, &plain, true, SandboxBackend::Namespace, true),
@@ -509,6 +544,8 @@ mod tests {
             (Namespace, &shared, true, SandboxBackend::Namespace, false),
             (Namespace, &extra, true, SandboxBackend::Namespace, false),
             (Namespace, &git, true, SandboxBackend::Namespace, false),
+            (Namespace, &builtin, true, SandboxBackend::Namespace, true),
+            (Namespace, &socket, true, SandboxBackend::Namespace, false),
             (Landlock, &plain, true, SandboxBackend::Landlock, false),
             (Off, &plain, true, SandboxBackend::Unrestricted, false),
             (
@@ -523,6 +560,31 @@ mod tests {
             let c = containment(&report(kind), config, confined);
             assert_eq!(c.backend, backend, "{kind:?}");
             assert_eq!(c.shell_is_contained(), contained, "{kind:?} {c:?}");
+        }
+    }
+
+    /// The namespace probe is cached per process but each command prepares its sandbox
+    /// again, so a probe that fails later (here: a configuration with no helper) must not
+    /// turn a call that was allowed because of the namespaces into an unsandboxed or
+    /// Landlock-only run.
+    #[test]
+    fn a_namespace_that_stops_working_refuses_instead_of_falling_back() {
+        // what the probe gave at start-up: no helper is the same as a failing probe, and
+        // here "auto" falls back to Landlock
+        let failing = SandboxConfig {
+            mode: SandboxMode::Auto,
+            helper: None,
+            ..SandboxConfig::default()
+        };
+        let ws = Path::new("/tmp");
+        if backend_report(&failing, ws).kind != BackendKind::Landlock {
+            return; // no Landlock here: nothing to fall back to, nothing to show
+        }
+        let pinned = pin_backend(failing.clone(), BackendKind::Namespace);
+        assert_eq!(backend_report(&pinned, ws).kind, BackendKind::Refused);
+        // other backends keep their fallback and their modes
+        for kind in [BackendKind::Landlock, BackendKind::Off] {
+            assert_eq!(pin_backend(failing.clone(), kind).mode, SandboxMode::Auto);
         }
     }
 
