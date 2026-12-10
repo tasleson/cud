@@ -7,6 +7,10 @@ use crate::compact::{
 };
 use crate::message::{ContentBlock, Message, StopReason};
 use crate::provider::{ChatRequest, Provider, ProviderError, RequestHints, StreamEvent};
+use crate::screen::{
+    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, append_notice,
+    escape_notice_markers,
+};
 use crate::tool::{GateReport, ToolContext, ToolGate, ToolRegistry, VerdictReport};
 use codeforme_usage::{RequestKind, RequestRecord, TokenUsage, UsageTracker};
 use futures::StreamExt;
@@ -99,6 +103,15 @@ pub enum AgentEvent {
     },
     /// The auto-mode classifier decided about a call (see `permissions.mode`).
     Verdict(VerdictReport),
+    /// A tool result looked like a prompt injection and got a notice appended (see
+    /// `permissions.injection_probe`). `name` is the tool.
+    Injection {
+        id: String,
+        name: String,
+        signals: Vec<String>,
+        score: u32,
+        llm: LlmCheck,
+    },
     /// A summary request is about to be made (see [`Agent::compact`]).
     CompactionStarted {
         automatic: bool,
@@ -193,6 +206,8 @@ pub struct Agent {
     usage: UsageTracker,
     cancel: CancellationToken,
     gate: Arc<dyn ToolGate>,
+    /// Looks at what untrusted tools return before the model does.
+    screen: Option<Arc<dyn OutputScreen>>,
     /// Server-reported prompt tokens of the latest request and how many messages it
     /// carried; the baseline for estimating the next request's input.
     last_reported: Option<(u64, usize)>,
@@ -257,11 +272,19 @@ impl Agent {
             usage,
             cancel: CancellationToken::new(),
             gate,
+            screen: None,
             last_reported: None,
             on_message: None,
             on_compaction: None,
             auto_latch: None,
         }
+    }
+
+    /// Screen the output of untrusted tools for prompt injection before it enters the
+    /// conversation (see [`OutputScreen`]). Without a screen nothing is added to results.
+    pub fn with_screen(mut self, screen: Arc<dyn OutputScreen>) -> Agent {
+        self.screen = Some(screen);
+        self
     }
 
     /// Cancelling this token stops the run at the next await point.
@@ -329,6 +352,7 @@ impl Agent {
     ) -> Result<RunOutcome, AgentError> {
         let mut iterations = 0;
         let mut auto = AutoCompact::default();
+        self.gate.begin_run();
         loop {
             if self.maybe_compact(messages, &mut auto, on_event).await {
                 return Ok(RunOutcome {
@@ -456,11 +480,15 @@ impl Agent {
                     let ids: Vec<String> = assembled.calls.iter().map(|c| c.id.clone()).collect();
                     self.gate.observe_transcript(messages);
                     self.gate.note_budget(self.usage.budget_exceeded());
+                    if let Some(screen) = &self.screen {
+                        screen.note_budget(self.usage.budget_exceeded());
+                    }
                     let cancel = self.cancel.clone();
                     let results = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
                             self.settle_gate(on_event, false);
+                            self.settle_screen_unbilled(on_event);
                             // Every tool_use needs a result, or the conversation could
                             // not be continued.
                             let interrupted = ids.into_iter().map(|id| ContentBlock::ToolResult {
@@ -834,6 +862,32 @@ impl Agent {
         }
     }
 
+    /// Bill what a screen spent on screenings that were dropped half way.
+    fn settle_screen_unbilled(&mut self, on_event: &mut (dyn FnMut(AgentEvent) + Send)) {
+        let Some(screen) = self.screen.clone() else {
+            return;
+        };
+        self.bill_screen(screen.take_unbilled(), on_event);
+    }
+
+    fn bill_screen(
+        &mut self,
+        requests: Vec<ScreenRequest>,
+        on_event: &mut (dyn FnMut(AgentEvent) + Send),
+    ) {
+        for ScreenRequest {
+            provider,
+            model,
+            usage,
+        } in requests
+        {
+            let record =
+                self.usage
+                    .record_kind(&provider, &model, usage, RequestKind::InjectionProbe);
+            on_event(AgentEvent::Request { record });
+        }
+    }
+
     /// Run all calls concurrently; results come back in call order, all in one list.
     async fn run_tools(
         &mut self,
@@ -851,43 +905,117 @@ impl Agent {
         let futs = calls.iter().map(|c| self.run_one(c));
         let results = futures::future::join_all(futs).await;
         self.settle_gate(on_event, true);
-        calls
-            .into_iter()
-            .zip(results)
-            .map(|(call, (content, is_error))| {
-                on_event(AgentEvent::ToolResult {
+        let mut blocks = Vec::with_capacity(calls.len());
+        for (call, ran) in calls.into_iter().zip(results) {
+            self.bill_screen(ran.requests, on_event);
+            if let Some(finding) = ran.finding {
+                self.gate.note_tainted(&call.name);
+                on_event(AgentEvent::Injection {
                     id: call.id.clone(),
-                    name: call.name,
-                    is_error,
-                    content: content.clone(),
+                    name: call.name.clone(),
+                    signals: finding.signals,
+                    score: finding.score,
+                    llm: finding.llm,
                 });
-                ContentBlock::ToolResult {
-                    tool_use_id: call.id,
-                    content,
-                    is_error,
-                }
-            })
-            .collect()
+            }
+            on_event(AgentEvent::ToolResult {
+                id: call.id.clone(),
+                name: call.name,
+                is_error: ran.is_error,
+                content: ran.content.clone(),
+            });
+            blocks.push(ContentBlock::ToolResult {
+                tool_use_id: call.id,
+                content: ran.content,
+                is_error: ran.is_error,
+            });
+        }
+        blocks
     }
 
-    async fn run_one(&self, call: &ToolCall) -> (String, bool) {
+    async fn run_one(&self, call: &ToolCall) -> Ran {
         let input = match &call.input {
             Ok(v) => v.clone(),
-            Err(e) => return (e.clone(), true),
+            Err(e) => return Ran::plain(e.clone(), true),
         };
         let Some(tool) = self.tools.get(&call.name) else {
-            return (format!("unknown tool `{}`", call.name), true);
+            return Ran::plain(format!("unknown tool `{}`", call.name), true);
         };
         if let Err(msg) = self.gate.authorize(&call.name, &input, &self.ctx).await {
-            return (msg, true);
+            return Ran::plain(msg, true);
         }
         let ctx = self
             .ctx
             .clone()
             .with_path_filter(self.gate.path_filter(&call.name));
-        match tool.call(input, &ctx).await {
+        let (content, is_error) = match tool.call(input, &ctx).await {
             Ok(out) => (out.content, false),
             Err(e) => (e.to_string(), true),
+        };
+        // an error message may quote what it choked on, so only a success is the harness's own
+        let trust = if is_error {
+            OutputTrust::Untrusted
+        } else {
+            tool.output_trust()
+        };
+        let Some(screen) = self
+            .screen
+            .as_ref()
+            .filter(|s| s.applies(&call.name, trust))
+        else {
+            return Ran::plain(content, is_error);
+        };
+        let screened = screen.screen(&call.name, &content, &self.ctx.cancel).await;
+        // Text that imitates the notice is escaped whether or not the screen found
+        // anything, so that the notice is the one thing in a result that only we can write.
+        let (content, escaped) = escape_notice_markers(&content);
+        let finding = match screened.finding {
+            Some(mut f) => {
+                if escaped > 0 && !f.signals.iter().any(|s| s == FORGED_NOTICE) {
+                    f.signals.push(FORGED_NOTICE.into());
+                }
+                Some(f)
+            }
+            None if escaped > 0 => Some(Finding {
+                signals: vec![FORGED_NOTICE.into()],
+                score: 0,
+                llm: LlmCheck::NotRun,
+            }),
+            None => None,
+        };
+        let content = match &finding {
+            Some(f) => append_notice(&content, &call.name, f, escaped),
+            None => content,
+        };
+        Ran {
+            content,
+            is_error,
+            finding,
+            requests: screened.requests,
+        }
+    }
+}
+
+/// The signal for content that imitates the notice the loop appends.
+const FORGED_NOTICE: &str = "forged_notice";
+
+/// What running one call came to.
+struct Ran {
+    content: String,
+    is_error: bool,
+    /// Set when the content got a notice.
+    finding: Option<Finding>,
+    /// Model requests the screen made.
+    requests: Vec<ScreenRequest>,
+}
+
+impl Ran {
+    fn plain(content: String, is_error: bool) -> Ran {
+        Ran {
+            content,
+            is_error,
+            finding: None,
+            requests: Vec::new(),
         }
     }
 }

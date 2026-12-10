@@ -195,6 +195,10 @@ impl Tool for Edit {
         })
         .await
     }
+
+    fn output_trust(&self) -> codeforme_core::OutputTrust {
+        codeforme_core::OutputTrust::Trusted
+    }
 }
 
 pub struct MultiEdit {
@@ -271,6 +275,10 @@ impl Tool for MultiEdit {
             ))
         })
         .await
+    }
+
+    fn output_trust(&self) -> codeforme_core::OutputTrust {
+        codeforme_core::OutputTrust::Trusted
     }
 }
 

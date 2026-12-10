@@ -89,6 +89,10 @@ impl Tool for Write {
         .await
         .map_err(|e| ToolError::Failed(format!("write task failed: {e}")))?
     }
+
+    fn output_trust(&self) -> codeforme_core::OutputTrust {
+        codeforme_core::OutputTrust::Trusted
+    }
 }
 
 #[cfg(test)]

@@ -149,6 +149,10 @@ impl Tool for CodeMetrics {
         .await
         .map(ToolOutput::text)
     }
+
+    fn output_trust(&self) -> codeforme_core::OutputTrust {
+        codeforme_core::OutputTrust::Trusted
+    }
 }
 
 /// The metrics of one function.

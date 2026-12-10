@@ -99,6 +99,10 @@ impl Tool for ApplyPatch {
             .await
             .map_err(|e| ToolError::Failed(format!("patch task failed: {e}")))?
     }
+
+    fn output_trust(&self) -> codeforme_core::OutputTrust {
+        codeforme_core::OutputTrust::Trusted
+    }
 }
 
 /// What to do to one path.

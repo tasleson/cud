@@ -7,6 +7,7 @@ mod guidelines;
 mod message;
 mod patch;
 mod provider;
+mod screen;
 mod text;
 mod tool;
 mod untrusted;
@@ -30,6 +31,10 @@ pub use patch::{
 };
 pub use provider::{
     ChatRequest, EventStream, Provider, ProviderError, RequestHints, StreamEvent, ToolSpec,
+};
+pub use screen::{
+    Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, Screened, append_notice,
+    escape_notice_markers,
 };
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;

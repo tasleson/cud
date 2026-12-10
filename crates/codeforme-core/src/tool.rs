@@ -2,6 +2,7 @@
 
 use crate::message::Message;
 use crate::provider::ToolSpec;
+use crate::screen::OutputTrust;
 use async_trait::async_trait;
 use codeforme_usage::TokenUsage;
 use serde::Serialize;
@@ -131,6 +132,14 @@ pub trait ToolGate: Send + Sync {
     /// A model message with tool calls is about to run; its calls form one turn.
     fn begin_turn(&self) {}
 
+    /// A run (the work on one user prompt) starts. Whatever a gate remembered about the
+    /// previous one is over.
+    fn begin_run(&self) {}
+
+    /// The output of `tool` was flagged as a likely prompt injection (see
+    /// [`crate::OutputScreen`]). The gate may be stricter for the rest of the run.
+    fn note_tainted(&self, _tool: &str) {}
+
     /// The conversation as it stands, ending with the message whose calls are about to be
     /// authorized. Lets a gate that judges calls in context (the auto-mode classifier)
     /// see what was asked and what was done.
@@ -189,6 +198,13 @@ pub trait Tool: Send + Sync {
     /// JSON Schema for the input object. Must be deterministic.
     fn input_schema(&self) -> Value;
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
+
+    /// Whether the output can carry text written by someone else (file contents, web pages,
+    /// command output). Such output is screened for prompt injection. Defaults to
+    /// untrusted, so a new tool is screened until it says its output is the harness's own.
+    fn output_trust(&self) -> OutputTrust {
+        OutputTrust::Untrusted
+    }
 }
 
 /// Name-sorted collection of tools, so the advertised list is byte-stable.

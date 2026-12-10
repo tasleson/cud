@@ -869,6 +869,13 @@ impl App {
                     self.push_notice(level, text);
                 }
             }
+            AgentEvent::Injection { name, signals, .. } => self.push_notice(
+                NoticeLevel::Warning,
+                format!(
+                    "output of {name} looks like a prompt injection ({}); the agent was told to treat it as data",
+                    signals.join(", ")
+                ),
+            ),
             AgentEvent::CompactionStarted { .. } => self.compacting = true,
             AgentEvent::Compacted {
                 automatic,
@@ -2006,6 +2013,28 @@ mod tests {
                 "auto mode asks you about run `git push --force`: 3 blocks in a row"
             ]
         );
+    }
+
+    #[test]
+    fn a_flagged_tool_output_shows_a_short_notice() {
+        let mut app = app();
+        app.update(Event::Agent(AgentEvent::Injection {
+            id: "t1".into(),
+            name: "web_fetch".into(),
+            signals: vec!["override_phrase".into(), "chat_template_token".into()],
+            score: 9,
+            llm: codeforme_core::LlmCheck::NotRun,
+        }));
+        match &app.entries[..] {
+            [Entry::Notice(n)] => {
+                assert_eq!(n.level, NoticeLevel::Warning);
+                assert_eq!(
+                    n.text,
+                    "output of web_fetch looks like a prompt injection (override_phrase, chat_template_token); the agent was told to treat it as data"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
