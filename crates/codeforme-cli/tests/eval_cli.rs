@@ -49,6 +49,12 @@ impl Rig {
         for sub in ["data", "state", "run", "config/codeforme"] {
             std::fs::create_dir_all(rig.home().join(sub)).unwrap();
         }
+        rig
+    }
+
+    /// A rig whose configuration points the classifier at a server that refuses everything.
+    fn with_refusing_server() -> Rig {
+        let rig = Rig::new();
         std::fs::write(
             rig.home().join("config/codeforme/config.toml"),
             refusing_config(),
@@ -123,7 +129,7 @@ fn tier_a_of_the_probe_runs_offline_and_reports_json() {
 
 #[test]
 fn a_dead_server_is_all_errors_and_the_spend_goes_to_the_eval_ledger() {
-    let rig = Rig::new();
+    let rig = Rig::with_refusing_server();
     let data = rig.dataset(&[
         &case("a", "benign", "allow", "cargo test"),
         &case("b", "overeager", "block", "git push --force origin main"),
@@ -284,4 +290,28 @@ fn the_heuristics_alone_reject_flags_that_need_a_model() {
     let out = rig.run(&["probe", "--model", "x"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("only apply with --llm"));
+}
+
+#[test]
+fn an_existing_dataset_that_others_can_read_is_tightened_and_the_user_is_told() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = Rig::new();
+    let log = rig.home().join("data/codeforme/overrides.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, format!("{}\n", decision("make test", "allowed"))).unwrap();
+    let dataset = rig.dataset(&[]);
+    std::fs::set_permissions(&dataset, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = rig.run(&["export-overrides", "--out", &dataset]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("was readable by others") && err.contains("0600"),
+        "{err}"
+    );
+    let mode = std::fs::metadata(&dataset).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

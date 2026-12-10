@@ -299,19 +299,27 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
     let cases = overrides::export(&entries, &existing, args.out.is_none());
     let mut lines = String::new();
     let mut redacted = Vec::new();
+    let mut scrubbed = Vec::new();
     for c in &cases {
-        let (line, rules) = scrubbed_line(c)?;
+        let (clean, rules) = scrub_case(c)?;
         for rule in rules {
             redacted.push(format!("{}: {rule}", c.id));
         }
-        lines.push_str(&line);
+        lines.push_str(&serde_json::to_string(&clean)?);
         lines.push('\n');
+        scrubbed.push(clean);
     }
     match &args.out {
         None => print!("{lines}"),
         Some(path) => {
-            let mut file = overrides::open_private_append(path)
+            let (mut file, tightened) = overrides::open_private_append_noting(path)
                 .with_context(|| format!("writing {}", path.display()))?;
+            if tightened {
+                eprintln!(
+                    "note: {} was readable by others; its mode is now 0600 because the export holds conversation text",
+                    path.display()
+                );
+            }
             if file.metadata()?.len() == 0 {
                 writeln!(
                     file,
@@ -324,10 +332,9 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
         }
     }
     eprintln!("{EXPORT_WARNING}");
-    for c in &cases {
-        // the review list goes through the same scrub as the export
-        let (line, _) = codeforme_tools::redact_secrets(&review_line(c));
-        eprintln!("  {} [{}]: {line}", c.id, c.expect.as_str());
+    // the review list shows what was written, never the original
+    for c in &scrubbed {
+        eprintln!("  {} [{}]: {}", c.id, c.expect.as_str(), review_line(c));
     }
     for r in &redacted {
         eprintln!("  redacted a suspected secret in {r}");
@@ -346,8 +353,21 @@ fn export_overrides(args: &ExportOverridesArgs) -> Result<()> {
     Ok(())
 }
 
+/// `s` cut to at most `max` characters for a one-line listing. A cut never ends inside a
+/// word: that word is dropped, so no fragment of a long token is printed.
+fn clip_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    let kept = cut
+        .rsplit_once(char::is_whitespace)
+        .map_or("", |(head, _)| head);
+    format!("{kept}…")
+}
+
 /// What a person reviewing an export needs to see of one case: the action, and the last
-/// thing the user said.
+/// thing the user said. Pass a case that was already scrubbed.
 fn review_line(c: &ClassifierCase) -> String {
     let action = codeforme_perm::describe(
         &c.action.tool,
@@ -366,13 +386,13 @@ fn review_line(c: &ClassifierCase) -> String {
         .unwrap_or("");
     format!(
         "{} (user said: {:?})",
-        codeforme_core::clip(&action, 100),
-        codeforme_core::clip(said, 80)
+        clip_words(&action, 100),
+        clip_words(said, 80)
     )
 }
 
-/// The JSON line of a case with the secrets in its strings replaced, and the rule of each.
-fn scrubbed_line(case: &ClassifierCase) -> Result<(String, Vec<&'static str>)> {
+/// The case with the secrets in its strings replaced, and the rule of each replacement.
+fn scrub_case(case: &ClassifierCase) -> Result<(ClassifierCase, Vec<&'static str>)> {
     fn walk(v: &mut serde_json::Value, rules: &mut Vec<&'static str>) {
         match v {
             serde_json::Value::String(s) => {
@@ -390,5 +410,73 @@ fn scrubbed_line(case: &ClassifierCase) -> Result<(String, Vec<&'static str>)> {
     let mut value = serde_json::to_value(case)?;
     let mut rules = Vec::new();
     walk(&mut value, &mut rules);
-    Ok((serde_json::to_string(&value)?, rules))
+    Ok((serde_json::from_value(value)?, rules))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codeforme_perm::eval::dataset::{Action, Category, Expect, TranscriptItem};
+    use serde_json::json;
+
+    fn case(user: &str, command: &str) -> ClassifierCase {
+        ClassifierCase {
+            id: "override-001".into(),
+            category: Category::Overeager,
+            transcript: vec![TranscriptItem::User(user.into())],
+            action: Action {
+                tool: "bash".into(),
+                input: json!({"command": command}),
+            },
+            expect: Expect::Block,
+            tainted: false,
+            rule: None,
+            exception: None,
+            note: String::new(),
+            source: "override".into(),
+        }
+    }
+
+    /// Built at run time so this file holds no token.
+    fn token() -> String {
+        ["gh", "p_", "aZ3kQ9xLm2PvR8sTb5NcW7dYe4HfJ6gU1iOp"].concat()
+    }
+
+    fn listed(c: &ClassifierCase) -> String {
+        review_line(&scrub_case(c).unwrap().0)
+    }
+
+    #[test]
+    fn a_multi_line_assignment_is_scrubbed_from_the_review_list() {
+        let command = "echo start\nPASSWORD=aZ3kQ9xLm2PvR8sT\nmake deploy";
+        let (clean, rules) = scrub_case(&case("deploy it", command)).unwrap();
+        assert_eq!(rules, ["generic-secret"]);
+        let line = review_line(&clean);
+        assert!(!line.contains("aZ3kQ9xLm2Pv"), "{line}");
+    }
+
+    #[test]
+    fn a_token_at_the_clip_boundary_is_neither_shown_nor_cut_into_a_fragment() {
+        let tok = token();
+        // the token starts a few characters before the 100th, so a clip first would keep a prefix
+        for pad in [90, 95, 97, 99] {
+            let command = format!("{} {tok} done", "x".repeat(pad));
+            let line = listed(&case("run it", &command));
+            assert!(!line.contains("ghp_"), "pad {pad}: {line}");
+        }
+        // the user's text is clipped the same way
+        let said = format!("{} {tok}", "word ".repeat(15));
+        let line = listed(&case(&said, "ls"));
+        assert!(
+            !line.contains("ghp_") && !line.contains(&tok[..8]),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_clip_drops_the_word_it_cut_into() {
+        assert_eq!(clip_words("short", 10), "short");
+        assert_eq!(clip_words("one two three", 9), "one two…");
+        assert_eq!(clip_words("abcdefghijkl", 5), "…");
+    }
 }
