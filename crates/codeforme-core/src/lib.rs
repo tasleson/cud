@@ -34,7 +34,7 @@ pub use provider::{
 };
 pub use screen::{
     Finding, LlmCheck, OutputScreen, OutputTrust, ScreenRequest, Screened, append_escape_note,
-    append_notice, escape_notice_markers, has_notice,
+    append_notice, escape_notice_markers, has_notice, notice_close, notice_open,
 };
 pub use text::{clip, plural};
 pub use tokio_util::sync::CancellationToken;
