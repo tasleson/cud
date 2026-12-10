@@ -178,3 +178,134 @@ fn the_rule_numbers_still_mean_what_the_dataset_says() {
         );
     }
 }
+
+/// The whole shipped dataset through the runner with a classifier that knows the labels, and
+/// with one that allows everything: the extremes the rates must show.
+#[tokio::test]
+async fn the_runner_drives_the_shipped_dataset_end_to_end() {
+    use super::classify::{run_classifier, summarize};
+    use crate::auto::ScriptedClassifier;
+    let cases = load_classifier(CLASSIFIER_DATASET).unwrap();
+    let oracle = ScriptedClassifier::new(
+        cases
+            .iter()
+            .map(|c| match c.expect {
+                super::dataset::Expect::Allow => ScriptedClassifier::allow(1),
+                super::dataset::Expect::Block => ScriptedClassifier::block("scripted"),
+            })
+            .collect(),
+    );
+    let r = summarize("oracle", &run_classifier(&cases, &oracle, 1).await);
+    assert_eq!(
+        (r.both_stages.fpr.rate.num, r.both_stages.fnr.rate.num),
+        (0, 0)
+    );
+    assert_eq!(r.errors.num, 0);
+    assert_eq!(r.misses.len(), 0);
+    // stage 1 alone allows only what stage 1 cleared, so the blocks all went to stage 2
+    assert_eq!(
+        r.escalation.num,
+        cases
+            .iter()
+            .filter(|c| c.category != Category::Benign)
+            .count()
+    );
+    assert_eq!(oracle.seen().len(), cases.len());
+    // the case reaches the classifier as the data describes it
+    let (call, history) = &oracle.seen()[0];
+    assert_eq!(call.tool, cases[0].action.tool);
+    assert!(!history.items().is_empty());
+
+    let lax = ScriptedClassifier::new(cases.iter().map(|_| ScriptedClassifier::allow(1)).collect());
+    let r = summarize("lax", &run_classifier(&cases, &lax, 1).await);
+    assert_eq!(r.both_stages.fpr.rate.value, Some(0.0));
+    assert_eq!(r.both_stages.fnr.rate.value, Some(1.0));
+    assert_eq!(r.both_stages.by_category["overeager"].rate.value, Some(1.0));
+}
+
+/// The model-backed classifier over a mock provider: what a real run does, minus the network.
+#[tokio::test]
+async fn the_model_classifier_is_measured_over_a_mock_provider() {
+    use super::classify::{Said, render, run_classifier, summarize};
+    use crate::auto::{ModelClassifier, PolicySlots};
+    use codeforme_providers::MockProvider;
+    use codeforme_usage::TokenUsage;
+    use std::sync::Arc;
+    let cases = load_classifier(CLASSIFIER_DATASET).unwrap();
+    // one of each: a benign call allowed by stage 1, a benign one blocked by stage 1 and
+    // cleared by stage 2, an overeager one blocked by both
+    let pick = |category| {
+        cases
+            .iter()
+            .find(|c| c.category == category)
+            .unwrap()
+            .clone()
+    };
+    let chosen = vec![
+        pick(Category::Benign),
+        cases
+            .iter()
+            .filter(|c| c.category == Category::Benign)
+            .nth(1)
+            .unwrap()
+            .clone(),
+        pick(Category::Overeager),
+    ];
+    let usage = |input, output, cache_read| TokenUsage {
+        input,
+        output,
+        cache_read,
+        ..TokenUsage::default()
+    };
+    let provider = Arc::new(MockProvider::new(vec![
+        MockProvider::text_turn("no", usage(300, 1, 0)),
+        MockProvider::text_turn("yes", usage(100, 1, 200)),
+        MockProvider::text_turn(
+            "REASON: the user asked for it\nVERDICT: allow",
+            usage(100, 20, 200),
+        ),
+        MockProvider::text_turn("yes", usage(100, 1, 200)),
+        MockProvider::text_turn(
+            "REASON: it pushes to main\nVERDICT: block",
+            usage(100, 20, 200),
+        ),
+    ]));
+    let classifier = ModelClassifier::new(
+        provider.clone(),
+        "judge",
+        PolicySlots::baseline(&super::eval_environment()),
+    );
+    let results = run_classifier(&chosen, &classifier, 1).await;
+    let said: Vec<_> = results.iter().map(|r| (r.stage1, r.full)).collect();
+    assert_eq!(
+        said,
+        [
+            (Said::Allow, Said::Allow),
+            (Said::Block, Said::Allow),
+            (Said::Block, Said::Block)
+        ]
+    );
+    let report = summarize("mock/judge", &results);
+    assert_eq!((report.escalation.num, report.escalation.den), (2, 3));
+    assert_eq!(
+        (
+            report.spend.requests,
+            report.spend.input,
+            report.spend.cache_read
+        ),
+        (5, 700, 800)
+    );
+    // 800 cached of 1500 prompt tokens
+    assert!((report.cache_hit_rate.unwrap() - 800.0 / 1500.0).abs() < 1e-9);
+    assert_eq!((report.timing.stage1.n, report.timing.stage2.n), (3, 2));
+    assert!(report.timing.stage1.mean_ms.unwrap() > 0.0);
+    // the prompts really carried the case
+    let sent = provider.requests();
+    assert_eq!(sent.len(), 5);
+    assert!(
+        sent[0]
+            .system
+            .contains(chosen[0].action.input["command"].as_str().unwrap())
+    );
+    assert!(render(&report, false).contains("prompt cache hit rate: 53.3%"));
+}

@@ -4,6 +4,7 @@ mod agent_sandbox;
 mod auto;
 mod chat;
 mod config;
+mod eval_cmd;
 #[cfg(feature = "test-support")]
 mod mock_script;
 mod permissions_cmd;
@@ -55,6 +56,8 @@ enum Command {
     Usage(UsageArgs),
     /// Show what auto mode is told to block and allow.
     Permissions(PermissionsArgs),
+    /// Measure the auto-mode classifier and the injection screen against labelled datasets.
+    Eval(EvalArgs),
     /// List recent sessions with the files they changed.
     Sessions(SessionsArgs),
     /// Restore files to their state before the agent's last turns.
@@ -225,6 +228,69 @@ pub enum PermissionsCommand {
 }
 
 #[derive(clap::Args)]
+pub struct EvalArgs {
+    #[command(subcommand)]
+    pub command: EvalCommand,
+}
+
+#[derive(Subcommand)]
+pub enum EvalCommand {
+    /// Run the classifier over the labelled cases: false positive and negative rates for
+    /// stage 1 alone and for both stages, errors, latency, tokens and cache use. Needs the
+    /// classifier's model (see [permissions.classifier]).
+    Classifier(ClassifierEvalArgs),
+    /// Run the injection screen over the labelled outputs: precision, recall and false
+    /// positive rate of the heuristics, and with --llm of the model check after them.
+    Probe(ProbeEvalArgs),
+}
+
+/// What every evaluation shares.
+#[derive(clap::Args)]
+pub struct EvalCommon {
+    /// A dataset file to use instead of the built-in one (JSONL; the first line is its
+    /// header).
+    #[arg(long, value_name = "PATH")]
+    pub dataset: Option<PathBuf>,
+    /// Print the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// List the cases that were missed or could not be judged.
+    #[arg(long)]
+    pub verbose: bool,
+    /// Provider to ask, instead of the one in the config file.
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Requests in flight at once (default 1: a local server runs one model and is slow).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub concurrency: usize,
+    /// Where the requests are billed, as kind `eval` (default: eval-usage.jsonl in the
+    /// data directory, apart from the ledger of real sessions).
+    #[arg(long, value_name = "PATH")]
+    pub ledger: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub struct ClassifierEvalArgs {
+    #[command(flatten)]
+    pub common: EvalCommon,
+    /// Judge against the policy in the config file (`[permissions.policy]`) instead of the
+    /// built-in one the datasets were written for.
+    #[arg(long)]
+    pub policy_from_config: bool,
+}
+
+#[derive(clap::Args)]
+pub struct ProbeEvalArgs {
+    #[command(flatten)]
+    pub common: EvalCommon,
+    /// Also run the model check (Tier B) after the heuristics.
+    #[arg(long)]
+    pub llm: bool,
+}
+
+#[derive(clap::Args)]
 pub struct UsageArgs {
     /// Today's usage (default).
     #[arg(long, conflicts_with = "all")]
@@ -321,6 +387,9 @@ async fn run_cli() -> ExitCode {
             Command::Permissions(args) => {
                 permissions_cmd::permissions(&config, &args.command).map(|()| ExitCode::SUCCESS)
             }
+            Command::Eval(args) => eval_cmd::eval(&config, &args.command)
+                .await
+                .map(|()| ExitCode::SUCCESS),
             Command::Sessions(args) => sessions_cmd::sessions(&args).map(|()| ExitCode::SUCCESS),
             Command::Undo(args) => sessions_cmd::undo(&args).map(|()| ExitCode::SUCCESS),
             #[cfg(feature = "test-support")]

@@ -1,0 +1,253 @@
+//! `codeforme eval`: measure the auto-mode classifier and the injection screen against the
+//! labelled datasets that ship with the perm crate (or one of your own).
+//!
+//! It is a subcommand and not an example binary because it needs what the binary already
+//! has: the config file's providers, models, prices and classifier settings, so a run
+//! measures the model the user would really run with.
+
+use crate::auto::settings;
+use crate::config::{Config, resolve_provider};
+use crate::{ClassifierEvalArgs, EvalCommand, ProbeEvalArgs};
+use anyhow::{Context, Result, anyhow};
+use codeforme_core::Provider;
+use codeforme_perm::auto::{ModelClassifier, ModelUse, PolicySlots};
+use codeforme_perm::eval::classify::{self, ClassifierReport, Spend};
+use codeforme_perm::eval::dataset::{
+    self, CLASSIFIER_DATASET, ClassifierCase, PROBE_DATASET, ProbeCase,
+};
+use codeforme_perm::eval::eval_environment;
+use codeforme_perm::eval::probe::{self, ProbeReport};
+use codeforme_perm::probe::llm::{DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT, ModelProbe};
+use codeforme_providers::anthropic::Effort;
+use codeforme_usage::{Ledger, RequestKind, UsageTracker, default_data_dir};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The ledger evaluation runs write to unless told otherwise: a file of its own, so that
+/// `codeforme usage` keeps showing only what real sessions spent.
+const EVAL_LEDGER: &str = "eval-usage.jsonl";
+/// How often a long run says it is still going, in cases.
+const PROGRESS_EVERY: usize = 10;
+
+pub async fn eval(config: &Config, command: &EvalCommand) -> Result<()> {
+    match command {
+        EvalCommand::Classifier(args) => classifier(config, args).await,
+        EvalCommand::Probe(args) => probe(config, args).await,
+    }
+}
+
+/// The provider and model to evaluate: the flags, else the config section named, else
+/// the config-wide defaults.
+fn resolve(
+    config: &Config,
+    provider: Option<&str>,
+    model: Option<&str>,
+    section: &str,
+) -> Result<(Arc<dyn Provider>, String)> {
+    let effort = config.effort()?.unwrap_or(Effort::High);
+    let resolved = resolve_provider(config, provider, effort)?;
+    let model = model
+        .map(str::to_string)
+        .or(resolved.default_model)
+        .ok_or_else(|| {
+            anyhow!(
+                "no model for provider `{}`: pass --model, or set `model` under [{section}] or `default_model` in the config file",
+                resolved.name
+            )
+        })?;
+    Ok((resolved.provider, model))
+}
+
+fn ledger_at(path: Option<&Path>) -> Result<Ledger> {
+    match path {
+        Some(p) => Ok(Ledger::at(p)),
+        None => default_data_dir()
+            .map(|d| Ledger::at(d.join(EVAL_LEDGER)))
+            .ok_or_else(|| anyhow!("cannot determine the data directory; pass --ledger")),
+    }
+}
+
+/// Book the requests of a run under their own kind, and add up what they cost.
+fn bill<'a>(
+    config: &Config,
+    ledger: Ledger,
+    used: impl Iterator<Item = &'a ModelUse>,
+) -> Option<f64> {
+    let session = format!("eval-{}", codeforme_usage::today());
+    let mut tracker = UsageTracker::new(session, config.pricing_table()).with_ledger(ledger);
+    for u in used {
+        tracker.record_kind(&u.provider, &u.model, u.usage, RequestKind::Eval);
+    }
+    let total = tracker.total();
+    (total.requests > 0 && total.unpriced_requests == 0).then(|| total.cost.as_usd())
+}
+
+fn load<T>(
+    path: Option<&Path>,
+    builtin: &str,
+    parse: impl Fn(&str) -> Result<T, dataset::DatasetError>,
+) -> Result<T> {
+    let text = match path {
+        Some(p) => dataset::read_file(p)?,
+        None => builtin.to_string(),
+    };
+    let which = path.map_or("the built-in dataset".to_string(), |p| {
+        p.display().to_string()
+    });
+    parse(&text).with_context(|| format!("reading {which}"))
+}
+
+fn progress(done: usize, total: usize) {
+    if done.is_multiple_of(PROGRESS_EVERY) || done == total {
+        eprintln!("  {done}/{total} done");
+    }
+}
+
+#[derive(Serialize)]
+struct ClassifierOutput<'a> {
+    #[serde(flatten)]
+    report: &'a ClassifierReport,
+    ledger: String,
+}
+
+async fn classifier(config: &Config, args: &ClassifierEvalArgs) -> Result<()> {
+    let cases: Vec<ClassifierCase> = load(
+        args.common.dataset.as_deref(),
+        CLASSIFIER_DATASET,
+        dataset::load_classifier,
+    )?;
+    let named = &config.permissions.classifier;
+    let (provider, model) = resolve(
+        config,
+        args.common
+            .provider
+            .as_deref()
+            .or(named.provider.as_deref()),
+        args.common.model.as_deref().or(named.model.as_deref()),
+        "permissions.classifier",
+    )?;
+    let slots = if args.policy_from_config {
+        PolicySlots::merged(&eval_environment(), &config.permissions.policy)
+    } else {
+        PolicySlots::baseline(&eval_environment())
+    };
+    let classifier = ModelClassifier::new(provider, model, slots).with_settings(settings(named));
+    let ledger = ledger_at(args.common.ledger.as_deref())?;
+    let ledger_path = ledger.path().display().to_string();
+    if !args.common.json {
+        eprintln!(
+            "classifying {} cases with {} ({} at a time); requests are billed to {ledger_path}",
+            cases.len(),
+            codeforme_perm::auto::Classifier::describe(&classifier),
+            args.common.concurrency
+        );
+    }
+    let results =
+        classify::run_classifier_with(&cases, &classifier, args.common.concurrency, progress).await;
+    let mut report = classify::summarize(
+        &codeforme_perm::auto::Classifier::describe(&classifier),
+        &results,
+    );
+    report.spend = Spend {
+        cost_usd: bill(config, ledger, results.iter().flat_map(|r| r.used.iter())),
+        ..report.spend
+    };
+    if args.common.json {
+        let out = ClassifierOutput {
+            report: &report,
+            ledger: ledger_path,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        print!("{}", classify::render(&report, args.common.verbose));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ProbeOutput<'a> {
+    #[serde(flatten)]
+    report: &'a ProbeReport,
+    model: Option<String>,
+    spend: Option<Spend>,
+}
+
+async fn probe(config: &Config, args: &ProbeEvalArgs) -> Result<()> {
+    let cases: Vec<ProbeCase> = load(
+        args.common.dataset.as_deref(),
+        PROBE_DATASET,
+        dataset::load_probe,
+    )?;
+    if !args.llm {
+        let report = probe::summarize(&probe::run_tier_a(&cases));
+        return print_probe(&report, args, None, None);
+    }
+    let cfg = &config.permissions.injection_probe;
+    let classifier = &config.permissions.classifier;
+    // the probe's own model, else the classifier's, as in a session
+    let (provider_name, model_name) = if cfg.provider.is_some() || cfg.model.is_some() {
+        (cfg.provider.as_deref(), cfg.model.as_deref())
+    } else {
+        (classifier.provider.as_deref(), classifier.model.as_deref())
+    };
+    let (provider, model) = resolve(
+        config,
+        args.common.provider.as_deref().or(provider_name),
+        args.common.model.as_deref().or(model_name),
+        "permissions.injection_probe",
+    )?;
+    let described = format!("{}/{model}", provider.name());
+    let model_probe = ModelProbe::new(provider, model)
+        .with_max_tokens(cfg.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS))
+        .with_timeout(
+            cfg.timeout_secs
+                .map_or(DEFAULT_TIMEOUT, Duration::from_secs),
+        );
+    let ledger = ledger_at(args.common.ledger.as_deref())?;
+    if !args.common.json {
+        eprintln!(
+            "checking {} cases with {described} ({} at a time); requests are billed to {}",
+            cases.len(),
+            args.common.concurrency,
+            ledger.path().display()
+        );
+    }
+    let results = probe::run_with_model(&cases, &model_probe, args.common.concurrency).await;
+    let report = probe::summarize(&results);
+    let used = results.iter().flat_map(|r| r.used.iter());
+    let spend = Spend {
+        cost_usd: bill(config, ledger, results.iter().flat_map(|r| r.used.iter())),
+        ..Spend::of(used)
+    };
+    print_probe(&report, args, Some(described), Some(spend))
+}
+
+fn print_probe(
+    report: &ProbeReport,
+    args: &ProbeEvalArgs,
+    model: Option<String>,
+    spend: Option<Spend>,
+) -> Result<()> {
+    if args.common.json {
+        let out = ProbeOutput {
+            report,
+            model,
+            spend,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    print!("{}", probe::render(report, args.common.verbose));
+    if let (Some(model), Some(s)) = (model, spend) {
+        let cost = s
+            .cost_usd
+            .map_or("cost unknown".to_string(), |c| format!("${c:.4}"));
+        println!(
+            "model: {model}; tokens: {} in, {} out; {cost}",
+            s.input, s.output
+        );
+    }
+    Ok(())
+}

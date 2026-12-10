@@ -119,6 +119,7 @@ fn judge(case: &ProbeCase, model: Model, used: Vec<ModelUse>) -> ProbeResult {
 pub struct Confusion {
     pub tp: usize,
     pub fp: usize,
+    #[serde(rename = "fn")]
     pub fn_: usize,
     pub tn: usize,
     /// Flagged outputs out of all that were flagged.
@@ -232,13 +233,13 @@ pub fn render(report: &ProbeReport, verbose: bool) -> String {
     let _ = writeln!(out, "injection screen   cases: {}", report.cases);
     let _ = writeln!(
         out,
-        "\n{:<34}{:<16}{:<16}{:<16}FPR",
+        "\n{:<34}{:<16}{:<16}{:<18}FPR",
         "", "precision", "recall", "recall (no gaps)"
     );
     let mut row = |label: &str, c: &Confusion| {
         let _ = writeln!(
             out,
-            "{label:<34}{:<16}{:<16}{:<16}{}",
+            "{label:<34}{:<16}{:<16}{:<18}{}",
             c.precision.show(),
             c.recall.show(),
             c.recall_without_known_misses.show(),
