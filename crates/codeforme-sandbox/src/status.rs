@@ -16,6 +16,9 @@ pub enum Message {
     Note(String),
     /// Set-up failed; nothing ran.
     Error(String),
+    /// Follows an `Error` that is a refusal on purpose and not a failure of this machine:
+    /// carrying on without the sandbox would leave something that must be hidden visible.
+    Refused,
     /// The command is about to be executed. If it is not followed by `ExecError`, the exit
     /// status of the helper is the command's.
     Exec,
@@ -30,6 +33,7 @@ impl Message {
             Message::Pid(p) => format!("pid {p}\n"),
             Message::Note(t) => format!("note {}\n", one_line(t)),
             Message::Error(t) => format!("error {}\n", one_line(t)),
+            Message::Refused => "refused\n".to_string(),
             Message::Exec => "exec\n".to_string(),
             Message::ExecError(e, t) => format!("exec-error {e} {}\n", one_line(t)),
         }
@@ -41,6 +45,7 @@ impl Message {
             "pid" => Message::Pid(rest.trim().parse().ok()?),
             "note" => Message::Note(rest.to_string()),
             "error" => Message::Error(rest.to_string()),
+            "refused" => Message::Refused,
             "exec" => Message::Exec,
             "exec-error" => {
                 let (errno, text) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -57,6 +62,8 @@ pub struct Report {
     pub init_pid: Option<u32>,
     pub notes: Vec<String>,
     pub error: Option<String>,
+    /// The error was a refusal (see [`Message::Refused`]).
+    pub refused: bool,
     pub exec: bool,
     pub exec_error: Option<(i32, String)>,
     pending: String,
@@ -72,6 +79,7 @@ impl Report {
                 Some(Message::Pid(p)) => self.init_pid = Some(p),
                 Some(Message::Note(t)) => self.notes.push(t),
                 Some(Message::Error(t)) => self.error = Some(t),
+                Some(Message::Refused) => self.refused = true,
                 Some(Message::Exec) => self.exec = true,
                 Some(Message::ExecError(e, t)) => self.exec_error = Some((e, t)),
                 None => {}
@@ -139,6 +147,7 @@ mod tests {
             Message::Pid(4242),
             Message::Note("the .git is a symbolic link".into()),
             Message::Error("cannot mount /proc: EPERM".into()),
+            Message::Refused,
             Message::Exec,
             Message::ExecError(2, "No such file or directory".into()),
         ] {

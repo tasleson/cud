@@ -42,6 +42,21 @@ pub fn abstract_sockets_scoped() -> bool {
         .is_ok()
 }
 
+/// A ruleset that only scopes abstract unix sockets and handles no file access: the layer for
+/// the agent itself. A Landlock domain with file rights also forbids changing the mount
+/// layout, which the shell sandbox the agent starts must do; one without them does not.
+/// `None` where the kernel cannot scope abstract sockets (before Linux 6.12).
+pub fn build_scope_only() -> Result<Option<RulesetCreated>, landlock::RulesetError> {
+    if !abstract_sockets_scoped() {
+        return Ok(None);
+    }
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(Scope::AbstractUnixSocket)?
+        .create()
+        .map(Some)
+}
+
 fn rule(path: &Path, access: landlock::BitFlags<AccessFs>) -> Option<PathBeneath<PathFd>> {
     // Missing optional paths are simply not granted.
     PathFd::new(path)

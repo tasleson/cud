@@ -8,9 +8,14 @@
 //! kills everything else in the namespace, so no descendant outlives the command, however
 //! it detached itself.
 //!
+//! The same chain can run the agent itself instead of a command (see [`agent`]): the terminal
+//! stays the caller's, there is no process group of its own and no Landlock file rules, so
+//! that the agent can start sandboxes of its own inside.
+//!
 //! The helper must start single-threaded (`unshare(CLONE_NEWUSER)` requires it), which is
 //! why `main` dispatches to [`helper_main`] before it builds an async runtime.
 
+pub mod agent;
 pub mod confine;
 mod helper;
 mod init;
@@ -36,3 +41,10 @@ pub const HELPER_FD_ARG: &str = "__sandbox-spec-fd";
 pub const SPEC_FD: std::os::fd::RawFd = 4;
 /// The descriptor on which the helper and init report to their caller (see [`status`]).
 pub const STATUS_FD: std::os::fd::RawFd = 3;
+/// Set to [`CONFINED_VALUE`] in the environment of an agent that init started: the process
+/// is already inside the sandbox and must not start another around itself. Not an
+/// inherited secret: codeforme removes every `CODEFORME_*` variable from the environment of
+/// the commands it runs, so a nested codeforme confines itself again.
+pub const CONFINED_ENV: &str = "CODEFORME_CONFINED";
+/// What [`CONFINED_ENV`] says for the namespace backend.
+pub const CONFINED_VALUE: &str = "namespace";

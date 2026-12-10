@@ -172,18 +172,40 @@ pub fn unblock_forwarded() {
     unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
 }
 
+/// A handler for the forwarded signals, with the details of the signal.
+pub type Forwarder = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+
 /// Install `handler` for the forwarded signals.
-pub fn install_forwarder(handler: extern "C" fn(libc::c_int)) {
+pub fn install_forwarder(handler: Forwarder) {
     for s in FORWARDED {
         // SAFETY: sigaction with a zeroed struct plus an async-signal-safe handler.
         unsafe {
             let mut act: libc::sigaction = std::mem::zeroed();
             act.sa_sigaction = handler as usize;
-            act.sa_flags = libc::SA_RESTART;
+            act.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
             libc::sigemptyset(&mut act.sa_mask);
             libc::sigaction(s, &act, std::ptr::null_mut());
         }
     }
+}
+
+/// Put the default action back for the forwarded signals.
+pub fn remove_forwarder() {
+    for s in FORWARDED {
+        // SAFETY: restoring the default disposition.
+        unsafe { libc::signal(s, libc::SIG_DFL) };
+    }
+}
+
+/// Whether the kernel sent the signal itself, which is what a terminal does for Ctrl-C and
+/// for a hang-up: to every process of its foreground group, so one that is in that group
+/// has it already and must not be sent it a second time.
+///
+/// # Safety
+/// `info` is the pointer a signal handler installed with `SA_SIGINFO` was given.
+pub unsafe fn from_the_kernel(info: *mut libc::siginfo_t) -> bool {
+    // SAFETY: by the contract, `info` points to a valid siginfo (or is null).
+    !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL
 }
 
 /// Wait for one child; `Err(ECHILD)` when there is none.

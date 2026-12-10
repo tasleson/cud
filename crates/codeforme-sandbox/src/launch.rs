@@ -90,7 +90,7 @@ pub struct Launch {
     pub request: Vec<u8>,
     pub status: StatusPipe,
     /// The command executes the helper's descriptor: keep it open until it has.
-    _helper: Helper,
+    pub(crate) _helper: Helper,
 }
 
 /// The reading end of the status pipe.

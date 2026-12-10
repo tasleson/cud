@@ -4,6 +4,10 @@
 //! up every one of them, runs the command in a process group of its own, passes signals on
 //! to that group and reaps orphans until the command exits. When init exits the kernel kills
 //! every other process of the namespace, which is the point: nothing outlives the command.
+//!
+//! An agent (see [`Spec::agent`]) is run differently: it stays in the process group it was
+//! started in, which is the terminal's, receives signals alone and not as a group, and gets only
+//! Landlock's scope.
 
 use crate::confine;
 use crate::helper::EXIT_SETUP;
@@ -15,7 +19,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Status of init when the program could not be executed, as a shell reports it.
 const EXIT_EXEC_FAILED: i32 = 127;
@@ -23,14 +27,22 @@ const EXIT_EXEC_FAILED: i32 = 127;
 /// status pipe (close-on-exec), which it must not keep either.
 const FIRST_CLOSED_FD: libc::c_uint = 4;
 
-/// Process group of the command, for the signal handler.
+/// Process group of the command, for the signal handler (its pid, for the agent).
 static COMMAND_GROUP: AtomicI32 = AtomicI32::new(0);
+/// The command is the agent: it is not in a group of its own, so signals go to it alone, and
+/// not those the terminal has sent to it already.
+static FOR_AGENT: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn forward(sig: libc::c_int) {
+extern "C" fn forward(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    let agent = FOR_AGENT.load(Ordering::Relaxed);
+    // SAFETY: `info` comes from the kernel, as `SA_SIGINFO` handlers get it.
+    if agent && unsafe { sys::from_the_kernel(info) } {
+        return;
+    }
     let group = COMMAND_GROUP.load(Ordering::Relaxed);
     if group > 0 {
         // SAFETY: kill(2) is async-signal-safe.
-        unsafe { libc::kill(-group, sig) };
+        unsafe { libc::kill(if agent { group } else { -group }, sig) };
     }
 }
 
@@ -43,6 +55,9 @@ pub(crate) fn run(spec: &Spec, status: &Status, helper_alive: OwnedFd) -> ! {
         Ok(code) => code,
         Err(msg) => {
             status.send(&Message::Error(msg));
+            if mounts::was_refusal() {
+                status.send(&Message::Refused);
+            }
             EXIT_SETUP
         }
     };
@@ -130,7 +145,9 @@ fn supervise(spec: &Spec, status: &Status) -> Result<i32, String> {
     let cwd = spec.cwd.to_path_buf();
     // Built before the fork, where an error can still be reported properly. A kernel
     // without Landlock simply leaves this layer out: the mounts are the sandbox.
-    let landlock = if spec.landlock && confine::available().is_ok() {
+    let landlock = if spec.agent {
+        confine::build_scope_only().map_err(|e| format!("cannot build the Landlock scope: {e}"))?
+    } else if spec.landlock && confine::available().is_ok() {
         let extra: Vec<PathBuf> = spec.write_paths.iter().map(|p| p.to_path_buf()).collect();
         Some(
             confine::build(&spec.workspace.to_path_buf(), &extra)
@@ -139,6 +156,7 @@ fn supervise(spec: &Spec, status: &Status) -> Result<i32, String> {
     } else {
         None
     };
+    FOR_AGENT.store(spec.agent, Ordering::Relaxed);
     sys::block_forwarded();
     sys::install_forwarder(forward);
     // SAFETY: init is single-threaded, so the child may allocate.
@@ -150,9 +168,13 @@ fn supervise(spec: &Spec, status: &Status) -> Result<i32, String> {
         )),
         0 => exec_command(spec, status, &cwd, landlock),
         pid => {
-            // Both sides set the group, so it exists whichever runs first.
-            // SAFETY: plain syscall on our own child.
-            unsafe { libc::setpgid(pid, pid) };
+            // Both sides set the group, so it exists whichever runs first. The agent stays
+            // in the group it was started in: that is the terminal's foreground group, and
+            // a group of its own would not be.
+            if !spec.agent {
+                // SAFETY: plain syscall on our own child.
+                unsafe { libc::setpgid(pid, pid) };
+            }
             COMMAND_GROUP.store(pid, Ordering::Relaxed);
             sys::unblock_forwarded();
             loop {
@@ -178,8 +200,10 @@ fn exec_command(
         // SAFETY: leaving without destructors, as init does.
         unsafe { libc::_exit(EXIT_SETUP) }
     };
-    // SAFETY: plain syscall on ourselves.
-    unsafe { libc::setpgid(0, 0) };
+    if !spec.agent {
+        // SAFETY: plain syscall on ourselves.
+        unsafe { libc::setpgid(0, 0) };
+    }
     // `exec` keeps the signal mask, and init blocked these signals around the fork.
     sys::unblock_forwarded();
     if let Err(e) = std::env::set_current_dir(cwd) {
@@ -200,9 +224,12 @@ fn exec_command(
     status.send(&Message::Exec);
     // The status descriptor stays open until the exec has happened or failed.
     status.close_on_exec();
-    let err = Command::new(spec.program.as_os_str())
-        .args(spec.args.iter().map(|a| a.as_os_str()))
-        .exec();
+    let mut command = Command::new(spec.program.as_os_str());
+    command.args(spec.args.iter().map(|a| a.as_os_str()));
+    if spec.agent {
+        command.env(crate::CONFINED_ENV, crate::CONFINED_VALUE);
+    }
+    let err = command.exec();
     status.send(&Message::ExecError(
         err.raw_os_error().unwrap_or(0),
         format!(

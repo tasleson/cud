@@ -103,6 +103,14 @@ pub struct Spec {
     /// Only prove that namespaces and mounts work here, then exit with status 0.
     #[serde(default)]
     pub probe: bool,
+    /// The command is the agent itself, not something it runs: it keeps the caller's
+    /// terminal and its place in the terminal's process group, gets the signals the
+    /// terminal does not already deliver, is told it is confined (see
+    /// [`crate::CONFINED_ENV`]) and gets only the scope of Landlock, not its file rules (a
+    /// Landlock domain forbids the mount changes that the shell sandbox it starts needs).
+    /// The request must come on [`crate::SPEC_FD`] and the network must stay on.
+    #[serde(default)]
+    pub agent: bool,
 }
 
 impl Spec {
@@ -120,6 +128,7 @@ impl Spec {
             git_writable: false,
             tmp_size: default_tmp_size(),
             probe: false,
+            agent: false,
         }
     }
 
@@ -177,6 +186,11 @@ impl Spec {
             absolute("the exposed path", p)?;
         }
         parse_tmp_size(&self.tmp_size)?;
+        if self.agent && !self.network {
+            return Err(
+                "the agent needs the network (its provider and web tools): sandbox_network = false is for the commands it runs".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -261,5 +275,15 @@ mod tests {
         let mut s = sample();
         s.program = OsStr::new("").into();
         assert!(s.validate().unwrap_err().contains("no program"));
+    }
+
+    #[test]
+    fn an_agent_keeps_the_network() {
+        let mut s = sample();
+        s.agent = true;
+        assert!(s.validate().unwrap_err().contains("needs the network"));
+        s.network = true;
+        assert_eq!(s.validate(), Ok(()));
+        assert!(!Spec::probe().agent);
     }
 }

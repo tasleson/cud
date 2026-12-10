@@ -55,6 +55,15 @@ pub const FORCE_REMOUNT_ENV: &str = "CODEFORME_SANDBOX_FORCE_REMOUNT_RO";
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Set when set-up failed because a hidden path could not be hidden safely, which is a
+/// refusal and not something the caller may get around by running without the sandbox.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the error just returned by [`setup`] was a refusal (see [`REFUSED`]).
+pub(crate) fn was_refusal() -> bool {
+    REFUSED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn ctx<T>(
     what: impl std::fmt::Display,
     r: std::result::Result<T, impl std::fmt::Display>,
@@ -716,6 +725,7 @@ fn hide(root: &Root<'_>, path: &Path, exposed: &[&Exposed]) -> Result<()> {
             return Ok(());
         }
         Err(e) => {
+            REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(format!(
                 "cannot hide {} ({}); the sandbox does not run with it exposed: if you listed it in sandbox_hide_paths, remove it from there (or name the real path), otherwise set sandbox = \"landlock\" or \"off\" to run without hiding anything",
                 path.display(),

@@ -14,15 +14,22 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Exit status of the helper (and of init) when the sandbox could not be set up.
 pub const EXIT_SETUP: i32 = 125;
 
 /// Host process id of init, for the signal handler.
 static INIT_PID: AtomicI32 = AtomicI32::new(0);
+/// The command is the agent, which shares the terminal's foreground group and so already has
+/// the signals the terminal sends (see [`sys::from_the_kernel`]).
+static FOR_AGENT: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn forward(sig: libc::c_int) {
+extern "C" fn forward(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: `info` comes from the kernel, as `SA_SIGINFO` handlers get it.
+    if FOR_AGENT.load(Ordering::Relaxed) && unsafe { sys::from_the_kernel(info) } {
+        return;
+    }
     let pid = INIT_PID.load(Ordering::Relaxed);
     if pid > 0 {
         // SAFETY: kill(2) is async-signal-safe.
@@ -182,7 +189,17 @@ fn run(status: &Status, source: SpecSource) -> Result<i32, String> {
     refuse_privileged()?;
     require_single_thread()?;
     let spec = read_spec(source)?;
-    prepare_stdio(source == SpecSource::Stdin)?;
+    if spec.agent {
+        // Its standard streams are the user's terminal and stay that way: the agent is
+        // trusted code, and the commands it runs get no terminal from it (see `prepare_stdio`
+        // in their own helper).
+        if source != SpecSource::Fd {
+            return Err("an agent request must come on its own descriptor".into());
+        }
+        FOR_AGENT.store(true, Ordering::Relaxed);
+    } else {
+        prepare_stdio(source == SpecSource::Stdin)?;
+    }
 
     // The caller's own ids, kept as they are inside: the command is not root there, and
     // the files it may write belong to the same user as outside.

@@ -1257,3 +1257,109 @@ fn a_streaming_launch_without_its_request_fails_clearly() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+// ---- the agent as the command ----
+
+/// A request for an agent that is `bash -c script` and leaves what it saw in `report`, a file
+/// in the workspace (its own standard output is the test's, not captured).
+fn agent_spec(w: &World, script: &str) -> Spec {
+    let mut s = w.spec(script);
+    s.agent = true;
+    s.landlock = false;
+    s
+}
+
+fn run_agent(spec: &Spec) -> codeforme_sandbox::agent::Outcome {
+    codeforme_sandbox::agent::run(&helper(), spec).unwrap()
+}
+
+#[test]
+fn an_agent_gets_the_marker_keeps_its_status_and_stays_in_the_callers_process_group() {
+    use codeforme_sandbox::agent::Outcome;
+    require_namespaces!();
+    let w = World::new();
+    // field 5 of /proc/PID/stat is the process group, which reads as 0 when the group is
+    // outside the PID namespace: the agent did not get a group of its own
+    let script =
+        "echo \"$CODEFORME_CONFINED $(cut -d' ' -f5 /proc/self/stat) $$\" > report; exit 9";
+    assert_eq!(run_agent(&agent_spec(&w, script)), Outcome::Exited(9));
+    let report = std::fs::read_to_string(w.ws.join("report")).unwrap();
+    let fields: Vec<&str> = report.split_whitespace().collect();
+    assert_eq!(fields[0], "namespace", "{report}");
+    assert_eq!(
+        fields[1], "0",
+        "the agent has a process group of its own: {report}"
+    );
+    assert_eq!(fields[2], "2", "{report}");
+    // a command, in contrast, is a group leader of its own
+    let mut cmd = w.spec("cut -d' ' -f5 /proc/self/stat");
+    cmd.agent = false;
+    assert_ne!(run(&cmd).out(), "0");
+    // a signal ends it as it would end any process: 128 plus its number
+    assert_eq!(
+        run_agent(&agent_spec(&w, "kill -TERM $$; sleep 5")),
+        Outcome::Exited(143)
+    );
+}
+
+#[test]
+fn an_agent_that_cannot_start_is_reported_as_not_started_and_a_refusal_as_such() {
+    use codeforme_sandbox::agent::Outcome;
+    require_namespaces!();
+    let w = World::new();
+    let mut s = agent_spec(&w, "true");
+    s.program = OsStr::new("/nonexistent/agent").into();
+    let Outcome::NotStarted { reason, refused } = run_agent(&s) else {
+        panic!("started")
+    };
+    assert!(reason.contains("cannot execute"), "{reason}");
+    assert!(!refused);
+    // a hidden path that is a link is not a failure of the machine, and must not be got around
+    let secret_dir = w.home.join("real-secrets");
+    std::fs::create_dir(&secret_dir).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, w.home.join(".gnupg")).unwrap();
+    let mut s = agent_spec(&w, "echo ran > ran");
+    s.hide_paths.push(w.home.join(".gnupg").as_path().into());
+    let Outcome::NotStarted { reason, refused } = run_agent(&s) else {
+        panic!("started")
+    };
+    assert!(
+        reason.contains("cannot hide") && reason.contains(".gnupg"),
+        "{reason}"
+    );
+    assert!(refused);
+    assert!(!w.ws.join("ran").exists());
+    // an agent request that would take the network away, or arrives on standard input,
+    // is not accepted
+    let mut s = agent_spec(&w, "true");
+    s.network = false;
+    assert!(codeforme_sandbox::agent::run(&helper(), &s).is_err());
+    let s = agent_spec(&w, "true");
+    let o = run(&s);
+    assert_eq!(o.code, Some(codeforme_sandbox::EXIT_SETUP));
+    assert!(
+        o.report.error.unwrap().contains("own descriptor"),
+        "an agent request on standard input"
+    );
+}
+
+#[test]
+fn an_agent_keeps_the_network_and_its_environment_and_the_commands_it_runs_get_a_nested_namespace()
+{
+    use codeforme_sandbox::agent::Outcome;
+    require_namespaces!();
+    let w = World::new();
+    let (_listener, port) = listener();
+    // `unshare` makes a user namespace of its own inside the agent's, as the nested helper does
+    let script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{port} && echo net-ok > report; \
+         unshare -Urm sh -c 'umount {home}/.ssh 2>/dev/null; ls -A {home}/.ssh | wc -l' >> report 2>&1; \
+         echo \"home=$HOME\" >> report",
+        home = w.home.display()
+    );
+    assert!(tool_exists("unshare"));
+    assert_eq!(run_agent(&agent_spec(&w, &script)), Outcome::Exited(0));
+    let report = std::fs::read_to_string(w.ws.join("report")).unwrap();
+    assert!(report.starts_with("net-ok\n0\n"), "{report}");
+    assert!(report.contains("home="), "{report}");
+}
