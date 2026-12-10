@@ -98,6 +98,28 @@ pub enum Decision {
     Deny(String),
 }
 
+/// Where a question to the user came from. Auto mode hands only the unspoken kind to its
+/// classifier: a user who wrote `ask` for a call wants to be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskSource {
+    /// A configured `ask` rule matched.
+    Rule,
+    /// Nothing decided it, so the tool's built-in default or `permissions.default` did.
+    Default,
+    /// A review turn that asks about `lint` and the language servers every time.
+    Review,
+}
+
+/// [`Policy::evaluate`] with the reasons behind the decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub decision: Decision,
+    /// Which containment fast path made it an allow, if one did.
+    pub fast: Option<FastPath>,
+    /// What produced the question when `decision` is `Ask`.
+    pub ask: Option<AskSource>,
+}
+
 /// What a session "always" answer permits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Grant {
@@ -203,6 +225,13 @@ fn review_allows(req: &Request) -> bool {
         ToolClass::Shell => runs_project_code(&req.tool),
         ToolClass::Write | ToolClass::Other => false,
     }
+}
+
+/// What [`Policy::decide_inner`] learned on the way, beyond the decision.
+#[derive(Default)]
+struct Trace {
+    fast: Option<FastPath>,
+    ask: Option<AskSource>,
 }
 
 pub struct Policy {
@@ -681,10 +710,19 @@ impl Policy {
 
     /// [`Self::decide`], and which containment fast path made it an allow, if one did.
     pub fn evaluate(&self, req: &Request) -> (Decision, Option<FastPath>) {
-        let mut fast = None;
-        let decision = self.decide_inner(req, &mut fast);
-        let fast = fast.filter(|_| decision == Decision::Allow);
-        (decision, fast)
+        let e = self.evaluate_full(req);
+        (e.decision, e.fast)
+    }
+
+    /// [`Self::evaluate`] with where a question came from.
+    pub fn evaluate_full(&self, req: &Request) -> Evaluation {
+        let mut trace = Trace::default();
+        let decision = self.decide_inner(req, &mut trace);
+        Evaluation {
+            fast: trace.fast.filter(|_| decision == Decision::Allow),
+            ask: trace.ask.filter(|_| decision == Decision::Ask),
+            decision,
+        }
     }
 
     /// The step between the configured rules and the tool's built-in default: a call the
@@ -700,7 +738,7 @@ impl Policy {
         self.containment.fast_path(req)
     }
 
-    fn decide_inner(&self, req: &Request, fast: &mut Option<FastPath>) -> Decision {
+    fn decide_inner(&self, req: &Request, trace: &mut Trace) -> Decision {
         if let Some(why) = write_hard_deny(req) {
             return Decision::Deny(why);
         }
@@ -758,19 +796,28 @@ impl Policy {
             .iter()
             .find_map(|r| match r.action {
                 Action::Allow if allow_rule_matches(r, req) => Some(Action::Allow),
-                Action::Ask if rule_hits(r, req) => Some(Action::Ask),
+                Action::Ask if rule_hits(r, req) => {
+                    trace.ask = Some(AskSource::Rule);
+                    Some(Action::Ask)
+                }
                 _ => None,
             })
             .or_else(|| {
-                *fast = self.trusted_by_containment(req);
-                fast.map(|_| Action::Allow)
+                trace.fast = self.trusted_by_containment(req);
+                trace.fast.map(|_| Action::Allow)
             })
-            .unwrap_or(match req.class {
-                ToolClass::ReadOnly => Action::Allow,
-                // never allowed without being told so by a rule or an "always"
-                ToolClass::Network if self.config.default != Action::Deny => Action::Ask,
-                _ => self.config.default,
+            .unwrap_or_else(|| {
+                trace.ask = Some(AskSource::Default);
+                match req.class {
+                    ToolClass::ReadOnly => Action::Allow,
+                    // never allowed without being told so by a rule or an "always"
+                    ToolClass::Network if self.config.default != Action::Deny => Action::Ask,
+                    _ => self.config.default,
+                }
             });
+        if ask_every_time {
+            trace.ask = Some(AskSource::Review);
+        }
         match action {
             Action::Allow => Decision::Allow,
             Action::Deny => {
@@ -2156,5 +2203,60 @@ mod tests {
                 .compile_matcher();
             assert_eq!(m.is_match(subject), want, "{ci} {subject}");
         }
+    }
+
+    #[test]
+    fn a_question_says_where_it_came_from() {
+        use AskSource::{Default, Review, Rule as FromRule};
+        let ask_rule: [(&str, Option<&str>, Action); 1] =
+            [("bash", Some("git push *"), Action::Ask)];
+        let cases = [
+            (
+                "tool default",
+                req("bash", json!({"command": "make"})),
+                &[][..],
+                Action::Ask,
+                Some(Default),
+            ),
+            (
+                "network tool",
+                req("web_fetch", json!({"url": "https://example.com"})),
+                &[][..],
+                Action::Allow,
+                Some(Default),
+            ),
+            (
+                "ask rule",
+                req("bash", json!({"command": "git push origin x"})),
+                &ask_rule[..],
+                Action::Ask,
+                Some(FromRule),
+            ),
+            (
+                "allowed",
+                req("bash", json!({"command": "make"})),
+                &[][..],
+                Action::Allow,
+                None,
+            ),
+            (
+                "read-only",
+                req("read_file", json!({"path": "a"})),
+                &[][..],
+                Action::Ask,
+                None,
+            ),
+        ];
+        for (name, request, rules, default, want) in cases {
+            let p = Policy::new(cfg(rules, default), Mode::Normal).unwrap();
+            let e = p.evaluate_full(&request);
+            assert_eq!(e.ask, want, "{name}");
+            assert_eq!(e.decision == Decision::Ask, want.is_some(), "{name}");
+        }
+        // a review turn that asks about lint every time is neither
+        let p = Policy::new(cfg(&[], Action::Ask), Mode::Normal).unwrap();
+        p.review_lock().set(Some(LintAccess::AlwaysAsk));
+        let e = p.evaluate_full(&req("lint", json!({})));
+        assert_eq!((e.decision, e.ask), (Decision::Ask, Some(Review)));
     }
 }

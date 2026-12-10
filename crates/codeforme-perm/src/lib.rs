@@ -45,5 +45,6 @@ pub use request::{
     runs_project_code,
 };
 pub use rules::{
-    Action, Decision, LintAccess, Mode, PermissionsConfig, Policy, PolicyError, ReviewLock, Rule,
+    Action, AskSource, Decision, Evaluation, LintAccess, Mode, PermissionsConfig, Policy,
+    PolicyError, ReviewLock, Rule,
 };
