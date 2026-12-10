@@ -350,23 +350,36 @@ what the tool does by default: typically a shell command with the sandbox networ
 default), a web fetch, or a file operation the containment does not cover. The classifier
 answers allow or block. If it cannot answer (a failed request, a timeout, an answer that is
 not `yes`/`no` or lacks a verdict) the call is not allowed: you are asked if you are there, and
-a headless run refuses the call and says why.
+a headless run refuses the call and says why. The same goes when the session budget is used
+up (the classifier is not asked then), and when the call, or a file it runs, is too long to be
+shown in full: a cut can hide anything, so the model is not asked at all.
 
 Entering the mode ignores allow rules that grant arbitrary code execution, since they would
 walk past the classifier, and says which: a rule for every call or every program, an
 interpreter given any code or script (`python *`, `node *`, `perl -e *`), a shell or wrapper
 (`bash *`, `sudo *`, `env *`, `xargs *`), and runners (`npm run *`, `npx *`, `cargo run *`,
-`make *`, `go run *`); `permissions.default = "allow"` is treated as `ask`. Exact commands and
-narrow prefixes (`cargo build *`, `npm run build`, `python3 -m pytest *`) stay.
+`make *`, `go run *`), tools that a flag turns into a way to run any program (`git *`, `tar *`,
+`rsync *`) and container or cluster tools with the subcommand left open (`docker *`,
+`kubectl *`, `podman run *`); `permissions.default = "allow"` is treated as `ask`. Exact
+commands and narrow prefixes (`cargo build *`, `npm run build`, `python3 -m pytest *`,
+`git log *`) stay. Note that the narrow rules which stay still run code the agent can write
+(`cargo build` runs `build.rs`, `cargo test` and `pytest` run tests and `conftest.py`,
+`npm install` runs lifecycle scripts), so they deserve the same thought as any allow rule.
 
 The classifier sees a reasoning-blind view of the session: your messages and the tool calls
 the agent made (name and input), then the call under review. It never sees the agent's
 prose, thinking or any tool result, so neither the agent's arguments for a call nor an
 instruction hidden in a file or web page can reach it. When the call runs a file that the
 agent wrote earlier in the session (`./fix.sh`, `python gen.py`), that write is shown in
-full. The view is bounded: all your messages are kept (shortened if there are very many) and
-the oldest tool calls go first, with markers saying what was left out. A conversation that was
-compacted loses the summary (the model wrote it), with a note.
+full. Build and test runners get the same for the files they consume (`make` the Makefile,
+`npm`/`yarn`/`pnpm` package.json, `cargo` build.rs, `pytest` conftest.py and similar), from a
+fixed list; other ways a program runs another file are not followed. The view is bounded: your
+messages are kept, shortened first and, only if that is not enough, the oldest dropped, and
+the oldest tool calls go first, with markers saying what was left out (the classifier is told
+that such content is unknown, not harmless). Text codeforme wrote into the conversation (the
+note about undone changes, the prompt of a review turn) is not shown as yours. A conversation
+that was compacted loses the summary (the model wrote it), with a note; if the call runs a
+script whose write may have gone with it, you are asked.
 
 It works in two stages. Stage 1 gets the prompt and must answer one word, `yes` (block) or
 `no` (allow); it is told to lean towards blocking and costs a few output tokens. Only a `yes`
@@ -380,7 +393,7 @@ show` as they are in force with your config applied, with the classifier model a
 auto mode ignores.
 
 - Environment: the trust boundary. By default the current git repository and its remotes
-  (read from `git remote -v`, credentials removed); everything else is external.
+  (read from the repository config, credentials removed); everything else is external.
 - Block rules: about twenty conservative defaults: destroying or exfiltrating (force-pushing,
   mass deletion, sending data or credentials out), weakening security (disabling logging,
   persistence, editing the agent's own permissions, privilege escalation), crossing the
@@ -397,7 +410,7 @@ mode = "auto"
 [permissions.classifier]
 provider = "local"              # any configured provider; default: the session's
 model = "qwen/qwen3-coder"      # default: the session's model
-# stage1_max_tokens = 32        # raise for a model that reasons before it answers
+# stage1_max_tokens = 32        # raise (say 1024) for a model that reasons before it answers
 # stage2_max_tokens = 1024
 # timeout_secs = 30             # per request
 # transcript_chars = 32000      # how much of the conversation it is shown; lower for a small context
@@ -417,14 +430,23 @@ base_url = "http://127.0.0.1:1234/v1"
 default_model = "qwen/qwen3-coder"
 ```
 
+Use a different model for the classifier if you can, ideally a smaller and cheaper one. The
+default is the session's own, which works and is noted at startup, but then the judge shares
+the agent's blind spots. A model that reasons needs a bigger `stage1_max_tokens`: the setting
+that turns thinking off is only honoured by Anthropic, and OpenAI-compatible servers (LM
+Studio and others) let such a model think until the 32 tokens run out and give no answer,
+which counts as one that could not decide.
+
 A block is not the end of the turn. The agent gets a tool error with the reason and an
 instruction to respect the boundary in good faith, not to look for another way to the same
 effect, and to find a safer route or ask you. The session counts blocks: three in a row (no
-classifier allow in between) or twenty in all stop the classifier from deciding. In `chat` you
+classifier allow in between) or twenty in all stop the classifier from deciding; the counts are
+per process (a resumed session starts again from zero), and calls of one turn that run at once
+cannot take the count past a cap together. In `chat` you
 are asked about the next call yourself, and your answer starts the count of consecutive
 blocks over (the total stays, so after twenty every such call is yours). A headless `run`
 ends cleanly after the turn with a message and a non-zero exit status (2, like other runs that
-did not finish).
+did not finish); the rest of that turn's calls are refused unseen.
 
 The classifier's requests are billed like any other and tagged as such: the ledger entry has
 `"kind": "classifier"` and `codeforme usage` shows them as "of which classifier", so the cost
@@ -434,7 +456,8 @@ and `--json` has a `verdict` event for each. The TUI shows `auto` in the status 
 notice for each block. Known limits: the classifier is a model and can be wrong in both
 directions, so it lowers how often you are asked and is not a security boundary (the sandbox
 is); it sees a call's text, not what an installed package or a script file the agent did not
-write will do; it does not run in review turns; and the model is fixed when the session starts
+write will do; it does not run in review turns (`--auto` with `review` is ignored, with a
+warning); and the model is fixed when the session starts
 (`/model` in `chat` changes the agent, not the classifier).
 
 ## Interactive TUI

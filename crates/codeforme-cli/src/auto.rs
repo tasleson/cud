@@ -60,6 +60,12 @@ pub fn settings(config: &ClassifierConfig) -> ModelSettings {
     }
 }
 
+/// Shown when the classifier is the session's own model: the agent being judged and the judge
+/// then share their blind spots, and a reasoning model spends its small token budget thinking.
+pub const SAME_MODEL_NOTE: &str = "auto mode: the classifier uses the same provider and model as this session. \
+A separate, smaller model is recommended: set `provider` and `model` under [permissions.classifier]. \
+A reasoning model also needs a larger `stage1_max_tokens` there";
+
 /// Which provider and model judge: the ones the configuration names, else the session's.
 fn classifier_model(
     config: &Config,
@@ -82,14 +88,26 @@ fn classifier_model(
 
 pub fn setup(config: &Config, choice: &Choice, workspace: &Path) -> Result<AutoSetup> {
     let (provider, model) = classifier_model(config, choice)?;
+    let same_as_session = {
+        let named = &config.permissions.classifier;
+        named
+            .provider
+            .as_deref()
+            .is_none_or(|p| p == choice.provider_name)
+            && model == choice.model
+    };
     let slots = PolicySlots::merged(&detect_environment(workspace), &config.permissions.policy);
     let classifier = ModelClassifier::new(provider, model, slots)
         .with_settings(settings(&config.permissions.classifier));
     let (permissions, ignored) = sanitize(&config.permissions);
+    let mut notes: Vec<String> = sanitize_note(&ignored).into_iter().collect();
+    if same_as_session {
+        notes.push(SAME_MODEL_NOTE.into());
+    }
     Ok(AutoSetup {
         mode: AutoMode::new(Arc::new(classifier)),
         permissions,
-        notes: sanitize_note(&ignored).into_iter().collect(),
+        notes,
     })
 }
 
@@ -111,6 +129,24 @@ mod tests {
 
     fn config(toml: &str) -> Config {
         Config::parse(toml).unwrap()
+    }
+
+    #[test]
+    fn a_classifier_that_is_the_session_model_is_noted() {
+        let c = choice();
+        let dir = std::path::Path::new(".");
+        for (toml, noted) in [
+            ("", true),
+            ("[permissions.classifier]\nmodel = \"small\"", false),
+            ("[permissions.classifier]\nmodel = \"session-model\"", true),
+        ] {
+            let setup = setup(&config(toml), &c, dir).unwrap();
+            assert_eq!(
+                setup.notes.iter().any(|n| n == SAME_MODEL_NOTE),
+                noted,
+                "{toml:?}"
+            );
+        }
     }
 
     #[test]
@@ -219,7 +255,9 @@ mod tests {
         );
         let setup = setup(&cfg, &choice(), Path::new(".")).unwrap();
         assert_eq!(setup.permissions.rules.len(), 1);
-        assert_eq!(setup.notes.len(), 1);
+        // the dropped rule, and the advice to use a model of its own
+        assert_eq!(setup.notes.len(), 2);
         assert!(setup.notes[0].contains("npm run *"), "{:?}", setup.notes);
+        assert_eq!(setup.notes[1], SAME_MODEL_NOTE);
     }
 }

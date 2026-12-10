@@ -111,7 +111,13 @@ pub async fn execute(config: Config, job: Job<'_>) -> Result<Executed> {
         review,
     } = job;
     // A review turn cannot run commands, so there is nothing for a classifier to judge.
-    let auto = review.is_none() && crate::auto::wanted(&config, auto);
+    let wanted = crate::auto::wanted(&config, auto);
+    if wanted && review.is_some() {
+        eprintln!(
+            "warning: auto mode does not apply to a review (it cannot run anything); ignoring it"
+        );
+    }
+    let auto = review.is_none() && wanted;
     crate::auto::check_mode(auto, mode)?;
     #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
     let mut requested = Requested {
