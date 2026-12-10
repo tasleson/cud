@@ -155,9 +155,25 @@ impl JsonlSink {
     fn append(&self, entry: &Override) -> std::io::Result<()> {
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
+        // one writer at a time rotates and appends: two processes (a session and a headless
+        // run) must not both rename the log and lose the older half
+        let _lock = self.lock()?;
         self.rotate();
         let mut file = open_private_append(&self.path)?;
         file.write_all(line.as_bytes())
+    }
+
+    /// An exclusive advisory lock on a sibling file, held until the guard is dropped.
+    fn lock(&self) -> std::io::Result<std::fs::File> {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".lock");
+        let file = open_private_append(Path::new(&name))?;
+        // SAFETY: the descriptor is open for as long as `file` is.
+        use std::os::fd::AsRawFd as _;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
     }
 
     /// Past [`MAX_LOG_BYTES`] the file becomes `<name>.1` (replacing an older one), so the
@@ -180,7 +196,17 @@ pub const MAX_LOG_BYTES: u64 = 4 << 20;
 /// (mode 0700) if needed. A symbolic link at the path is refused, and so is a file that
 /// belongs to somebody else or is not a regular file; one that is more open than 0600 is
 /// closed up. The file holds conversation text, which may hold secrets.
+///
+/// Limits: a symbolic link in the directory part of the path is followed (only the last
+/// component is refused), and the mode of a parent directory that already exists is left
+/// as it is; only one this call creates is made private.
 pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    open_private_append_noting(path).map(|(file, _)| file)
+}
+
+/// [`open_private_append`], and whether an existing file had to be tightened from a looser
+/// mode (so a caller that does not own the file can say so).
+pub fn open_private_append_noting(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -203,10 +229,11 @@ pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
             format!("{} is not a regular file of this user", path.display()),
         ));
     }
-    if meta.mode() & 0o077 != 0 {
+    let loose = meta.mode() & 0o077 != 0;
+    if loose {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(file)
+    Ok((file, loose))
 }
 
 impl OverrideSink for JsonlSink {
@@ -433,6 +460,28 @@ mod tests {
         );
         sink.record(&entry(Decision::Denied, "make"));
         assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_decisions_across_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overrides.jsonl");
+        std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    JsonlSink::new(&path).record(&entry(Decision::Allowed, &format!("make {i}")));
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        // the oversized file was rotated exactly once, and all eight decisions landed
+        let old = std::fs::metadata(dir.path().join("overrides.jsonl.1")).unwrap();
+        assert_eq!(old.len(), MAX_LOG_BYTES + 1);
+        assert_eq!(read(&path).unwrap().0.len(), 8);
     }
 
     #[test]
