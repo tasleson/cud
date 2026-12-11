@@ -754,6 +754,7 @@ Keys:
 | Up / Down at the first / last line | earlier / later prompts |
 | Tab | complete a slash command |
 | PageUp / PageDown, mouse wheel | scroll; scrolling back keeps the view in place |
+| mouse drag | select transcript text and copy it to the clipboard on release (OSC 52, plus wl-copy, xclip or xsel when available); Shift+drag uses the terminal's own selection |
 | Ctrl-T | show or hide thinking |
 | Ctrl-O | expand or collapse tool results |
 | Ctrl-C | cancel the running turn; on an empty prompt, quit |

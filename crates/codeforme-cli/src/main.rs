@@ -3,6 +3,7 @@
 mod agent_sandbox;
 mod auto;
 mod chat;
+mod clipboard;
 mod config;
 mod eval_cmd;
 #[cfg(feature = "test-support")]

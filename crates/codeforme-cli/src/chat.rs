@@ -554,6 +554,13 @@ impl Chat {
                 }
                 Err(why) => app.push_notice(NoticeLevel::Info, why),
             },
+            Effect::CopyToClipboard(text) => {
+                crate::clipboard::copy(&text);
+                app.push_notice(
+                    NoticeLevel::Info,
+                    format!("copied {} characters", text.chars().count()),
+                );
+            }
             Effect::SetModel(m) => self.switch(app, None, Some(m), None),
             Effect::SetEffort(e) => self.switch(app, None, None, Some(e)),
             Effect::SetProvider(p) => self.switch(app, Some(p), None, None),
