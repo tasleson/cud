@@ -12,16 +12,21 @@ pub const ESTIMATE_NOTE: &str = "~ = estimated (about 4 characters per token): a
 /// Explains the `~` marker when only today's total carries it.
 pub const TODAY_ESTIMATE_NOTE: &str = "~ = today's total includes estimated records from earlier requests (about 4 characters per token)";
 
+/// Explains the `~` on cache read and hit when the server reported no cached tokens.
+pub const CACHE_ESTIMATE_NOTE: &str = "~ cache = estimated from the prompt prefix shared with a recent request; the server reported no cached tokens";
+
 /// Two-line summary of one run, plus today's total when known.
 pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
     let u = &run.usage;
+    let (read, hit) = match u.approx_cache_hit_pct() {
+        Some(pct) => (count_est(u.cache_read_est, true), format!("~{pct:.1}%")),
+        None => (count(u.cache_read), format!("{:.1}%", u.cache_hit_pct())),
+    };
     let mut s = format!(
-        "tokens: input {} | cache write {} | cache read {} | output {} | cache hit {:.1}%\n",
+        "tokens: input {} | cache write {} | cache read {read} | output {} | cache hit {hit}\n",
         count_est(u.input, u.estimated),
         count(u.cache_write()),
-        count(u.cache_read),
         count_est(u.output, u.estimated),
-        u.cache_hit_pct()
     );
     if run.requests > 0 && run.unpriced_requests >= run.requests {
         s.push_str(UNKNOWN_COST_HINT);
@@ -44,6 +49,9 @@ pub fn run_summary(run: &ModelTotals, today: Option<&Totals>) -> String {
         let label = today_label(t);
         today_marked = label.starts_with('~');
         let _ = write!(s, " | today: {label}");
+    }
+    if u.approx_cache_hit_pct().is_some() {
+        let _ = write!(s, "\n{CACHE_ESTIMATE_NOTE}");
     }
     if run.usage.estimated {
         let _ = write!(s, "\n{ESTIMATE_NOTE}");
@@ -149,6 +157,21 @@ mod tests {
         };
         let s = run_summary(&unknown, None);
         assert!(s.contains("cost: unknown (add pricing to config)"), "{s}");
+
+        let guessed = ModelTotals {
+            usage: TokenUsage {
+                input: 1000,
+                cache_read_est: 800,
+                ..Default::default()
+            },
+            ..known
+        };
+        let s = run_summary(&guessed, None);
+        assert!(
+            s.contains("cache read ~800") && s.contains("cache hit ~80.0%"),
+            "{s}"
+        );
+        assert!(s.contains(CACHE_ESTIMATE_NOTE), "{s}");
 
         let est = TokenUsage {
             input: 7,

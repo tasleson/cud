@@ -212,16 +212,19 @@ impl Status {
         format!("{}/{} | {}", self.provider, self.model, self.effort)
     }
 
-    /// `in 100 | cw 0 | cr 900 | out 5 | hit 90.0%`
+    /// `in 100 | cw 0 | cr 900 | out 5 | hit 90.0%`; `cr ~900 | hit ~90.0%` when the
+    /// server reported no cache reads and a prefix-reuse estimate exists.
     pub fn tokens_text(&self) -> String {
         let u = &self.run.usage;
+        let (cr, hit) = match u.approx_cache_hit_pct() {
+            Some(pct) => (count_est(u.cache_read_est, true), format!("~{pct:.1}%")),
+            None => (count(u.cache_read), format!("{:.1}%", u.cache_hit_pct())),
+        };
         format!(
-            "in {} | cw {} | cr {} | out {} | hit {:.1}%",
+            "in {} | cw {} | cr {cr} | out {} | hit {hit}",
             count_est(u.input, u.estimated),
             count(u.cache_write()),
-            count(u.cache_read),
             count_est(u.output, u.estimated),
-            u.cache_hit_pct()
         )
     }
 
@@ -410,6 +413,33 @@ mod tests {
         assert_eq!(s.today_text().as_deref(), Some("$0.0000"));
         assert_eq!(s.context_text(), None);
         assert_eq!(s.budget_text(), None);
+    }
+
+    #[test]
+    fn tokens_text_marks_estimated_cache_reads() {
+        let mut s = status(OPUS, None);
+        let u = TokenUsage {
+            cache_read_est: 800,
+            ..usage(1000, 0, 0, 5)
+        };
+        let r = record(OPUS, u, &s);
+        s.record(&r);
+        assert_eq!(
+            s.tokens_text(),
+            "in 1,000 | cw 0 | cr ~800 | out 5 | hit ~80.0%"
+        );
+        // exact cache data wins over an estimate
+        let mut s = status(OPUS, None);
+        let u = TokenUsage {
+            cache_read_est: 800,
+            ..usage(100, 0, 900, 5)
+        };
+        let r = record(OPUS, u, &s);
+        s.record(&r);
+        assert_eq!(
+            s.tokens_text(),
+            "in 100 | cw 0 | cr 900 | out 5 | hit 90.0%"
+        );
     }
 
     #[test]

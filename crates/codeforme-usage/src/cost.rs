@@ -86,10 +86,21 @@ pub struct TokenUsage {
     /// records lack the field, which means `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub estimated: bool,
+    /// Prompt tokens the server probably served from its own prefix cache, estimated by
+    /// codeforme. Servers such as LM Studio reuse a shared prompt prefix but do not
+    /// report it, so the provider guesses from the bytes shared with a recent prompt.
+    /// Already counted inside `input`, and never priced differently: cost is unaffected.
+    /// Zero when the server reported cache data or nothing was estimated.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_read_est: u64,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl TokenUsage {
@@ -112,6 +123,15 @@ impl TokenUsage {
         }
     }
 
+    /// Estimated cache hit percentage, only when the server reported no cache reads
+    /// (exact data always wins) and an estimate exists.
+    pub fn approx_cache_hit_pct(&self) -> Option<f64> {
+        if self.cache_read != 0 || self.cache_read_est == 0 {
+            return None;
+        }
+        Some(self.cache_read_est as f64 * 100.0 / self.total_input().max(1) as f64)
+    }
+
     /// Merge a cumulative snapshot into this one by taking the per-field max.
     ///
     /// Streaming APIs report usage in several events, each cumulative for the
@@ -127,6 +147,7 @@ impl TokenUsage {
             self.cache_write_1h = other.cache_write_1h;
         }
         self.cache_read = self.cache_read.max(other.cache_read);
+        self.cache_read_est = self.cache_read_est.max(other.cache_read_est);
         self.output = self.output.max(other.output);
         self.estimated = self.estimated || other.estimated;
     }
@@ -138,6 +159,7 @@ impl AddAssign for TokenUsage {
         self.cache_write_5m = self.cache_write_5m.saturating_add(rhs.cache_write_5m);
         self.cache_write_1h = self.cache_write_1h.saturating_add(rhs.cache_write_1h);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
+        self.cache_read_est = self.cache_read_est.saturating_add(rhs.cache_read_est);
         self.output = self.output.saturating_add(rhs.output);
         self.estimated = self.estimated || rhs.estimated;
     }
@@ -176,6 +198,51 @@ mod tests {
         };
         assert!((u.cache_hit_pct() - 90.0).abs() < 1e-9);
         assert_eq!(TokenUsage::default().cache_hit_pct(), 0.0);
+    }
+
+    #[test]
+    fn approx_cache_hit_pct_only_without_exact_data() {
+        let u = |input, cache_read, cache_read_est| TokenUsage {
+            input,
+            cache_read,
+            cache_read_est,
+            ..Default::default()
+        };
+        for (usage, want) in [
+            (u(1000, 0, 800), Some(80.0)),
+            (u(1000, 0, 0), None),
+            (u(10, 90, 50), None),
+            (TokenUsage::default(), None),
+        ] {
+            assert_eq!(usage.approx_cache_hit_pct(), want, "{usage:?}");
+        }
+    }
+
+    #[test]
+    fn cache_read_est_serde_and_sums() {
+        let old: TokenUsage = serde_json::from_str(r#"{"input":1,"output":2}"#).unwrap();
+        assert_eq!(old.cache_read_est, 0);
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("cache_read_est")
+        );
+        let a = TokenUsage {
+            input: 10,
+            cache_read_est: 4,
+            ..Default::default()
+        };
+        let back: TokenUsage = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        let mut sum = a;
+        sum += a;
+        assert_eq!(sum.cache_read_est, 8);
+        let mut m = a;
+        m.merge_max(&TokenUsage {
+            cache_read_est: 9,
+            ..Default::default()
+        });
+        assert_eq!(m.cache_read_est, 9);
     }
 
     #[test]

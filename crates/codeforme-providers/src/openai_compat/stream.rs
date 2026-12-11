@@ -22,17 +22,38 @@ pub struct OpenAiDecoder {
     finish: Option<String>,
     usage: Option<TokenUsage>,
     flushed: bool,
+    /// Share of the prompt's bytes seen in a recent request, used to estimate cache reads
+    /// when the server does not report them.
+    prefix_ratio: f64,
 }
 
-fn usage_of(u: &Value) -> TokenUsage {
+impl OpenAiDecoder {
+    pub fn with_prefix_ratio(prefix_ratio: f64) -> Self {
+        OpenAiDecoder {
+            prefix_ratio: prefix_ratio.clamp(0.0, 1.0),
+            ..Default::default()
+        }
+    }
+}
+
+fn usage_of(u: &Value, prefix_ratio: f64) -> TokenUsage {
     let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
     let prompt = get("/prompt_tokens");
+    let reported = u.pointer("/prompt_tokens_details/cached_tokens").is_some();
     let cached = get("/prompt_tokens_details/cached_tokens").min(prompt);
+    // Only an absent field is estimated; a reported 0 is trusted. The estimate stays
+    // inside `input`.
+    let cache_read_est = if reported {
+        0
+    } else {
+        ((prompt as f64 * prefix_ratio).round() as u64).min(prompt)
+    };
     TokenUsage {
         // OpenAI's prompt_tokens includes cached tokens; ours is the uncached remainder.
         input: prompt - cached,
         cache_read: cached,
         output: get("/completion_tokens"),
+        cache_read_est,
         ..Default::default()
     }
 }
@@ -99,7 +120,7 @@ impl Decoder for OpenAiDecoder {
         }
         let mut out = Vec::new();
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some(usage_of(u));
+            self.usage = Some(usage_of(u, self.prefix_ratio));
         }
         let Some(choice) = v.pointer("/choices/0") else {
             return Ok(out);
@@ -214,6 +235,33 @@ data: {"choices":[{"delta":{},"finish_reason":"length"}]}
             let u = done.usage;
             assert_eq!((u.input, u.cache_read, u.output), (400, 600, 30));
         }
+    }
+
+    #[test]
+    fn cache_read_estimate_only_when_server_omits_cached_tokens() {
+        let usage = |details: &str| {
+            serde_json::from_str::<Value>(&format!(
+                r#"{{"prompt_tokens":1000,"completion_tokens":5{details}}}"#
+            ))
+            .unwrap()
+        };
+        // (usage details, expected (input, cache_read, cache_read_est))
+        for (details, want) in [
+            ("", (1000, 0, 800)),
+            (r#","prompt_tokens_details":{}"#, (1000, 0, 800)),
+            (
+                r#","prompt_tokens_details":{"cached_tokens":0}"#,
+                (1000, 0, 0),
+            ),
+            (
+                r#","prompt_tokens_details":{"cached_tokens":600}"#,
+                (400, 600, 0),
+            ),
+        ] {
+            let u = usage_of(&usage(details), 0.8);
+            assert_eq!((u.input, u.cache_read, u.cache_read_est), want, "{details}");
+        }
+        assert_eq!(usage_of(&usage(""), 3.0).cache_read_est, 1000);
     }
 
     #[test]

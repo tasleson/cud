@@ -11,7 +11,9 @@ use codeforme_core::{
     ChatRequest, ContentBlock, EventStream, Message, Provider, ProviderError, Role,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub use stream::OpenAiDecoder;
@@ -21,6 +23,8 @@ pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 pub const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 pub const DEFAULT_MAX_TOKENS_PARAM: &str = "max_tokens";
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
+/// Recent prompts remembered per model to estimate server-side prefix reuse.
+const RECENT_PROMPTS: usize = 8;
 const TOOL_ERROR_PREFIX: &str = "ERROR: ";
 
 #[derive(Clone)]
@@ -79,6 +83,54 @@ pub struct OpenAiCompatProvider {
     client: reqwest::Client,
     config: OpenAiCompatConfig,
     authorization: Option<reqwest::header::HeaderValue>,
+    recent: Mutex<PromptRing>,
+}
+
+/// Recent prompts, newest last, each tagged with its model. Servers that keep a prompt
+/// prefix cache (LM Studio, llama.cpp) reuse it without reporting cached tokens, so the
+/// bytes a new prompt shares with a recent one give an approximate hit ratio.
+#[derive(Debug, Default)]
+struct PromptRing {
+    prompts: VecDeque<(String, String)>,
+}
+
+impl PromptRing {
+    /// Fraction of `prompt` shared (as a byte prefix) with the best recent prompt for
+    /// `model`. Bytes, not tokens: a server still reprocesses at least the last token, so
+    /// this slightly overstates reuse.
+    fn shared_ratio(&self, model: &str, prompt: &str) -> f64 {
+        let shared = self
+            .prompts
+            .iter()
+            .filter(|(m, _)| m == model)
+            .map(|(_, p)| common_prefix_len(p.as_bytes(), prompt.as_bytes()))
+            .max()
+            .unwrap_or(0);
+        match prompt.len() {
+            0 => 0.0,
+            total => shared as f64 / total as f64,
+        }
+    }
+
+    /// Remember a prompt the server accepted. An identical prompt is replaced, not duplicated.
+    fn remember(&mut self, model: &str, prompt: String) {
+        self.prompts.retain(|(m, p)| !(m == model && *p == prompt));
+        self.prompts.push_back((model.to_string(), prompt));
+        while self.prompts.len() > RECENT_PROMPTS {
+            self.prompts.pop_front();
+        }
+    }
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// What the server's chat template sees, in order: tools (most templates render them
+/// into the system area), then the messages as sent.
+fn prompt_bytes(body: &Value) -> String {
+    let part = |k: &str| body.get(k).map(Value::to_string).unwrap_or_default();
+    format!("{}\n{}", part("tools"), part("messages"))
 }
 
 impl fmt::Debug for OpenAiCompatProvider {
@@ -98,6 +150,7 @@ impl OpenAiCompatProvider {
             client: build_client(READ_TIMEOUT)?,
             config,
             authorization,
+            recent: Mutex::default(),
         })
     }
 
@@ -243,6 +296,9 @@ impl Provider for OpenAiCompatProvider {
 
     async fn stream(&self, request: ChatRequest) -> Result<EventStream, ProviderError> {
         let body = build_request_body(&request, &self.config);
+        let prompt = prompt_bytes(&body);
+        let ring = || self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let ratio = ring().shared_ratio(&request.model, &prompt);
         let url = self.url();
         let resp = send_with_retry(&self.config.retry, || {
             let mut rb = self.client.post(&url).json(&body);
@@ -252,7 +308,12 @@ impl Provider for OpenAiCompatProvider {
             rb
         })
         .await?;
-        Ok(decode_response(resp, OpenAiDecoder::default()))
+        // Only once the server accepted it: a rejected prompt was never cached there.
+        ring().remember(&request.model, prompt);
+        Ok(decode_response(
+            resp,
+            OpenAiDecoder::with_prefix_ratio(ratio),
+        ))
     }
 }
 
@@ -480,6 +541,40 @@ mod tests {
             serde_json::to_string(&before).unwrap(),
             serde_json::to_string(&after[..4]).unwrap()
         );
+    }
+
+    #[test]
+    fn prompt_ring_prefix_ratio() {
+        let mut ring = PromptRing::default();
+        // (model, prompt, expected ratio against what was pushed before)
+        for (model, prompt, want) in [
+            ("m", "0123456789", 0.0),           // no history
+            ("m", "0123456789", 1.0),           // identical
+            ("m", "0123456789abcdefghij", 0.5), // extended at the end
+            ("m", "X123456789abcdefghij", 0.0), // first byte changed
+            ("other", "0123456789", 0.0),       // different model never matches
+        ] {
+            let got = ring.shared_ratio(model, prompt);
+            ring.remember(model, prompt.to_string());
+            assert!((got - want).abs() < 1e-9, "{model} {prompt}: {got}");
+        }
+    }
+
+    #[test]
+    fn prompt_ring_evicts_oldest() {
+        let mut ring = PromptRing::default();
+        ring.remember("m", "first-prompt".into());
+        for i in 0..RECENT_PROMPTS {
+            ring.remember("m", format!("{i}-filler"));
+        }
+        assert_eq!(ring.prompts.len(), RECENT_PROMPTS);
+        assert_eq!(ring.shared_ratio("m", "first-prompt"), 0.0);
+    }
+
+    #[test]
+    fn prompt_bytes_put_tools_before_messages() {
+        let body = json!({"messages": [1], "tools": [2]});
+        assert_eq!(prompt_bytes(&body), "[2]\n[1]");
     }
 
     #[test]
