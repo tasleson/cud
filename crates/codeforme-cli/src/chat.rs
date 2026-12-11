@@ -555,11 +555,18 @@ impl Chat {
                 Err(why) => app.push_notice(NoticeLevel::Info, why),
             },
             Effect::CopyToClipboard(text) => {
-                crate::clipboard::copy(&text);
-                app.push_notice(
-                    NoticeLevel::Info,
-                    format!("copied {} characters", text.chars().count()),
-                );
+                if crate::clipboard::copy(&text) {
+                    app.push_notice(
+                        NoticeLevel::Info,
+                        format!("sent {} characters to the clipboard", text.chars().count()),
+                    );
+                } else {
+                    app.push_notice(
+                        NoticeLevel::Warning,
+                        "the selection is too large for the terminal clipboard (OSC 52); \
+                         only a native clipboard tool, if any, got it",
+                    );
+                }
             }
             Effect::SetModel(m) => self.switch(app, None, Some(m), None),
             Effect::SetEffort(e) => self.switch(app, None, None, Some(e)),

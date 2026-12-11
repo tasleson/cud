@@ -31,59 +31,85 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// The escape sequence that sets the clipboard to `text`. Under tmux it is wrapped in a DCS
-/// passthrough (with the escapes inside doubled) so that tmux hands it on to the terminal.
-fn osc52(text: &str, in_tmux: bool) -> String {
-    let osc = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
-    if in_tmux {
+/// The most base64 text sent in one OSC 52 sequence; terminals (xterm's limit is about
+/// this) drop or truncate larger ones.
+pub const OSC52_MAX_BYTES: usize = 100_000;
+
+/// The escape sequence that sets the clipboard to `text`, or `None` when it is too large
+/// for terminals to accept. Under tmux it is wrapped in a DCS passthrough (with the escapes
+/// inside doubled) so that tmux hands it on to the terminal.
+fn osc52(text: &str, in_tmux: bool) -> Option<String> {
+    let encoded = base64_encode(text.as_bytes());
+    if encoded.len() > OSC52_MAX_BYTES {
+        return None;
+    }
+    let osc = format!("\x1b]52;c;{encoded}\x07");
+    Some(if in_tmux {
         format!("\x1bPtmux;{}\x1b\\", osc.replace('\x1b', "\x1b\x1b"))
     } else {
         osc
-    }
+    })
 }
 
-/// Native clipboard programs to try, in order, as (program, arguments), for the session
-/// kind described by the two environment checks.
-fn native_commands(wayland: bool, x11: bool) -> Vec<(&'static str, &'static [&'static str])> {
-    let mut cmds: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+type NativeCommand = (&'static str, &'static [&'static str]);
+
+const TMUX_COMMAND: NativeCommand = ("tmux", &["load-buffer", "-w", "-"]);
+
+/// Native clipboard programs, as (program, arguments), for the session kind described by
+/// the environment checks. Inside tmux its buffer is loaded too (`-w` also sets the
+/// clipboard through the outer terminal). Of the display tools, the first that works is
+/// enough: Wayland's first, then X11's, which also serve XWayland.
+fn native_commands(tmux: bool, wayland: bool, x11: bool) -> Vec<NativeCommand> {
+    let mut cmds: Vec<NativeCommand> = Vec::new();
+    if tmux {
+        cmds.push(TMUX_COMMAND);
+    }
     if wayland {
         cmds.push(("wl-copy", &[]));
-    } else if x11 {
+    }
+    if x11 {
         cmds.push(("xclip", &["-selection", "clipboard"]));
         cmds.push(("xsel", &["--clipboard", "--input"]));
     }
     cmds
 }
 
-/// Put `text` on the clipboard. Returns once the escape sequence is written; the native
-/// tool runs on a detached thread so that the UI never waits for it.
-pub fn copy(text: &str) {
-    let mut out = std::io::stdout().lock();
+/// Put `text` on the clipboard, best effort. Returns `false` when it is too large for an
+/// OSC 52 sequence (the native tools are still tried). The escape sequence is written
+/// before this returns; the native tools run on a detached thread so that the UI never
+/// waits for them.
+///
+/// Under tmux, OSC 52 only gets through with `set -g set-clipboard on` and
+/// `set -g allow-passthrough on` (tmux 3.3+).
+pub fn copy(text: &str) -> bool {
     let in_tmux = std::env::var_os("TMUX").is_some();
-    if let Err(e) = out
-        .write_all(osc52(text, in_tmux).as_bytes())
-        .and_then(|()| out.flush())
-    {
-        tracing::warn!("cannot write the clipboard escape sequence: {e}");
+    let sequence = osc52(text, in_tmux);
+    if let Some(seq) = &sequence {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = out.write_all(seq.as_bytes()).and_then(|()| out.flush()) {
+            tracing::warn!("cannot write the clipboard escape sequence: {e}");
+        }
     }
-    drop(out);
     let cmds = native_commands(
+        in_tmux,
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         std::env::var_os("DISPLAY").is_some(),
     );
-    if cmds.is_empty() {
-        return;
-    }
-    let text = text.to_string();
-    std::thread::spawn(move || {
-        for (program, args) in cmds {
-            match pipe_to(program, args, &text) {
-                Ok(()) => return,
-                // a confined agent may not see the display server: OSC 52 is the main path
-                Err(e) => tracing::debug!("native clipboard via {program} failed: {e}"),
+    if !cmds.is_empty() {
+        let text = text.to_string();
+        std::thread::spawn(move || {
+            for cmd @ (program, args) in cmds {
+                match pipe_to(program, args, &text) {
+                    // tmux's buffer is in addition to the display tools
+                    Ok(()) if cmd != TMUX_COMMAND => return,
+                    Ok(()) => {}
+                    // a confined agent may not see the display server: OSC 52 is the main path
+                    Err(e) => tracing::debug!("native clipboard via {program} failed: {e}"),
+                }
             }
-        }
-    });
+        });
+    }
+    sequence.is_some()
 }
 
 fn pipe_to(program: &str, args: &[&str], text: &str) -> std::io::Result<()> {
@@ -93,10 +119,14 @@ fn pipe_to(program: &str, args: &[&str], text: &str) -> std::io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
-    }
-    let status = child.wait()?;
+    // close stdin and reap the child even when writing failed, then report the first error
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()),
+        None => Ok(()),
+    };
+    let status = child.wait();
+    written?;
+    let status = status?;
     if status.success() {
         Ok(())
     } else {
@@ -128,15 +158,28 @@ mod tests {
 
     #[test]
     fn osc52_is_wrapped_for_tmux() {
-        assert_eq!(osc52("foo", false), "\x1b]52;c;Zm9v\x07");
-        assert_eq!(osc52("foo", true), "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x07\x1b\\");
+        assert_eq!(osc52("foo", false).unwrap(), "\x1b]52;c;Zm9v\x07");
+        assert_eq!(
+            osc52("foo", true).unwrap(),
+            "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x07\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc52_refuses_text_too_large_for_terminals() {
+        let fits = "a".repeat(OSC52_MAX_BYTES / 4 * 3);
+        assert!(osc52(&fits, false).is_some());
+        assert!(osc52(&format!("{fits}abc"), false).is_none());
     }
 
     #[test]
     fn native_tools_follow_the_session_kind() {
-        let names = |w, x| -> Vec<&str> { native_commands(w, x).iter().map(|c| c.0).collect() };
-        assert_eq!(names(true, true), ["wl-copy"]);
-        assert_eq!(names(false, true), ["xclip", "xsel"]);
-        assert!(names(false, false).is_empty());
+        let names =
+            |t, w, x| -> Vec<&str> { native_commands(t, w, x).iter().map(|c| c.0).collect() };
+        assert_eq!(names(false, true, true), ["wl-copy", "xclip", "xsel"]);
+        assert_eq!(names(false, true, false), ["wl-copy"]);
+        assert_eq!(names(false, false, true), ["xclip", "xsel"]);
+        assert_eq!(names(true, false, true), ["tmux", "xclip", "xsel"]);
+        assert!(names(false, false, false).is_empty());
     }
 }
