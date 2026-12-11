@@ -86,6 +86,22 @@ pub fn slice_cols(text: &str, from: usize, to: usize) -> String {
     out
 }
 
+/// `[from, to)` grown to the edges of the characters it touches, so that a highlight
+/// covers exactly what [`slice_cols`] copies.
+pub fn widen_to_chars(text: &str, from: usize, to: usize) -> (usize, usize) {
+    let (mut lo, mut hi) = (from, to);
+    let mut col = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if col < to && col + w.max(1) > from {
+            lo = lo.min(col);
+            hi = hi.max(col + w);
+        }
+        col += w;
+    }
+    (lo, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +163,19 @@ mod tests {
         ];
         for (text, from, to, want) in cases {
             assert_eq!(slice_cols(text, from, to), want, "{text} {from}..{to}");
+        }
+    }
+
+    #[test]
+    fn widen_to_chars_covers_cut_wide_characters() {
+        let cases = [
+            ("a世界b", 2, 3, (1, 3)),
+            ("a世界b", 2, 4, (1, 5)),
+            ("a世界b", 0, 1, (0, 1)),
+            ("a世界b", 3, 6, (3, 6)),
+        ];
+        for (text, from, to, want) in cases {
+            assert_eq!(widen_to_chars(text, from, to), want, "{text} {from}..{to}");
         }
     }
 

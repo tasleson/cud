@@ -7,6 +7,7 @@ use crate::app::{
 };
 use crate::context_view::ContextLine;
 use crate::markdown::{self, STYLE_DIM, hard_split, wrap_plain};
+use crate::selection::widen_to_chars;
 use crate::status::Level;
 use codeforme_usage::duration_label;
 use ratatui::Frame;
@@ -581,14 +582,15 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
         top: shown.top,
     });
     let (top, max_top) = (shown.top, shown.total.saturating_sub(height));
-    let widths: Vec<usize> = shown.lines.iter().map(|l| line_text(l).width()).collect();
+    let texts: Vec<String> = shown.lines.iter().map(line_text).collect();
     frame.render_widget(Paragraph::new(shown.lines), area);
     if let Some(sel) = &app.selection {
         let buf = frame.buffer_mut();
-        for (i, width) in widths.into_iter().enumerate() {
-            let Some((from, to)) = sel.cols_on(top + i, width) else {
+        for (i, text) in texts.iter().enumerate() {
+            let Some((from, to)) = sel.cols_on(top + i, text.width()) else {
                 continue;
             };
+            let (from, to) = widen_to_chars(text, from, to);
             for col in from..to.min(usize::from(area.width)) {
                 let x = area.x + u16::try_from(col).unwrap_or(0);
                 let y = area.y + u16::try_from(i).unwrap_or(0);
@@ -1564,6 +1566,33 @@ mod tests {
         for (x, on) in reversed.into_iter().enumerate() {
             assert_eq!(on, (2..=4).contains(&x) && x < text_w, "column {x}");
         }
+    }
+
+    #[test]
+    fn highlight_covers_whole_wide_characters() {
+        let mut app = app();
+        app.entries
+            .push(Entry::Assistant("\u{4f60}\u{597d}\u{4e16}\u{754c}".into()));
+        draw_app(&app);
+        let v = app.view.get();
+        let lines = transcript_text(&app, v.area.width, 0, 10);
+        let row = lines.iter().position(|l| l.contains('\u{597d}')).unwrap();
+        let col0 =
+            u16::try_from(lines[row].chars().take_while(|c| *c != '\u{4f60}').count()).unwrap();
+        let y = v.area.y + u16::try_from(row - v.top).unwrap();
+        // from the right half of the first character to the left half of the second
+        app.update(mouse(MouseEventKind::Down(LEFT), col0 + 1, y));
+        app.update(mouse(MouseEventKind::Drag(LEFT), col0 + 2, y));
+        let buf = draw_app(&app);
+        // the backend only keeps the lead cell of a wide character (the terminal draws the
+        // continuation with it)
+        for dx in [0, 2] {
+            assert!(
+                buf[(col0 + dx, y)].modifier.contains(Modifier::REVERSED),
+                "cell {dx}"
+            );
+        }
+        assert!(!buf[(col0 + 4, y)].modifier.contains(Modifier::REVERSED));
     }
 
     fn transcript_text_line(app: &App, y: u16) -> Line<'static> {
