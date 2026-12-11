@@ -9,6 +9,7 @@ pub mod context_view;
 pub mod markdown;
 pub mod prompter;
 pub mod render;
+pub mod selection;
 pub mod status;
 
 pub use ratatui;

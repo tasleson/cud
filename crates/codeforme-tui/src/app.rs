@@ -6,7 +6,8 @@
 //! events. Drawing happens elsewhere, from a shared reference to this state.
 
 use crate::context_view::{ContextLine, ContextView, context_lines};
-use crate::render::RenderCache;
+use crate::render::{RenderCache, transcript_text};
+use crate::selection::{Pos, Selection};
 use crate::status::Status;
 use codeforme_core::{
     AgentEvent, ContentBlock, FinishReason, INTERRUPTED_RESULT, Message, Role, UNDO_NOTE_PREFIX,
@@ -15,8 +16,9 @@ use codeforme_core::{
 use codeforme_perm::{Answer, describe};
 use codeforme_usage::count;
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 use ratatui_textarea::{TextArea, WrapMode};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -208,6 +210,7 @@ const KEYS_HELP: &str = "\
 Enter sends; Alt+Enter / Shift+Enter: newline; Esc clears the input
 Up/Down at the first/last line recall earlier prompts; Tab completes
 PageUp/PageDown, mouse wheel: scroll
+Mouse drag: select text and copy it (Shift+drag: the terminal's own selection)
 Ctrl-T: show/hide thinking; Ctrl-O: expand/collapse tool results
 Ctrl-C: cancel the turn (twice: quit); on an empty prompt: quit
 Ctrl-D: quit
@@ -411,6 +414,8 @@ pub enum Effect {
     ShowUsage,
     /// Answered with [`Event::Context`], or a notice when there is no conversation to read.
     ShowContext,
+    /// Put the text on the system clipboard.
+    CopyToClipboard(String),
     SetModel(String),
     SetEffort(String),
     SetProvider(String),
@@ -461,6 +466,10 @@ pub struct Busy {
 pub struct ViewMetrics {
     pub total_lines: usize,
     pub height: usize,
+    /// Where the transcript was drawn, and its first line shown, so that a mouse position
+    /// can be mapped to the text under it.
+    pub area: Rect,
+    pub top: usize,
 }
 
 pub struct App {
@@ -481,6 +490,8 @@ pub struct App {
     /// newest output.
     pub scroll_top: Option<usize>,
     pub view: Cell<ViewMetrics>,
+    /// The text selected with the mouse, kept until the next click or key.
+    pub selection: Option<Selection>,
     /// Rendered transcript lines, kept between frames.
     pub render_cache: RefCell<RenderCache>,
     /// How the open modal's body was last laid out, so its scrolling stays in range.
@@ -566,6 +577,7 @@ impl App {
             should_quit: false,
             scroll_top: None,
             view: Cell::new(ViewMetrics::default()),
+            selection: None,
             render_cache: RefCell::default(),
             modal_view: Cell::new(ViewMetrics::default()),
             context_cache: RefCell::new(None),
@@ -752,16 +764,12 @@ impl App {
     pub fn update_at(&mut self, event: Event, now: Instant) -> Vec<Effect> {
         self.now = now;
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
-            Event::Key(_) => Vec::new(),
-            Event::Mouse(m) => {
-                match m.kind {
-                    MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
-                    MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
-                    _ => {}
-                }
-                Vec::new()
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.selection = None;
+                self.on_key(key)
             }
+            Event::Key(_) => Vec::new(),
+            Event::Mouse(m) => self.on_mouse(m),
             Event::Paste(text) => {
                 if self.modal.is_none() {
                     self.input
@@ -769,7 +777,11 @@ impl App {
                 }
                 Vec::new()
             }
-            Event::Resize(..) => Vec::new(),
+            Event::Resize(..) => {
+                // the lines are wrapped again, so the positions mean something else
+                self.selection = None;
+                Vec::new()
+            }
             Event::Tick => {
                 if self.busy.is_some() {
                     self.spinner = (self.spinner + 1) % SPINNER_FRAMES.len();
@@ -984,6 +996,79 @@ impl App {
         let Some(top) = self.scroll_top else { return };
         let new = top.saturating_add(lines);
         self.scroll_top = (new < self.max_top()).then_some(new);
+    }
+
+    // ---- mouse -----------------------------------------------------------------------
+
+    fn on_mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
+        match m.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
+            MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
+            _ if self.modal.is_some() => {}
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = self.view.get().area;
+                let inside = m.column >= area.x
+                    && m.column < area.right()
+                    && m.row >= area.y
+                    && m.row < area.bottom();
+                self.selection = inside.then(|| Selection::new(self.content_pos(m.column, m.row)));
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
+                let area = self.view.get().area;
+                // past the edge the view follows, so the selection can grow beyond the screen
+                if m.row < area.y {
+                    self.scroll_up(1);
+                } else if m.row >= area.bottom() {
+                    self.scroll_down(1);
+                }
+                let cursor = self.content_pos(m.column, m.row);
+                if let Some(sel) = &mut self.selection {
+                    sel.cursor = cursor;
+                    sel.dragged = true;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                    let text = self.selected_text(&sel);
+                    if !text.trim().is_empty() {
+                        return vec![Effect::CopyToClipboard(text)];
+                    }
+                }
+                self.selection = None;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// The first transcript line on screen, given the current scrolling.
+    fn effective_top(&self) -> usize {
+        let max_top = self.max_top();
+        self.scroll_top.map_or(max_top, |t| t.min(max_top))
+    }
+
+    /// The transcript cell under a screen position, which is clamped into the transcript.
+    pub fn content_pos(&self, column: u16, row: u16) -> Pos {
+        let v = self.view.get();
+        let a = v.area;
+        let x = column.clamp(a.x, a.right().saturating_sub(1).max(a.x));
+        let y = row.clamp(a.y, a.bottom().saturating_sub(1).max(a.y));
+        let line = self.effective_top() + usize::from(y - a.y);
+        Pos {
+            line: line.min(v.total_lines.saturating_sub(1)),
+            col: usize::from(x - a.x),
+        }
+    }
+
+    fn selected_text(&self, sel: &Selection) -> String {
+        let (start, end) = sel.ordered();
+        let lines = transcript_text(
+            self,
+            self.view.get().area.width,
+            start.line,
+            end.line - start.line + 1,
+        );
+        sel.text(start.line, &lines)
     }
 
     // ---- keys ------------------------------------------------------------------------
@@ -1859,6 +1944,7 @@ mod tests {
         app.view.set(ViewMetrics {
             total_lines: 100,
             height: 20,
+            ..Default::default()
         });
         assert_eq!(app.scroll_top, None, "follows the bottom by default");
         app.update(key(KeyCode::PageUp));
@@ -2336,6 +2422,7 @@ mod tests {
         app.modal_view.set(ViewMetrics {
             total_lines: 100,
             height: 10,
+            ..Default::default()
         });
         app.update(key(KeyCode::Down));
         app.update(key(KeyCode::PageDown));

@@ -368,6 +368,21 @@ fn visible(app: &App, width: u16, top: Option<usize>, height: usize) -> Visible 
     Visible { total, top, lines }
 }
 
+fn line_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// The plain text of `count` transcript lines at `width` columns from line `from`.
+pub fn transcript_text(app: &App, width: u16, from: usize, count: usize) -> Vec<String> {
+    let v = visible(app, width, Some(from), count);
+    v.lines
+        .iter()
+        .skip(from.saturating_sub(v.top))
+        .take(count)
+        .map(line_text)
+        .collect()
+}
+
 /// The whole transcript as wrapped lines.
 pub fn transcript_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     visible(app, width, Some(0), usize::MAX).lines
@@ -562,9 +577,25 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
     app.view.set(ViewMetrics {
         total_lines: shown.total,
         height,
+        area,
+        top: shown.top,
     });
     let (top, max_top) = (shown.top, shown.total.saturating_sub(height));
+    let widths: Vec<usize> = shown.lines.iter().map(|l| line_text(l).width()).collect();
     frame.render_widget(Paragraph::new(shown.lines), area);
+    if let Some(sel) = &app.selection {
+        let buf = frame.buffer_mut();
+        for (i, width) in widths.into_iter().enumerate() {
+            let Some((from, to)) = sel.cols_on(top + i, width) else {
+                continue;
+            };
+            for col in from..to.min(usize::from(area.width)) {
+                let x = area.x + u16::try_from(col).unwrap_or(0);
+                let y = area.y + u16::try_from(i).unwrap_or(0);
+                buf[(x, y)].modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
     if top < max_top && area.height > 0 {
         let hint = format!(" {} more lines below (PageDown) ", max_top - top);
         let w = u16::try_from(hint.width())
@@ -725,6 +756,7 @@ fn draw_modal(
     view.set(ViewMetrics {
         total_lines: body.len(),
         height: rows,
+        ..Default::default()
     });
     let (top, shown) = modal_window(body.len(), rows, scroll);
     let hidden = body.len() - (top + shown);
@@ -745,7 +777,7 @@ fn plural(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Event, Modal};
+    use crate::app::{Effect, Entry, Event, Modal};
     use crate::context_view::ContextView;
     use crate::status::Status;
     use codeforme_core::{AgentEvent, FinishReason};
@@ -753,7 +785,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -1389,5 +1423,152 @@ mod tests {
         let s = screen(&app);
         assert!(s.contains("\\x1b[31mred\\x07 bell"), "{s}");
         assert!(!s.contains('\u{1b}'));
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    const LEFT: MouseButton = MouseButton::Left;
+
+    /// Press at `from`, drag to `to`, release; the effects of the release.
+    fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) -> Vec<Effect> {
+        app.update(mouse(MouseEventKind::Down(LEFT), from.0, from.1));
+        app.update(mouse(MouseEventKind::Drag(LEFT), to.0, to.1));
+        app.update(mouse(MouseEventKind::Up(LEFT), to.0, to.1))
+    }
+
+    fn copied(effects: &[Effect]) -> Option<&str> {
+        match effects {
+            [Effect::CopyToClipboard(t)] => Some(t),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn screen_positions_map_to_content_lines() {
+        let mut app = conversation();
+        for i in 0..60 {
+            app.entries.push(Entry::Assistant(format!("line {i}")));
+        }
+        draw_app(&app);
+        let v = app.view.get();
+        assert!(v.area.width > 0 && v.area.height > 0);
+        // (column, row offset into the area) -> expected (line offset, col)
+        for (x, dy) in [(0, 0), (5, 1), (79, 2)] {
+            let p = app.content_pos(v.area.x + x, v.area.y + dy);
+            assert_eq!((p.line, p.col), (v.top + usize::from(dy), usize::from(x)));
+        }
+        // outside the area clamps to its edge
+        let p = app.content_pos(500, 0);
+        assert_eq!((p.line, p.col), (v.top, usize::from(v.area.width) - 1));
+        // scrolled back: the same row is an earlier line
+        app.scroll_top = Some(v.top - 1);
+        assert_eq!(app.content_pos(0, v.area.y).line, v.top - 1);
+    }
+
+    #[test]
+    fn dragging_copies_the_selected_text() {
+        let mut app = conversation();
+        draw_app(&app);
+        let v = app.view.get();
+        let lines = transcript_text(&app, v.area.width, v.top, 3);
+        // from column 2 of the first line to column 3 (included) of the third
+        let take = |s: &str, skip, n| s.chars().skip(skip).take(n).collect::<String>();
+        let want = format!(
+            "{}\n{}\n{}",
+            take(&lines[0], 2, usize::MAX).trim_end(),
+            lines[1].trim_end(),
+            take(&lines[2], 0, 4).trim_end()
+        );
+        let (top, third) = (v.area.y, v.area.y + 2);
+        // the same drag in both directions
+        for (from, to) in [((2, top), (3, third)), ((3, third), (2, top))] {
+            let effects = drag(&mut app, from, to);
+            assert_eq!(copied(&effects), Some(want.as_str()), "{from:?} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_without_a_drag_copies_nothing() {
+        let mut app = conversation();
+        draw_app(&app);
+        let y = app.view.get().area.y;
+        app.update(mouse(MouseEventKind::Down(LEFT), 3, y));
+        assert!(app.selection.is_some());
+        let effects = app.update(mouse(MouseEventKind::Up(LEFT), 3, y));
+        assert!(effects.is_empty());
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn selection_is_ignored_under_a_modal_and_cleared_by_a_key() {
+        let mut app = conversation();
+        draw_app(&app);
+        let y = app.view.get().area.y;
+        drag(&mut app, (0, y), (5, y));
+        assert!(app.selection.is_some(), "kept after release");
+        app.update(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.selection.is_none());
+        app.update(Event::Permission(crate::app::PermissionPrompt {
+            id: 1,
+            tool: "bash".into(),
+            summary: "ls".into(),
+            preview: None,
+            always: None,
+            sandbox: None,
+        }));
+        app.update(mouse(MouseEventKind::Down(LEFT), 0, y));
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn wide_characters_are_not_split_by_the_selection() {
+        let mut app = app();
+        app.entries
+            .push(Entry::Assistant("\u{4f60}\u{597d}\u{4e16}\u{754c}".into()));
+        draw_app(&app);
+        let v = app.view.get();
+        let lines = transcript_text(&app, v.area.width, 0, 10);
+        let row = lines.iter().position(|l| l.contains('\u{597d}')).unwrap();
+        let start = lines[row].find('\u{4f60}').unwrap();
+        let col0 = u16::try_from(lines[row][..start].chars().count()).unwrap();
+        let y = v.area.y + u16::try_from(row - v.top).unwrap();
+        // column 1 is the right half of the first character, column 2 the left half of the
+        // second: the selection keeps both whole
+        let effects = drag(&mut app, (col0 + 1, y), (col0 + 2, y));
+        assert_eq!(copied(&effects), Some("\u{4f60}\u{597d}"));
+    }
+
+    #[test]
+    fn selected_cells_are_highlighted() {
+        let mut app = conversation();
+        draw_app(&app);
+        let y = app.view.get().area.y;
+        app.update(mouse(MouseEventKind::Down(LEFT), 2, y));
+        app.update(mouse(MouseEventKind::Drag(LEFT), 4, y));
+        let buf = draw_app(&app);
+        let reversed: Vec<bool> = (0..7)
+            .map(|x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        let text_w = line_text(&transcript_text_line(&app, y)).width();
+        // 2..=4 are reversed, as far as the line has text there
+        for (x, on) in reversed.into_iter().enumerate() {
+            assert_eq!(on, (2..=4).contains(&x) && x < text_w, "column {x}");
+        }
+    }
+
+    fn transcript_text_line(app: &App, y: u16) -> Line<'static> {
+        let v = app.view.get();
+        let top = v.top + usize::from(y - v.area.y);
+        Line::from(transcript_text(app, v.area.width, top, 1).remove(0))
     }
 }
