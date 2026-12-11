@@ -84,7 +84,8 @@ impl Tool for Grep {
 
     fn description(&self) -> &str {
         "Search file contents with a regular expression (Rust regex syntax) across the workspace. \
-         Respects .gitignore, skips binary files and .git. Prefer this over running grep in a shell. \
+         Runs ripgrep's engine in-process: fast, respects .gitignore, skips binary files and .git. \
+         Use this instead of rg or grep in a shell. \
          Output modes: content (path:line:text, context lines use `-`), files_with_matches, count. \
          Results are sorted by path and capped; truncation is reported."
     }
