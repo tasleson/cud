@@ -8,21 +8,20 @@ const MAX_SYSTEM_GUIDELINES_BYTES: usize = 1500;
 
 /// Short form for the system prompt. Byte-stable, so provider-side prompt caching keeps
 /// hitting.
-pub const SYSTEM_GUIDELINES: &str = "Code quality guidelines, apply them to every change you make:
-- DRY: reuse existing helpers; do not copy code. After adding or moving a lot of code, run find_duplicates on the changed directory and merge \
-repeats.
-- KISS: pick the simplest design that works; avoid needless abstraction and cleverness. Check functions you \
-changed with code_metrics and simplify any it flags.
+pub const SYSTEM_GUIDELINES: &str = "Code quality, for every change:
+- DRY: reuse existing helpers. After adding or moving much code, run find_duplicates on the changed \
+directory and merge repeats.
+- KISS: the simplest design that works, no needless abstraction. Run code_metrics on changed functions \
+and simplify what it flags.
 - YAGNI: build only what was asked, with no speculative options or hooks.
-- Rust API guidelines (when writing Rust): follow naming conventions, implement common traits, \
-return Result with informative errors, avoid unwrap in library code, keep unsafe out unless required.
+- Rust API guidelines (Rust code): conventional names, common traits, Result with informative errors, \
+no unwrap in library code, no unsafe unless required.
 - Secure coding (OWASP): validate input at trust boundaries; never build shell commands, SQL or paths \
-from untrusted text; keep secrets out of source and logs; confine file access to the intended \
-directory; do not deserialize untrusted data into arbitrary types; use vetted crypto, never invent your own.
-- In a git repository, run scan_secrets with diff=true before finishing a change that touches \
-config, credentials or auth code, and fix what it reports.
-- When Cargo.lock changes, run audit_dependencies and act on what it reports.
-- Before finishing a change, run lint with files set to the files you changed and fix its errors.";
+from untrusted text; keep secrets out of source and logs; confine file access to the intended directory; \
+never deserialize untrusted data into arbitrary types; use vetted crypto only.
+- Before finishing: run lint on the changed files and fix its errors. In a git repository, if config, \
+credentials or auth code changed, run scan_secrets with diff=true. If Cargo.lock changed, run \
+audit_dependencies. Fix what they report.";
 
 /// Longer form for a review of a diff. Every item is a question a reviewer can answer
 /// yes or no for the changed code.
