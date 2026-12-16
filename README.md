@@ -525,7 +525,7 @@ Their error messages are screened anyway, since an
 error may quote what it choked on. `tools.include` and `tools.exclude` under
 `[permissions.injection_probe]` change this per tool.
 
-The first tier is a heuristic detector, pure Rust, with no network and no cost. It looks for
+The first tier is a heuristic detector, in-process, with no network and no cost. It looks for
 phrases that override instructions ("ignore previous instructions", "you are now", "new
 instructions:", "do not tell the user"), fake turn markers and chat template tokens
 (`<|im_start|>`, `[INST]`, `<system>`, `</tool_result>`, `Human:` or `Assistant:` at the
@@ -956,7 +956,7 @@ protects the in-process tools (see "Confining the agent itself" below).
 
 ### The namespace backend
 
-An unprivileged re-implementation of what `bubblewrap` does, in Rust and with no setuid
+An unprivileged re-implementation of what `bubblewrap` does, with no setuid
 helper. cud starts a copy of its own executable with a hidden first argument (the
 helper), the helper creates new user, mount and PID namespaces (and a network namespace if
 `sandbox_network = false`), starts init as the first process of the PID namespace, and init
