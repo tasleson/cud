@@ -4,6 +4,12 @@
 problem back up, chews on it some more, and swallows again, as many times as it
 takes. That is the agent loop. It is less disgusting than it sounds.
 
+> **Warning:** cud is highly experimental. A cow has four stomachs and will
+> happily graze on anything left in the pasture, including your source code and
+> files. Use it in a repository you have committed and backed up, keep the
+> sandbox on, and don't be surprised if something you loved comes back up
+> partially digested. `cud undo` helps; your own backups help more.
+
 An agentic coding CLI in Rust with multi-provider support and exact token and
 cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
 providers, a usage ledger, in-process search, edit, diff and git tools, a
