@@ -1,6 +1,6 @@
-# cud
+<img width="400" height="400" alt="cud" src="https://github.com/user-attachments/assets/78fe8d79-0422-4f11-be45-d7a16c9877a8" />
 
-**cud** stands for **Code Until Done**. Like a cow chewing its cud, it brings the
+Like a cow chewing its cud, it brings the
 problem back up, chews on it some more, and swallows again, as many times as it
 takes. That is the agent loop. It is less disgusting than it sounds.
 
