@@ -1,0 +1,30 @@
+[package]
+name = "cud-perm"
+description = "Allow/ask/deny permission engine for cud tool calls"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cud-core.workspace = true
+cud-lint.workspace = true
+cud-usage.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+globset.workspace = true
+regex.workspace = true
+gix.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shlex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+cud-providers.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

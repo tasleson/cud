@@ -1,0 +1,24 @@
+❯ fix the greeting
+
+✻ thinking (2 lines, Ctrl-T to show)
+▸ read_file src/lib.rs ✓
+▸ edit src/lib.rs ✓
+Done
+
+I changed greeting to Howdy:
+  ┌ Allow bash? ─────────────────────────────────────────────────────────────┐
+• │bash: cargo test --workspace                                              │
+• │[a]lways would allow, for this session: `bash` commands starting with     │
+  │`cargo test`                                                              │
+fn│                                                                          │
+  │- old line                                                                │
+  │+ new line                                                                │
+  └ y yes | n no | a always | Esc deny | arrows scroll ──────────────────────┘
+
+
+┌ Enter sends | Alt+Enter newline | /help ─────────────────────────────────────┐
+│ Ask cud to work on this directory...                                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ready │ anthropic/claude-opus-5-5 | high │ ctx 4,600/1,000,000 0%
+ in 1,200 | cw 0 | cr 3,400 | out 150 | hit 73.9% │ cost $0.00848
+ budget $4.99152 left

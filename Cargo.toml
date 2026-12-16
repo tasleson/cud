@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/codeforme-lint", "crates/codeforme-lsp", "crates/codeforme-web", "crates/codeforme-usage", "crates/codeforme-perm", "crates/codeforme-core", "crates/codeforme-providers", "crates/codeforme-sandbox", "crates/codeforme-tools", "crates/codeforme-cli", "crates/codeforme-tui"]
+members = ["crates/cud-lint", "crates/cud-lsp", "crates/cud-web", "crates/cud-usage", "crates/cud-perm", "crates/cud-core", "crates/cud-providers", "crates/cud-sandbox", "crates/cud-tools", "crates/cud-cli", "crates/cud-tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,16 +9,16 @@ license = "GPL-3.0-only"
 rust-version = "1.96"
 
 [workspace.dependencies]
-codeforme-lint = { path = "crates/codeforme-lint" }
-codeforme-lsp = { path = "crates/codeforme-lsp" }
-codeforme-web = { path = "crates/codeforme-web" }
-codeforme-usage = { path = "crates/codeforme-usage" }
-codeforme-perm = { path = "crates/codeforme-perm" }
-codeforme-core = { path = "crates/codeforme-core" }
-codeforme-providers = { path = "crates/codeforme-providers" }
-codeforme-sandbox = { path = "crates/codeforme-sandbox" }
-codeforme-tools = { path = "crates/codeforme-tools" }
-codeforme-tui = { path = "crates/codeforme-tui" }
+cud-lint = { path = "crates/cud-lint" }
+cud-lsp = { path = "crates/cud-lsp" }
+cud-web = { path = "crates/cud-web" }
+cud-usage = { path = "crates/cud-usage" }
+cud-perm = { path = "crates/cud-perm" }
+cud-core = { path = "crates/cud-core" }
+cud-providers = { path = "crates/cud-providers" }
+cud-sandbox = { path = "crates/cud-sandbox" }
+cud-tools = { path = "crates/cud-tools" }
+cud-tui = { path = "crates/cud-tui" }
 
 anyhow = "1"
 async-trait = "0.1"

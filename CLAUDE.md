@@ -1,4 +1,4 @@
-# Agent instructions for codeforme
+# Agent instructions for cud
 
 ## Git
 

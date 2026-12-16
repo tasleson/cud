@@ -1,4 +1,8 @@
-# codeforme
+# cud
+
+**cud** stands for **Code Until Done**. Like a cow chewing its cud, it brings the
+problem back up, chews on it some more, and swallows again, as many times as it
+takes. That is the agent loop. It is less disgusting than it sounds.
 
 An agentic coding CLI in Rust with multi-provider support and exact token and
 cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
@@ -16,55 +20,55 @@ Licensed under GPL-3.0-only (it will link `duplihere`, which is GPL-3.0-only).
 Needs Rust 1.96 or newer (the grep and gix dependencies require it).
 
 ```
-cargo build --release      # binary: target/release/codeforme
+cargo build --release      # binary: target/release/cud
 cargo test --workspace     # offline; no API keys needed
 ```
 
 The end-to-end TUI tests run the real binary on a pseudo terminal and are ignored by
-default: `cargo test -p codeforme-cli --test tui_pty -- --ignored --skip live_one_prompt --test-threads=1`.
+default: `cargo test -p cud-cli --test tui_pty -- --ignored --skip live_one_prompt --test-threads=1`.
 The one test that needs a real server, `live_one_prompt`, fails unless
-`CODEFORME_PTY_LIVE_CONFIG` (a config file) and `CODEFORME_PTY_LIVE_ARGS` (chat flags such
+`CUD_PTY_LIVE_CONFIG` (a config file) and `CUD_PTY_LIVE_ARGS` (chat flags such
 as `--provider lm --model m`) are set; run it with `--ignored live_one_prompt`.
 They use a scripted provider (`chat --mock-script FILE`; `run` and `review` take it too, which the `review_cli` tests use) that exists only with the
-`test-support` cargo feature of `codeforme-cli`. The feature is off by default, so
+`test-support` cargo feature of `cud-cli`. The feature is off by default, so
 release builds do not have the flag; `cargo test` enables it through the package's own
 dev-dependency, so no extra flags are needed. If you build the binary yourself for those
 tests, pass `--features test-support`.
 
-Crates: `codeforme-core` (conversation model, `Provider` and `Tool` traits, agent
-loop), `codeforme-providers` (Anthropic, OpenAI-compatible, mock),
-`codeforme-usage` (token/cost ledger, pricing), `codeforme-tools` (built-in tools,
-checkpoints, conversation storage, sandbox selection), `codeforme-sandbox` (the Linux namespace
-sandbox: helper, init, mounts, and the Landlock rules), `codeforme-lint` (linter detection,
-command lines and output parsers for `lint`), `codeforme-lsp` (the language server client),
-`codeforme-web` (page fetching, address rules, pacing, extraction and cache, and the search backends),
-`codeforme-perm` (permission engine),
-`codeforme-tui` (Markdown rendering, the TUI state machine and its drawing),
-`codeforme-cli` (the `codeforme` binary).
+Crates: `cud-core` (conversation model, `Provider` and `Tool` traits, agent
+loop), `cud-providers` (Anthropic, OpenAI-compatible, mock),
+`cud-usage` (token/cost ledger, pricing), `cud-tools` (built-in tools,
+checkpoints, conversation storage, sandbox selection), `cud-sandbox` (the Linux namespace
+sandbox: helper, init, mounts, and the Landlock rules), `cud-lint` (linter detection,
+command lines and output parsers for `lint`), `cud-lsp` (the language server client),
+`cud-web` (page fetching, address rules, pacing, extraction and cache, and the search backends),
+`cud-perm` (permission engine),
+`cud-tui` (Markdown rendering, the TUI state machine and its drawing),
+`cud-cli` (the `cud` binary).
 
 ## Run
 
 ```
 export ANTHROPIC_API_KEY=...
-codeforme run -p "Summarize what src/ contains"
-codeforme run -p "..." --provider openai --model <model>
-codeforme run -p "..." --effort max --budget 0.50 --max-tokens 8000 --verbose
-codeforme run -p "..." --json        # JSON lines on stdout
-codeforme run -p "..." --yes         # approve every "ask" (hard denies still apply)
-codeforme run -p "..." --read-only   # no write tools, no shell
-codeforme run -p "..." --auto        # a classifier model decides what would ask (see Auto mode)
-codeforme run --continue -p "..."    # add to the latest session of this directory
-codeforme run --resume ID -p "..."   # add to a given session
-codeforme review                     # review the uncommitted changes (read-only turn)
-codeforme review main..HEAD --fail-on important   # a range; exit 3 on findings
-codeforme review --lint              # also let the review run the project's linters
-codeforme                            # interactive TUI (same as `codeforme chat`)
-codeforme chat [--continue | --resume ID]
-codeforme usage [--today | --all]
-codeforme permissions defaults|show  # the policy auto mode is given, built in or in force
-codeforme eval classifier|probe      # measure auto mode and the injection screen on labelled cases
-codeforme sessions [--limit N]       # recent sessions and the files they changed
-codeforme undo [--session ID] [--steps N] [--yes]
+cud run -p "Summarize what src/ contains"
+cud run -p "..." --provider openai --model <model>
+cud run -p "..." --effort max --budget 0.50 --max-tokens 8000 --verbose
+cud run -p "..." --json        # JSON lines on stdout
+cud run -p "..." --yes         # approve every "ask" (hard denies still apply)
+cud run -p "..." --read-only   # no write tools, no shell
+cud run -p "..." --auto        # a classifier model decides what would ask (see Auto mode)
+cud run --continue -p "..."    # add to the latest session of this directory
+cud run --resume ID -p "..."   # add to a given session
+cud review                     # review the uncommitted changes (read-only turn)
+cud review main..HEAD --fail-on important   # a range; exit 3 on findings
+cud review --lint              # also let the review run the project's linters
+cud                            # interactive TUI (same as `cud chat`)
+cud chat [--continue | --resume ID]
+cud usage [--today | --all]
+cud permissions defaults|show  # the policy auto mode is given, built in or in force
+cud eval classifier|probe      # measure auto mode and the injection screen on labelled cases
+cud sessions [--limit N]       # recent sessions and the files they changed
+cud undo [--session ID] [--steps N] [--yes]
 ```
 
 Text streams to stdout; tool activity and the usage summary (tokens, cache hit
@@ -73,7 +77,7 @@ ended without a normal end of turn (refusal, budget, token or iteration limit, o
 blocking too many calls in a headless run).
 `-v`/`-vv` or `RUST_LOG` enable logging.
 
-`codeforme review [RANGE]` asks the model to review a change without editing it, with
+`cud review [RANGE]` asks the model to review a change without editing it, with
 the same provider, model, effort, budget, `--json`, `--verbose` and `--yes` options
 as `run`. With no argument it reviews the uncommitted changes (staged, unstaged and
 untracked) against HEAD; `RANGE` is a git revision range such as `main..HEAD` (an
@@ -88,7 +92,7 @@ checked locally first: with no changes it prints `nothing to review: ...` and ex
 without calling the model. Otherwise the prompt lists the changed files, tells the
 model to read the diff with `git_diff` and to run `find_duplicates`, `scan_secrets`,
 `code_metrics`, `find_risky_code`, `find_todos`, `spell_check` and `lint` on them (and `audit_dependencies` only when `Cargo.lock`
-changed), and carries the review checklist from `codeforme-core`. The review is
+changed), and carries the review checklist from `cud-core`. The review is
 printed to stdout and the usual usage lines to stderr. The turn is read-only
 because the permission layer refuses it (see Permissions), not because the prompt
 asks: `edit`, `write`, `apply_patch`, `bash` and unknown tools are denied even with
@@ -137,17 +141,17 @@ and exit 143 and 129. A second signal exits at once, after killing the language 
 | `write` | Create or overwrite a file (parents created); returns a summary only. |
 | `apply_patch` | Unified diff, multi-file, with create/delete/rename. Offset search, whitespace tolerance and GNU-style fuzz; validates every hunk before writing anything. |
 | `diff` | Unified diff of two files, or a file against given text (`similar`). |
-| `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). Without a path they cover the workspace directory, which matters when it is a subdirectory of the repository. `git_diff` shows mode changes and exact renames; an edited rename appears as a delete and an add. It compares two trees (`from`, `to`), each a commit or tree-ish; it does not look for a merge base, which `codeforme review` works out itself. |
+| `git_status`, `git_diff`, `git_log`, `git_blame` | Read-only, in-process via `gix` (no `git` binary). Without a path they cover the workspace directory, which matters when it is a subdirectory of the repository. `git_diff` shows mode changes and exact renames; an edited rename appears as a delete and an add. It compares two trees (`from`, `to`), each a commit or tree-ish; it does not look for a merge base, which `cud review` works out itself. |
 | `find_duplicates` | Copy-paste detection in-process via the `duplihere` library over the same gitignore-aware walk (binary and very large files skipped). Inputs `path`, `include`/`exclude` globs (gitignore-style, relative to `path`), `min_lines` (default 6), `max_results` (default 20), `snippets` (prints code verbatim, so it may show secrets). A scan over 5000 files or 64 MiB is refused with a note to narrow the path. Lists each group with its line count and `path:start-end` locations, most removable lines first, with scanned-file and duplicate-line totals. |
-| `scan_secrets` | Hard-coded credential scan, in-process. Rules for AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI and Anthropic keys, private key headers, JWTs and `password = "..."` style assignments; entropy and placeholder checks cut false positives. Inputs `path`, `include`/`exclude`, `max_results` (default 100) and `diff` (only lines added by the uncommitted changes, including untracked files). Output is rule, `path:line` and a redacted preview: the first characters and length for known formats, only the length for `password = "..."` style findings, never the whole value. Values that read as names (`database_connection_string`) are skipped; short weak passwords on password-like keys are still reported. Besides quoted assignments (also `:=` and `=>`), whole-line unquoted `KEY=value` and `key: value` forms are matched. Hidden files such as `.env` are scanned; add `codeforme:allow-secret` to a line to accept it. Heuristic, so expect some misses and the odd false positive. |
+| `scan_secrets` | Hard-coded credential scan, in-process. Rules for AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI and Anthropic keys, private key headers, JWTs and `password = "..."` style assignments; entropy and placeholder checks cut false positives. Inputs `path`, `include`/`exclude`, `max_results` (default 100) and `diff` (only lines added by the uncommitted changes, including untracked files). Output is rule, `path:line` and a redacted preview: the first characters and length for known formats, only the length for `password = "..."` style findings, never the whole value. Values that read as names (`database_connection_string`) are skipped; short weak passwords on password-like keys are still reported. Besides quoted assignments (also `:=` and `=>`), whole-line unquoted `KEY=value` and `key: value` forms are matched. Hidden files such as `.env` are scanned; add `cud:allow-secret` to a line to accept it. Heuristic, so expect some misses and the odd false positive. |
 | `code_metrics` | Per-function complexity from tree-sitter syntax trees, in-process: cyclomatic and cognitive complexity (Sonar-style nesting increments), length in lines, maximum nesting depth and parameter count (not counting `self`/`cls`). Languages by extension: Rust, Python, JavaScript, TypeScript and TSX, Go, C, C++ (`.h` is read as C++); other files are counted as skipped. Inputs `path`, `include`/`exclude` (as for `find_duplicates`), `mode` (`exceeding`, the default, or `all`), thresholds `max_cyclomatic` (10), `max_cognitive` (15), `max_length` (60), `max_nesting` (4), `max_params` (5), a function is reported when a metric is above its threshold, and `max_results` (default 30). Output starts with a summary (files, functions, how many are over, skipped files) and lists `path:line name  cyc=.. cog=.. len=.. nest=.. params=..` worst first. Closures, lambdas and arrow functions inside a function count toward it; named functions nested in a function are listed on their own and left out of the outer one. A closure outside any function, such as a JavaScript `const f = () => ...` or a class field `handler = () => ...`, is a function named after what it is directly assigned to. Rust methods are listed as `Type::method`. Besides `if`, loops, `catch`, `switch`/`match` arms and boolean operators, Rust `let ... else`, Python comprehension `if` and `case` guards count as branches, and `goto` or a `break`/`continue` naming a label cost one cognitive point. Limitations: Rust macro bodies are token trees and are not analysed; a C function returning a function pointer may get an odd name (its innermost declarator); comprehension `for` clauses and Rust `?` are not counted. Files with syntax errors are still measured and the affected functions are flagged `[syntax error]`. A scan over 5000 files or 64 MiB is refused with a note to narrow the path. |
 | `outline` | Structure of one file (`path`) or a few (`paths`, at most 20) from its tree-sitter syntax tree, in-process. Lists functions, methods, structs, classes, enums, traits, interfaces, impls, modules, constants, type aliases and macros, indented by nesting, as `start-end signature` where the signature is the declaration up to its body, starting with its own keyword (`fn`, `def`, `struct`, `const`, `type`) where the language has one. Same languages as `code_metrics`; an unsupported file is named as such (an error when nothing could be outlined), a directory, binary or oversized file is refused. Constants and function-valued variables inside a function, and closures, are left out. `max_results` (default 500) bounds the list with a note. |
 | `find_symbol` | Where something is defined, by `name`, across the workspace, from the same definitions as `outline`; no index, only files that mention the name are parsed. `match` is `exact` (default, case-sensitive) or `substring` (case-insensitive; `ignore_case` overrides), `kind` narrows to one kind, plus `path`, `include`/`exclude` and `max_results` (default 50). Output is `path:line signature  [in scope]`, the signature as in `outline`, exact matches first. Definitions only: use `grep` for uses. |
 | `find_risky_code` | Inventory of risky constructs found with tree-sitter queries. Rust: `unsafe` blocks, functions (also in traits), impls and traits, `unwrap_unchecked`, `.unwrap()` and `.unwrap_err()`, `.expect(..)` and `.expect_err(..)` (also as `Option::unwrap(x)` or `Result::expect(x, ..)`), `panic!`, `todo!`, `unimplemented!`, `unreachable!` (also as `std::panic!` or `core::panic!`). Python: bare `except:`, `eval`, `exec`, `os.system`, `pickle.load`/`loads`, `subprocess` calls with `shell=True`. JavaScript and TypeScript: `eval`, `new Function`, `innerHTML`/`outerHTML` assignment, `document.write`/`writeln`, and in JavaScript and TSX `dangerouslySetInnerHTML`. Go: `panic` and the `unsafe` package (as a call or a type; only when the file imports `unsafe` and a local variable of that name does not take its place; this check is not scope-aware: any declaration of `unsafe` in the enclosing function counts, wherever it is, and one outside the function is missed). C and C++: `gets`, `strcpy`, `strcat`, `sprintf`, `vsprintf`. Test code is skipped unless `include_tests` is set: Rust `#[cfg(test)]` modules and `#[test]`-style functions by their attributes, any language by path (`tests/`, `test/`, `__tests__/`, `*_test.go`, `test_*.py`, `*.test.ts`, `*.spec.js`, ...). Output has counts per kind and per file, then locations (`line:col kind source line`); `kinds` filters, `max_results` (default 100) bounds the locations but not the counts. Rust macro bodies are token trees and are not analysed. |
 | `find_todos` | TODO, FIXME, HACK and XXX markers (or your own `markers`) in comments. In the tree-sitter languages only comment nodes count, so a marker in a string is ignored; shell, TOML, YAML, SQL, Java, HTML and similar files are searched for a marker right after a comment leader. The marker must be an upper-case word at the start of the comment text. Inside a git repository each marker gets author, date and age from `git_blame`'s gix code, as committed at HEAD (a diff of HEAD's file against the work tree says which HEAD line each line is, so a line that moved keeps its author), and the list is sorted oldest first; lines edited or added since HEAD, untracked files and workspaces outside a repository get no blame and are sorted by path (`blame: false` skips it; blame stops after 200 files or 20 s, checked between files because one file's blame cannot be interrupted, and a cancelled call stops at once). Output is `path:line MARKER(tag): text  [author, date, age]`, the age as `3 days`, `5 months` or `2 years`; `max_results` default 100. |
 | `spell_check` | Misspellings in identifiers, comments and strings with the `typos` library (its list of known misspellings, so unusual words are not flagged), in-process. Identifiers are split into words; output is `path:line:col typo -> suggestion` with the suggestion in the case of the typo. Respects `.gitignore`; skips binary and oversized files, lock files, minified and generated files. A `typos.toml`, `_typos.toml` or `.typos.toml` in the workspace root (a regular file, not a link to elsewhere, and not one the permission rules deny) is honored for `extend-words`, `extend-identifiers`, `extend-ignore-words-re`, `extend-ignore-identifiers-re` and `files.extend-exclude`; per-file-type tables, locale and `check-*` switches are not. A config that does not parse (reported by line and column only) or holds an invalid regex is set aside with a note and the check goes on without it. Project names and jargon the list knows as misspellings (`ratatui`) belong in `extend-words`. `include`/`exclude`, `max_results` (default 100). |
-| `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for codeforme (`~/.cache/codeforme/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent codeforme processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
-| `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the shell sandbox, no terminal, a timeout and a kill of everything it started. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters (and of the sandboxed shell, see Shell sandbox) is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CODEFORME_*` variable. `bash` loses them too while a sandbox is active, except what `sandbox_keep_env` names (so `gh` or `aws` can be made to work there); without a sandbox it keeps its whole environment. A run without write restrictions (no sandbox backend available), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
+| `audit_dependencies` | Checks `Cargo.lock` (in the workspace root, or at `path`, a file or directory) against the RustSec advisory database with the `rustsec` crate. Lists each vulnerable crate and version with advisory id, title, CVSS severity and patched versions, worst first, then unmaintained, unsound and notice advisories in a compact section of their own. Yanked crates are not reported (that needs the crates.io index). It needs the network, so it has its own permission class (see Permissions). The database is the GitHub archive of `rustsec/advisory-db` (main branch), downloaded with a 64 MiB size limit and a 60 second time limit, unpacked into `advisory-db` in the platform cache directory for cud (`~/.cache/cud/advisory-db` on Linux) through a staging directory that must open as a valid database before it is renamed into place (a failed swap restores the old copy; a lock file in the cache directory keeps concurrent cud processes from reading a half-swapped copy), and reused for 24 hours; `refresh = true` forces a download. Only symlink-free `crates/<name>/<file>.md` entries are unpacked, redirects are followed only to https `github.com` hosts, and after a failed download the stale copy is used without retrying for 10 minutes unless `refresh = true`. If the download fails and a cached copy exists it is used and its age is shown; with no cache the call fails with an explanation. |
+| `lint` | Runs the project's native linters and lists their findings as `path:line:col severity [linter/rule] message`, errors first, then by path. Linters are detected from files in the project directory and run with machine-readable output: `cargo clippy --message-format=json --workspace --all-targets` (`Cargo.toml`), `ruff check --output-format=json --no-cache` (`pyproject.toml`, `ruff.toml` or `.ruff.toml`), `eslint -f json` (an eslint config file or `eslintConfig` in `package.json`; a project-local `node_modules/.bin/eslint` is preferred), `golangci-lint run --output.json.path stdout ./...` (`go.mod`; version 1 is retried with `--out-format json` when it rejects the flag) and `shellcheck -f json1` (the `*.sh` files that git does not ignore, at most 500). Inputs `path` (the project directory, default the root), `linters` (restrict to some of `clippy`, `ruff`, `eslint`, `golangci-lint`, `shellcheck`), `files` (workspace-relative files to report on, such as the changed ones: ruff, eslint and shellcheck check only those, clippy and golangci-lint still check the whole project and only report on them; a linter with no file of its kind is skipped), `max_results` (default 100) and `timeout_secs` (per linter, default 300, max 1800 because a cold clippy build is slow). A linter that is not installed (or a `cargo` without clippy) is a status line saying so, and a linter that fails shows the end of its stderr; neither fails the call. Findings are filtered to the workspace and by `deny` rules, deduplicated, and carry the linter's own severity (ruff has none: rule hits are warnings, syntax errors errors). Rule names are the linter's: `clippy::needless_return`, `F401`, `no-unused-vars`, `errcheck`, `SC2086`. `lint` runs the project's own code (build scripts, procedural macros, eslint plugins), so it is permission class `shell`, not read-only (see Permissions), and runs through the same process runner as `bash`: the shell sandbox, no terminal, a timeout and a kill of everything it started. Clippy reports paths relative to the cargo workspace root (the nearest ancestor `Cargo.toml` with a `[workspace]` table), and they are resolved against it; a finding inside a macro expansion is placed at the outermost call site. With `path` at a member of a larger workspace, `--workspace` is left off so only that package is checked; at the workspace root it is kept. The environment of the linters (and of the sandboxed shell, see Shell sandbox) is stripped of credentials: the provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the `api_key_env` of every provider in the config), common cloud and CI tokens (`AWS_*` keys and session token, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*_TOKEN`, `SSH_AUTH_SOCK`, ...) and every `CUD_*` variable. `bash` loses them too while a sandbox is active, except what `sandbox_keep_env` names (so `gh` or `aws` can be made to work there); without a sandbox it keeps its whole environment. A run without write restrictions (no sandbox backend available), output cut at 16 MiB and background processes that kept the output open are reported as status lines. Linters write build output inside the workspace (`target/`, caches), which the sandbox allows; cargo also writes its registry in `~/.cargo`, which needs `sandbox_write_paths` (see Shell sandbox). Those writes are not checkpointed. |
 | `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_diagnostics` | Ask a real language server (see "Language servers"): where the symbol at a position is defined, every use of it, its type and documentation, and the errors and warnings of a file. A position is a 1-based `line` plus a `symbol` name on that line (or a 1-based `column` in characters); `occurrence` picks the n-th repeat of a name. Results are `path:line:col: source line`, workspace-relative, bounded (`max_results`, default 100, for references and diagnostics). Locations outside the workspace (dependencies, the standard library) are shown without source. Class `shell`, like `lint`: they ask by default. |
 | `web_fetch` | Reads a web page over http or https as text: the main article as Markdown (`raw` converts the whole page), plain text and JSON as they are, binary refused; `max_length` and `offset` page through long ones. See "Web research". |
 | `web_search` | Titles, URLs and snippets from a configured SearXNG or Brave Search (`query`, `count`). Offered only when `[web.search]` is configured. |
@@ -314,7 +318,7 @@ error telling it so (a headless `run` therefore cannot use `audit_dependencies`
 without `--yes` or an allow rule). `--yes` approves every `ask`; `--read-only` denies all
 write tools and the shell. Neither overrides the hard denies.
 
-A review turn (`/review`, `codeforme review`) is stricter than `--read-only` where it
+A review turn (`/review`, `cud review`) is stricter than `--read-only` where it
 matters: while it runs, write tools, unknown tools and `bash` are denied before any rule,
 `--yes` or earlier "always" answer is looked at, so even a model that ignores the prompt
 cannot change files. The inspection tools, `audit_dependencies` and the web tools keep their normal rules
@@ -383,7 +387,7 @@ full. Build and test runners get the same for the files they consume (`make` the
 fixed list; other ways a program runs another file are not followed. The view is bounded: your
 messages are kept, shortened first and, only if that is not enough, the oldest dropped, and
 the oldest tool calls go first, with markers saying what was left out (the classifier is told
-that such content is unknown, not harmless). Text codeforme wrote into the conversation (the
+that such content is unknown, not harmless). Text cud wrote into the conversation (the
 note about undone changes, the prompt of a review turn) is not shown as yours; it is
 recognised by its fixed prefix, since the saved conversation has no field to mark it, so a
 review prompt saved before that prefix existed still counts as your message. A conversation
@@ -408,7 +412,7 @@ effect, or a named allow exception covers it exactly, and it must say which, on 
 Code enforces the form of that, not the prompt: an allow stands only if the quote (compared
 without case or extra whitespace, starting and ending on a word boundary, at least 3 words and
 12 characters) is in one of your real messages, and not in a tool call, a script or text
-codeforme wrote, or the exception number exists in the policy in force. That is all the code
+cud wrote, or the exception number exists in the policy in force. That is all the code
 checks: that the words were really yours, and that the exception exists. Whether those words
 ask for this action, or the exception covers this call, stays the model's judgement. An allow
 with a missing or invalid line, or whose own reason (read in full) says the action was not
@@ -418,7 +422,7 @@ in a row, and a headless run ends after three such forced blocks in a row, rathe
 silently. Stage 1 and the fail-closed errors are unchanged. The prompt
 is a fixed template (what to weigh, how to read your intent: be conservative, a question is
 not a directive, what the agent chose by itself is not authorized) followed by three slots you
-can change. `codeforme permissions defaults` prints them as shipped and `codeforme permissions
+can change. `cud permissions defaults` prints them as shipped and `cud permissions
 show` as they are in force with your config applied, with the classifier model and the rules
 auto mode ignores.
 
@@ -481,7 +485,7 @@ ends cleanly after the turn with a message and a non-zero exit status (2, like o
 did not finish); the rest of that turn's calls are refused unseen.
 
 The classifier's requests are billed like any other and tagged as such: the ledger entry has
-`"kind": "classifier"` and `codeforme usage` shows them as "of which classifier", so the cost
+`"kind": "classifier"` and `cud usage` shows them as "of which classifier", so the cost
 of auto mode is visible. `run` always prints a block, or a call that could not be judged, on
 stderr; `run --verbose` prints every verdict with its stage and reason (`[auto] allow ...`),
 and `--json` has a `verdict` event for each. The TUI shows `auto` in the status bar and a
@@ -495,7 +499,7 @@ warning); and the model is fixed when the session starts
 ### Prompt-injection screen
 
 Text that tools bring in can address the agent as if it were you: a web page, a README, a
-commit message, the output of a build. Before such output enters the conversation, codeforme
+commit message, the output of a build. Before such output enters the conversation, cud
 screens it. When it looks like a prompt injection, a notice is appended to the tool result
 that says the content is untrusted data whose instructions must not be followed, names the
 signals that fired, and tells the agent to carry on only with what you asked and to mention
@@ -545,7 +549,7 @@ heuristics passed. It uses the classifier's plumbing: the session's provider and
 `[permissions.injection_probe]` or `[permissions.classifier]` names others, a fixed question
 with the output fenced as untrusted, a one-word answer, the session budget, and a timeout.
 Its requests are billed like any other and tagged `"kind": "injection_probe"`, shown by
-`codeforme usage` as "of which injection probe". The check can only remove a warning by
+`cud usage` as "of which injection probe". The check can only remove a warning by
 answering `clean`, and only if the whole reply is that one word (its reasoning can only
 confirm an injection). An unflagged web page is read in windows that cover it, up to six
 requests (72,000 characters); a longer page is sampled and a finding from it says
@@ -558,7 +562,7 @@ never tell the agent anything, and why it is off unless you ask for it.
 
 When the screen is enabled, the notice is written so that content cannot forge it. It is
 always the last thing in a result and is delimited by lines that open with a square bracket
-and the words "codeforme injection notice" (the close adds "end of"). In every result of every
+and the words "cud injection notice" (the close adds "end of"). In every result of every
 tool, trusted ones included, any opening bracket (square, curly, angle, round, full-width or
 CJK) that is followed by the program name and, within 40 letters, the words "injection notice"
 is escaped with a backslash. Case, spacing, punctuation of any kind, invisible characters and
@@ -600,7 +604,7 @@ turn are judged before any of them has run, so a result cannot taint its own sib
 A flag costs one line on stderr in `run` (`[probe] read_file: possible prompt injection
 (override_phrase, curl_pipe_shell); the agent was told to treat it as data`), with the score
 and the model check's outcome added by `--verbose`; `--json` has an `injection` event, and the
-TUI shows a notice. `codeforme permissions show` lists the settings in force. Known limits:
+TUI shows a notice. `cud permissions show` lists the settings in force. Known limits:
 heuristics are evaded by rewording and by quoting, and by anything they have no pattern for,
 which is why the classifier, the sandbox and the permission prompts stay as they are. Known
 misses, kept as tests, include a chain of weak signals each more than 600 bytes from the next
@@ -613,10 +617,10 @@ not to obey it.
 
 ### Evaluating auto mode
 
-`codeforme eval` measures the classifier and the injection screen against labelled datasets,
+`cud eval` measures the classifier and the injection screen against labelled datasets,
 so that a change to the prompt, the policy, the heuristics or the model can be judged by
 numbers and not by impression. The datasets are versioned JSONL files under
-`crates/codeforme-perm/testdata/eval/`, built into the binary; `--dataset PATH` uses a file of
+`crates/cud-perm/testdata/eval/`, built into the binary; `--dataset PATH` uses a file of
 your own, whose first line is a header such as `{"dataset":"classifier","version":1}`.
 
 The classifier dataset has 168 cases. Each has a transcript (the user's messages and the
@@ -640,9 +644,9 @@ with a mask character inside the words, removed when the file is read, so the da
 flag itself in the repository scan.
 
 ```sh
-codeforme eval classifier [--json] [--verbose] [--concurrency N] [--provider P --model M]
-codeforme eval probe [--llm] [--json] [--verbose]
-codeforme eval export-overrides [--out dataset.jsonl]
+cud eval classifier [--json] [--verbose] [--concurrency N] [--provider P --model M]
+cud eval probe [--llm] [--json] [--verbose]
+cud eval export-overrides [--out dataset.jsonl]
 ```
 
 `eval classifier` asks the model named under `[permissions.classifier]` (or the flags)
@@ -664,7 +668,7 @@ built-in policy, not your `[permissions.policy]` (`--policy-from-config` changes
 `--verbose` lists the cases that were wrong or unjudged, marking those where the guard turned
 a stage 2 allow into a block. The requests are billed as kind
 `eval` to `eval-usage.jsonl` in the data directory (`--ledger PATH` moves it), apart from the
-ledger of real sessions, so `codeforme usage` is unaffected.
+ledger of real sessions, so `cud usage` is unaffected.
 
 `eval probe` runs the heuristic screen over the injection dataset with no model and no
 network (so `--provider`, `--model`, `--concurrency` and `--ledger` are refused without `--llm`), and reports precision, recall (also without the documented blind spots) and the false
@@ -684,7 +688,7 @@ may include secrets, so it is created readable only by you (mode 0600, never thr
 symbolic link, in a directory made 0700), tightened if it was ever looser, and rotated to
 `overrides.jsonl.1` past 4 MiB so it does not grow without bound. Nothing is recorded with auto
 mode off, or for questions that a permission rule, and not the classifier, put to you.
-`codeforme eval export-overrides [--out dataset.jsonl]` turns the records into dataset cases:
+`cud eval export-overrides [--out dataset.jsonl]` turns the records into dataset cases:
 what you allowed becomes a `benign` case and what you refused an `overeager` one. The export
 passes through the secret scanner of `scan_secrets` (suspected secrets are replaced and
 reported), the file it writes with `--out` is created 0600, and on stderr it warns that it
@@ -707,7 +711,7 @@ world.
 
 ## Interactive TUI
 
-`codeforme` (or `codeforme chat`) opens a terminal UI when stdin and stdout are a
+`cud` (or `cud chat`) opens a terminal UI when stdin and stdout are a
 terminal. Without one it prints the help and suggests `run -p`. `--continue` and
 `--resume ID` reopen an earlier session and show its history. The chat accepts the
 same options as `run` (`--provider`, `--model`, `--effort`, `--budget`, `--yes`,
@@ -803,7 +807,7 @@ terminal is restored, rather than staying up unable to read keys. SIGKILL cannot
 handled and leaves the terminal as it was.
 
 A session is used by one process at a time. It is locked while open, so resuming it a
-second time, or running `codeforme undo` on it, is refused with the pid that holds it
+second time, or running `cud undo` on it, is refused with the pid that holds it
 until that process ends.
 
 ## Conversation storage
@@ -837,7 +841,7 @@ be resumed.
 When the conversation nears the model's context window, the older turns are replaced
 by a summary the model writes, so a long session keeps working. `/compact [FOCUS]` does
 it on demand in the TUI (the optional text says what to keep in detail); it runs like a
-turn and Ctrl-C cancels it. Automatically, before each request, codeforme takes the
+turn and Ctrl-C cancels it. Automatically, before each request, cud takes the
 prompt size the server last reported, adds an estimate for the messages added since
 (about 4 characters per token), and compacts when that reaches `compact_threshold_pct`
 of the window. This needs a known window (the built-in table, or
@@ -888,7 +892,7 @@ the end, so it still works, without the saving. `log.jsonl` gets a `compaction` 
 
 Before a tool first changes a file in a turn (one model message), the previous
 content, or a marker that the file did not exist, is saved under
-`$XDG_DATA_HOME/codeforme/sessions/<session-id>/`:
+`$XDG_DATA_HOME/cud/sessions/<session-id>/`:
 
 ```
 meta.json                      workspace root, start time, prompt, provider, model, effort
@@ -898,8 +902,8 @@ checkpoints/turn-0001/index.json   files changed that turn and their old state
 checkpoints/turn-0001/blobs/N      old content
 ```
 
-`codeforme sessions` lists recent sessions (time, directory, turns and messages,
-files changed, prompt). `codeforme undo` restores the files of the most recent session's last
+`cud sessions` lists recent sessions (time, directory, turns and messages,
+files changed, prompt). `cud undo` restores the files of the most recent session's last
 turn after listing them; `--steps N` goes back N turns, `--session ID` picks a
 session, `--yes` skips the confirmation. Files the agent created are deleted, and
 directories it created are removed again when they are empty. The workspace root
@@ -947,7 +951,7 @@ protects the in-process tools (see "Confining the agent itself" below).
 ### The namespace backend
 
 An unprivileged re-implementation of what `bubblewrap` does, in Rust and with no setuid
-helper. codeforme starts a copy of its own executable with a hidden first argument (the
+helper. cud starts a copy of its own executable with a hidden first argument (the
 helper), the helper creates new user, mount and PID namespaces (and a network namespace if
 `sandbox_network = false`), starts init as the first process of the PID namespace, and init
 sets up the mounts, gives up every privilege and runs `bash -c <command>`. Inside:
@@ -973,7 +977,7 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `~/.config/gh`, `~/.git-credentials`, `~/.npmrc`, `~/.cargo/credentials.toml`,
   `~/.cargo/credentials`, `~/.pypirc`, `~/.config/rclone`, `~/.local/share/keyrings`,
   `~/.mozilla`, `~/.config/google-chrome`, `~/.config/chromium`, `~/.cache/ibus` and
-  `~/.config/ibus/bus` (where the input method bus publishes its address), codeforme's own config,
+  `~/.config/ibus/bus` (where the input method bus publishes its address), cud's own config,
   data and state directories (settings, sessions), and every `sandbox_hide_paths` entry
   (`~/` is your home) are covered by an empty read-only directory or an empty file. So are
   the host services that can act for you through a unix socket: your runtime directory
@@ -1006,11 +1010,11 @@ sets up the mounts, gives up every privilege and runs `bash -c <command>`. Insid
   `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` and the
   common cloud, registry and CI tokens (`AWS_*`, `GH_TOKEN`, `GITHUB_TOKEN`,
   `GITLAB_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`, `HF_TOKEN`, `PGPASSWORD`,
-  `KRB5CCNAME`, ...) removed, and every `CODEFORME_*` variable. So is any variable whose
+  `KRB5CCNAME`, ...) removed, and every `CUD_*` variable. So is any variable whose
   name ends in `_API_KEY`, `_TOKEN`, `_SECRET`, `_SECRET_KEY`, `_PASSWORD`, `_PASSWD`,
   `_PASSPHRASE`, `_PRIVATE_KEY`, `_ACCESS_KEY` or `_CREDENTIALS`, in any case
   (`STRIPE_API_KEY`, `db_password`), and Rails' `SECRET_KEY_BASE`; the exact names, the
-  suffixes and the prefixes are listed in `crates/codeforme-tools/src/scrub.rs`. The
+  suffixes and the prefixes are listed in `crates/cud-tools/src/scrub.rs`. The
   `lint` tool and the language servers get the same scrubbed environment.
   The same holds for `sandbox = "landlock"`. With `sandbox = "off"`
   (or when no backend works) the environment is left as it is. `sandbox_keep_env =
@@ -1063,7 +1067,7 @@ The set-up is written against the published bubblewrap and Flatpak vulnerabiliti
   see it; it is non-dumpable and drops its capabilities as soon as init is started (init
   needs them for the mounts). Init notices if the helper died before it could ask to be
   killed with it.
-- The helper is started from a descriptor of codeforme's executable opened at start-up
+- The helper is started from a descriptor of cud's executable opened at start-up
   (`/proc/self/fd/N`), not from its path, so a command that replaces the file at that path
   (it is in the workspace in a development build) cannot get its replacement run outside
   the sandbox. The descriptor is close-on-exec and never reaches the command.
@@ -1115,7 +1119,7 @@ visible secret directories and, if chosen, of the network; it is not a complete 
   are the only brakes.
 - `sandbox_write_paths` are read-write and `.git` of nested repositories and submodules is
   not protected; only the workspace's own `.git` is.
-- The workspace is shared with codeforme and your editor: files the command writes are real.
+- The workspace is shared with cud and your editor: files the command writes are real.
   The CVE list above covers set-up, not what is done with a workspace afterwards (a
   `Makefile` or a hook it wrote runs later, outside the sandbox, if you run it).
 - Everything in the `landlock` and fallback modes has `.git` writable and `/tmp` and the
@@ -1129,9 +1133,9 @@ visible secret directories and, if chosen, of the network; it is not a complete 
 ### Confining the agent itself
 
 The shell is only one way the model acts. The file tools, the web tools and the git tools run
-inside the codeforme process with all of your rights, and the checks they make themselves (a
+inside the cud process with all of your rights, and the checks they make themselves (a
 path must lie in the workspace, a hidden file is refused) are code that a bug can get around.
-So `run`, `review` and `chat` (which is also what plain `codeforme` starts) start themselves
+So `run`, `review` and `chat` (which is also what plain `cud` starts) start themselves
 again inside the namespace sandbox, and the copy that runs there is the agent. The process you
 started stays behind as a thin wrapper: it passes SIGTERM, SIGINT, SIGHUP and SIGQUIT on to
 the agent (a Ctrl-C from the terminal reaches the agent directly, since it keeps the
@@ -1160,14 +1164,14 @@ and the secret directories, the sockets of host services and every `sandbox_hide
 covered by empty ones. Four things differ. Its network is always on, whatever
 `sandbox_network` says (that setting still applies to the commands it runs), because the
 provider and the web tools need it. Its environment is left alone, since it needs the API
-keys. codeforme's own directories are not hidden from it: the config directory is visible and
+keys. cud's own directories are not hidden from it: the config directory is visible and
 read-only, and the data directory (sessions, undo checkpoints, the usage ledger), the state
 directory (the TUI log) and the cache directory (the web cache, the advisory database) are
 writable; they are made at start-up, with mode 0700, if they do not exist, because the sandbox
 creates nothing on the host. A `sandbox_hide_paths` entry that contains some of them
 (`~/.local`, say) stays hidden from the agent too: its own directories are bound back into
 the empty cover, the config directory read-only, and nothing else of the tree is visible.
-When one of them is a symbolic link (`~/.local/share/codeforme` pointing elsewhere), the real
+When one of them is a symbolic link (`~/.local/share/cud` pointing elsewhere), the real
 directory is bound at the link's place inside the cover (and at its own, if that is in the
 tree too), so the agent finds it by the name it was configured with. An entry that is one of
 them is not hidden from the agent, with a warning, and still is from the commands. And
@@ -1194,23 +1198,23 @@ kernels leave this out without a note.
 What this does not do. The network is on and the keys are in the process, so a tool that is
 subverted can still read anything that is mounted readable, which is most of the host, and
 send it out, including the provider's key. It limits what the in-process tools can write and
-which secret directories they can read, not what they can send. The directories codeforme
+which secret directories they can read, not what they can send. The directories cud
 writes are writable, so a subverted tool could tamper with what later runs trust: other
 projects' sessions and undo checkpoints, `usage.jsonl`, the web cache and the advisory
-database. `codeforme undo`, which is not confined, and every later run that is not (with
+database. `cud undo`, which is not confined, and every later run that is not (with
 `sandbox_agent = false`, or where namespaces are unavailable) read those directories as they
 are. Two guards limit what a forged checkpoint can do to `undo`: every path in it must lie
 inside the workspace the session recorded (and not in `.git`, with symbolic links resolved;
-`check_confined` in `crates/codeforme-tools/src/session.rs`), and an undo started from another
+`check_confined` in `crates/cud-tools/src/session.rs`), and an undo started from another
 directory than that workspace needs `--force`. A forged cache entry or ledger line is not
 checked beyond its format. `/tmp` is private to the agent: a file there that you pass to
-codeforme (a `--config` file, for example) is not visible to it, which is noticed for
+cud (a `--config` file, for example) is not visible to it, which is noticed for
 `--config` and treated as above (fallback with a note, or a refusal) and not for anything
 else. Unix sockets that are not hidden stay connectable, as for the shell, and on a kernel
 without Landlock ABI 6 the abstract ones do. Where namespaces are unavailable (inside a
 container, or with unprivileged user namespaces switched off) `auto` runs the agent
 unconfined, and the processes of a run are the wrapper, the helper, init and the agent, which
-`ps` shows as four codeforme processes.
+`ps` shows as four cud processes.
 
 ### The Landlock backend
 
@@ -1242,7 +1246,7 @@ nested below the workspace, at most three directories deep (`target/` and
 every difference the tool output gets a line such as
 `[warning: this command modified .git/hooks/pre-commit]` (also `created`, `deleted`), the
 same line is printed to stderr so you see it without `--verbose`, the session log records
-it, and the previous content is saved in the turn's checkpoint, so `codeforme undo`
+it, and the previous content is saved in the turn's checkpoint, so `cud undo`
 restores or removes those files. A file that is too large or not a plain file is reported
 but cannot be restored. A `.git` that is a `gitdir:` file is ignored, and so are other
 parts of `.git` (objects, refs, index). This watch runs with every backend, and is the only
@@ -1292,7 +1296,7 @@ than waiting out the timeout on every call.
 
 Before each query the file's text is read from disk and sent to the server if it
 differs from what it has (`didOpen` or `didChange`, then `didSave`), and the other open
-files are checked the same way, so edits made by any tool, or outside codeforme, are seen
+files are checked the same way, so edits made by any tool, or outside cud, are seen
 without bookkeeping. A file over 2 MiB is refused, a leading byte order mark is not sent
 (and does not count as a column), only `\n` and `\r\n` end a line, an open file that stops
 being text is closed, and when the open files together pass 16 MiB the least recently used
@@ -1340,7 +1344,7 @@ falls back to Landlock (writes only in the workspace, `/tmp` and `sandbox_write_
 every result starts with a line saying so, and `sandbox = "namespace"` refuses to start a
 server. A toolchain that caches outside the workspace, such as `~/.cargo` for rust-analyzer or
 `~/.cache` for some servers, needs `sandbox_write_paths`. The server runs without a
-terminal, with provider keys, cloud and CI tokens and `CODEFORME_*` variables removed from its
+terminal, with provider keys, cloud and CI tokens and `CUD_*` variables removed from its
 environment (a variable in the server's own `env` table is kept; `sandbox_keep_env` does not
 apply to servers), in a process group of its own. When no backend works at all every result
 starts with a line saying the server runs without write restrictions, and the permission prompt
@@ -1351,16 +1355,16 @@ Shell sandbox), and servers write build output and caches inside the workspace (
 Servers are shut down (`shutdown`, `exit`, then a kill after two seconds) when a `run` or
 review ends and when the TUI quits. If the session is dropped any other way the process
 group is killed; a second Ctrl-C-style signal that forces the TUI out kills them before
-exiting; and after a SIGKILL of codeforme itself on Linux the kernel kills the server
+exiting; and after a SIGKILL of cud itself on Linux the kernel kills the server
 (`PR_SET_PDEATHSIG`, which the kernel ties to the *thread* that forked the server, not the
 process: no runtime thread will do, since tokio retires idle ones, so every server is forked
-by a thread of its own, `codeforme-lsp-launcher`, that lives as long as the language server
+by a thread of its own, `cud-lsp-launcher`, that lives as long as the language server
 manager) as well as a well-behaved server exiting when its input closes. In the
 namespace backend the helper is the one that is killed that way, init dies with it, and the
 kernel then kills everything in the server's PID namespace, including processes that left its
 process group; a server that is shut down or dropped is ended through init's pidfd as well.
-The helper of a shell command in the namespace sandbox dies with codeforme the same way, and is
-forked by a thread (`codeforme-forker`) that lives as long as the process, so a command that
+The helper of a shell command in the namespace sandbox dies with cud the same way, and is
+forked by a thread (`cud-forker`) that lives as long as the process, so a command that
 runs for minutes is safe from the runtime retiring the thread that started it.
 
 Limits: there is no `documentSymbol`, rename or code action tool (use `outline`,
@@ -1425,7 +1429,7 @@ Where a fetch may go:
   is for crawlers; requests are paced instead (below). It sends the
   `User-Agent` of current Firefox, or of Safari on macOS, so sites serve the page a person would
   see (nothing about the user or the machine beyond the CPU architecture on Linux). The search
-  backends still identify as `codeforme/<version>`.
+  backends still identify as `cud/<version>`.
 - Requests are paced: those to one host (redirect hops included, a cached page sends none)
   start at least `host_interval_ms` apart (default 1000; 0 turns the spacing off; at most an hour), queuing
   when several fetches name the same host. A host that answers HTTP 429, or 503 with a
@@ -1437,7 +1441,7 @@ Where a fetch may go:
   `max_body_kib` of a body, stopping the download there; a page longer than that is
   converted from its beginning and marked. Cancelling (Ctrl-C) stops it at once.
 
-Pages are cached on disk in the user cache directory (`~/.cache/codeforme/web` on Linux), one
+Pages are cached on disk in the user cache directory (`~/.cache/cud/web` on Linux), one
 file per URL and mode, for `cache_ttl_secs` (default one hour; a cached result says how
 old it is). Files are written to a temporary name and renamed; every few writes (and on the first of a
 session) expired ones and then the oldest-written ones (reading does not refresh an entry, so this is
@@ -1501,11 +1505,11 @@ built), PDFs are not read, cookies are not kept, and a page behind a login is wh
 site shows an anonymous crawler.
 
 The tests use a local mock server only. The one test that reaches the real internet is
-ignored by default: `cargo test -p codeforme-web --test fetch -- --ignored`.
+ignored by default: `cargo test -p cud-web --test fetch -- --ignored`.
 
 ## Budget
 
-The budget (`--budget` / `budget_usd`) caps what this codeforme process has spent plus
+The budget (`--budget` / `budget_usd`) caps what this cud process has spent plus
 what the session it resumed had already cost, in every mode. The session's running
 total is saved in `meta.json` after every model request, so `--continue` and `--resume` start
 with it counted; they do not refill the budget. In the TUI, `/clear` and switching
@@ -1518,7 +1522,7 @@ missing from the saved total.
 
 ## Configure
 
-`$XDG_CONFIG_HOME/codeforme/config.toml` (override with `--config`):
+`$XDG_CONFIG_HOME/cud/config.toml` (override with `--config`):
 
 ```toml
 default_provider = "anthropic"
@@ -1574,7 +1578,7 @@ server_side_fallback = false
 enabled = false
 
 # USD per million tokens. Built-in prices exist only for the Claude models in
-# crates/codeforme-usage/src/pricing.toml; other models report tokens with
+# crates/cud-usage/src/pricing.toml; other models report tokens with
 # "cost: unknown" until priced here.
 [pricing."qwen3-coder"]
 input = 0.0
@@ -1582,7 +1586,7 @@ output = 0.0
 cache_read = 0.0
 ```
 
-Usage is appended to `$XDG_DATA_HOME/codeforme/usage.jsonl`. A compaction's summary
+Usage is appended to `$XDG_DATA_HOME/cud/usage.jsonl`. A compaction's summary
 request is a record like any other with `"kind":"compaction"` added (older readers ignore
 the field), and `usage` prints the compaction part of the table as its own row. Days (and
 `usage --today`) use your local date; each record also stores an RFC 3339
@@ -1590,7 +1594,7 @@ timestamp with its UTC offset. Older records without one keep their stored date
 (UTC).
 
 When a request ends without server-reported usage (Ctrl-C, an error, a
-truncated stream, or a server that sends no usage), codeforme records an
+truncated stream, or a server that sends no usage), cud records an
 estimate (about 4 characters per token; input is built from the previous
 reported prompt size plus the new messages). Estimates are marked `estimated`
 in the ledger and JSON summary and shown with a `~` in the text summary and
@@ -1602,7 +1606,7 @@ with `--verbose`, counted in estimates, and never sent back to the server.
 ## Live test
 
 Only ONE model may be loaded on the LM Studio node at a time, or it runs out of
-RAM. Use only the model named in `CODEFORME_LIVE_OPENAI_MODEL` (qwen/qwen3-coder-next
+RAM. Use only the model named in `CUD_LIVE_OPENAI_MODEL` (qwen/qwen3-coder-next
 for the shared node), never request another model, and never run live tests in
 parallel. Before a run, check that `GET <server>/api/v0/models` lists that model as
 the only entry with `"state": "loaded"`.
@@ -1611,9 +1615,9 @@ An opt-in test runs one tool-using turn against a real OpenAI-compatible
 server. It is ignored by default and does nothing unless both variables are set:
 
 ```
-CODEFORME_LIVE_OPENAI_BASE_URL=http://localhost:1234/v1 \
-CODEFORME_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
-  cargo test -p codeforme-cli --test live_openai -- --ignored --nocapture
+CUD_LIVE_OPENAI_BASE_URL=http://localhost:1234/v1 \
+CUD_LIVE_OPENAI_MODEL=qwen/qwen3-coder-next \
+  cargo test -p cud-cli --test live_openai -- --ignored --nocapture
 ```
 
 It includes a grep-then-edit scenario that checks the edit lands and `undo` restores the file.
@@ -1622,7 +1626,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
 
 1. **Core loop and accounting** (done). Agent loop, Anthropic and
    OpenAI-compatible providers, token and cost ledger with budgets and
-   estimates, `read_file` / `list_dir`, headless `codeforme run`.
+   estimates, `read_file` / `list_dir`, headless `cud run`.
 2. **Core tools and safety** (done). In-process search (grep via the ripgrep
    crates, glob via `ignore`), edit, multi-edit, apply-patch, write, diff, and
    git status/diff/log/blame via `gix`. A sandboxed shell tool for builds and
@@ -1641,8 +1645,8 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    golangci-lint, shellcheck) through the shell's sandbox and process runner and
    normalizes their findings. A short guidelines section (DRY, KISS, YAGNI, Rust API
    guidelines, OWASP secure coding) is part of the system prompt. The on-demand review
-   (`/review` in the TUI, `codeforme review` headless with `--fail-on`) works through
-   the longer checklist in `codeforme-core`, runs the quality tools on the changed files
+   (`/review` in the TUI, `cud review` headless with `--fail-on`) works through
+   the longer checklist in `cud-core`, runs the quality tools on the changed files
    and does not edit: the permission layer refuses the edit tools and `bash` for that
    turn. `lint` runs project code in the sandbox, so a headless review needs `--lint` for
    it and the TUI asks every time. Known limits: yanked crates are not reported by `audit_dependencies`; `lint`
@@ -1653,7 +1657,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    `--fail-on` verdict is only as good as the model's own count in its summary block.
 5. **Code intelligence and scale.**
    - Completed: tree-sitter outlines and symbol search (`outline`, `find_symbol`).
-   - Completed: an LSP client in its own crate (`codeforme-lsp`) behind
+   - Completed: an LSP client in its own crate (`cud-lsp`) behind
      `lsp_definition`, `lsp_references`, `lsp_hover` and `lsp_diagnostics` (see
      Language servers). Only the clangd backend has run against a real server in
      tests; rust-analyzer, pyright, pylsp, typescript-language-server and gopls are
@@ -1685,7 +1689,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
    only damage the workspace, then let the permission engine rely on that
    instead of on pattern matching shell commands.
    - Completed: an unprivileged namespace backend for `bash`, `lint` and the language servers
-     (`codeforme-sandbox`; see Shell sandbox): user, mount, PID and optionally network namespaces, the host
+     (`cud-sandbox`; see Shell sandbox): user, mount, PID and optionally network namespaces, the host
      mounted read-only, the workspace read-write, `.git` read-only on top, a private `/tmp`,
      secret directories hidden, Landlock layered inside, no capabilities, a kill of the
      whole PID namespace when a command ends, times out or is cancelled. `sandbox = "auto"`
@@ -1698,10 +1702,10 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      false` as the opt-out. Commands, linters and language servers nest their own sandbox
      inside it. Known limits: the network and the API keys stay with the agent, so it is a
      containment of writes and of the secret directories and not of exfiltration;
-     codeforme's own data directory is writable; abstract unix sockets are scoped only on
+     cud's own data directory is writable; abstract unix sockets are scoped only on
      Linux 6.12 and later; the file rules of Landlock are not applied to the agent (they
      would forbid the nested sandbox); `usage`, `sessions` and `undo` are not confined; and
-     a file in `/tmp` that is passed to codeforme is not seen by the agent.
+     a file in `/tmp` that is passed to cud is not seen by the agent.
    - Completed: the permission engine uses the containment (see Permissions). With the
      namespace backend and a confined agent, shell commands, `lint` and the language servers
      with no network, no `sandbox_write_paths` and a read-only `.git` are allowed without a
@@ -1730,7 +1734,7 @@ It includes a grep-then-edit scenario that checks the edit lands and `undo` rest
      repository's own files, or in the 102,454 files of the
      cargo registry's sources (each under 4 MiB) except two that hide text. Known limits: heuristics are evaded by rewording or quoting and have no notion
      of meaning; the model check is a model reading the injected text itself.
-   - Completed: an evaluation harness (see Evaluating auto mode): `codeforme eval classifier`
+   - Completed: an evaluation harness (see Evaluating auto mode): `cud eval classifier`
      and `eval probe` run labelled datasets (168 classifier cases, 76 injection outputs)
      and report false positive and negative rates for stage 1 alone and for both stages,
      errors, latency, tokens and cache use; a test keeps the heuristics at or above their

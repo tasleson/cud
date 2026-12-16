@@ -1,0 +1,23 @@
+[package]
+name = "cud-tui"
+description = "Terminal UI for cud: state machine, rendering and Markdown"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cud-core.workspace = true
+cud-perm.workspace = true
+cud-usage.workspace = true
+async-trait.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+ratatui-textarea.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+cud-providers.workspace = true
+tempfile.workspace = true

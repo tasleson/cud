@@ -1,0 +1,21 @@
+[package]
+name = "cud-sandbox"
+description = "Unprivileged Linux namespace sandbox helper for cud's shell"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cud-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+landlock.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

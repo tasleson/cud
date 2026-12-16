@@ -342,244 +342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeforme-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "codeforme-cli",
- "codeforme-core",
- "codeforme-perm",
- "codeforme-providers",
- "codeforme-sandbox",
- "codeforme-tools",
- "codeforme-tui",
- "codeforme-usage",
- "directories",
- "gix",
- "jiff 1.1.0",
- "libc",
- "portable-pty",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "vt100",
-]
-
-[[package]]
-name = "codeforme-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "codeforme-usage",
- "diffy",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "codeforme-lint"
-version = "0.1.0"
-dependencies = [
- "ignore",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "codeforme-lsp"
-version = "0.1.0"
-dependencies = [
- "codeforme-lsp",
- "libc",
- "lsp-types",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "codeforme-perm"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "codeforme-core",
- "codeforme-lint",
- "codeforme-providers",
- "codeforme-usage",
- "futures",
- "gix",
- "globset",
- "libc",
- "regex",
- "serde",
- "serde_json",
- "shlex",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "codeforme-providers"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "codeforme-core",
- "codeforme-usage",
- "fastrand",
- "futures",
- "h2",
- "httpdate",
- "hyper",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "wiremock",
-]
-
-[[package]]
-name = "codeforme-sandbox"
-version = "0.1.0"
-dependencies = [
- "landlock",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "codeforme-tools"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "codeforme-core",
- "codeforme-lint",
- "codeforme-lsp",
- "codeforme-sandbox",
- "codeforme-web",
- "diffy",
- "directories",
- "duplihere",
- "flate2",
- "gix",
- "globset",
- "grep-matcher",
- "grep-regex",
- "grep-searcher",
- "ignore",
- "landlock",
- "libc",
- "regex",
- "reqwest",
- "rustsec",
- "serde",
- "serde_json",
- "similar",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tracing",
- "tree-sitter",
- "tree-sitter-c",
- "tree-sitter-cpp",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "typos",
- "typos-dict",
- "unicase",
- "wiremock",
-]
-
-[[package]]
-name = "codeforme-tui"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "codeforme-core",
- "codeforme-perm",
- "codeforme-providers",
- "codeforme-usage",
- "pulldown-cmark",
- "ratatui",
- "ratatui-textarea",
- "serde_json",
- "tempfile",
- "tokio",
- "unicode-width",
-]
-
-[[package]]
-name = "codeforme-usage"
-version = "0.1.0"
-dependencies = [
- "directories",
- "jiff 1.1.0",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "codeforme-web"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "codeforme-core",
- "directories",
- "dom_query",
- "dom_smoothie",
- "encoding_rs",
- "futures",
- "htmd",
- "html5ever",
- "httpdate",
- "ipnet",
- "mime",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "wiremock",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -750,6 +512,244 @@ checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "cud-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "cud-cli",
+ "cud-core",
+ "cud-perm",
+ "cud-providers",
+ "cud-sandbox",
+ "cud-tools",
+ "cud-tui",
+ "cud-usage",
+ "directories",
+ "gix",
+ "jiff 1.1.0",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vt100",
+]
+
+[[package]]
+name = "cud-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cud-usage",
+ "diffy",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "cud-lint"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cud-lsp"
+version = "0.1.0"
+dependencies = [
+ "cud-lsp",
+ "libc",
+ "lsp-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "cud-perm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cud-core",
+ "cud-lint",
+ "cud-providers",
+ "cud-usage",
+ "futures",
+ "gix",
+ "globset",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "cud-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cud-core",
+ "cud-usage",
+ "fastrand",
+ "futures",
+ "h2",
+ "httpdate",
+ "hyper",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "cud-sandbox"
+version = "0.1.0"
+dependencies = [
+ "landlock",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cud-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cud-core",
+ "cud-lint",
+ "cud-lsp",
+ "cud-sandbox",
+ "cud-web",
+ "diffy",
+ "directories",
+ "duplihere",
+ "flate2",
+ "gix",
+ "globset",
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "landlock",
+ "libc",
+ "regex",
+ "reqwest",
+ "rustsec",
+ "serde",
+ "serde_json",
+ "similar",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "typos",
+ "typos-dict",
+ "unicase",
+ "wiremock",
+]
+
+[[package]]
+name = "cud-tui"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cud-core",
+ "cud-perm",
+ "cud-providers",
+ "cud-usage",
+ "pulldown-cmark",
+ "ratatui",
+ "ratatui-textarea",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-width",
+]
+
+[[package]]
+name = "cud-usage"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "jiff 1.1.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "cud-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cud-core",
+ "directories",
+ "dom_query",
+ "dom_smoothie",
+ "encoding_rs",
+ "futures",
+ "htmd",
+ "html5ever",
+ "httpdate",
+ "ipnet",
+ "mime",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "wiremock",
 ]
 
 [[package]]
