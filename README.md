@@ -10,7 +10,7 @@ takes. That is the agent loop. It is less disgusting than it sounds.
 > sandbox on, and don't be surprised if something you loved comes back up
 > partially digested. `cud undo` helps; your own backups help more.
 
-An agentic coding CLI in Rust with multi-provider support and exact token and
+An agentic coding CLI with multi-provider support and exact token and
 cost accounting. It provides the core loop, the Anthropic and OpenAI-compatible
 providers, a usage ledger, in-process search, edit, diff and git tools, a
 permission engine, undo, a sandboxed shell tool, web research, and an interactive terminal UI. Common tools run
